@@ -9,6 +9,7 @@
 //! остальные.
 
 use super::Db;
+use super::repo::OutboxOperation;
 use super::repo::test_storage::{TestDb, open_test_db};
 use crate::backend::{DiscoveredFolder, DiscoveredMessage};
 use crate::model::*;
@@ -387,6 +388,21 @@ async fn group_actions_queue_surviving_messages_and_count_missing_ones() {
         assert_eq!(result.operation_ids.len(), 1);
         assert_eq!(result.skipped, 1);
         assert_eq!(result.skipped_missing, 1);
+        let id = result.operation_ids[0];
+        let payload = sqlx::query_scalar("SELECT payload FROM outbox_ops WHERE id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let operation = OutboxOperation {
+            id,
+            account_id: account,
+            message_id: None,
+            op_kind: "move".into(),
+            payload,
+            attempts: 0,
+        };
+        assert!(db.is_user_takeaway(&operation).await.unwrap());
     }
 }
 

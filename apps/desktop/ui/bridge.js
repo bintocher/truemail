@@ -17,15 +17,9 @@ window.corePageSize = null;
   const invoke = tauri.core.invoke;
   if (window.clearDemoData) window.clearDemoData();
 
-  // Настройки приезжают уже после того, как окно показано: до этого поведение
-  // кнопок, зависящих от них, неизвестно. Промис даёт таким обработчикам
-  // дождаться настоящего значения вместо догадки.
-  let settingsLoaded;
-  window.tmSettingsReady = new Promise(resolve => { settingsLoaded = resolve; });
-  window.markSettingsLoaded = () => settingsLoaded();
-
   // Единая точка доступа к ядру для остального фронтенда.
   window.tm = {
+    minimizeWindow: () => invoke("minimize_main_window"),
     bootstrapStatus: () => invoke("bootstrap_status"),
     initializeStorage: (dataDir, locale, entropy) => invoke("initialize_storage", { dataDir, locale, entropy }),
     exportKeyBackup: (path, password) => invoke("export_key_backup", { path, password }),
@@ -361,10 +355,7 @@ window.corePageSize = null;
     scheduleReload();
     window.scheduleStorageStatus?.();
   }).catch(console.error);
-  tauri.event?.listen("truemail-imap-action-rejected", () => {
-    showToast(L("Действие с письмом остановлено. Сервер изменил номера писем. Обновите папку и проверьте письмо перед повтором.",
-      "An action was stopped because the server changed message identifiers. Refresh the folder and check the message before retrying."));
-  }).catch(console.error);
+  tauri.event?.listen("truemail-imap-reconciliation", event => window.handleImapReconciliation(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-permanent-delete-unavailable", () => {
     showToast(L("Почтовый сервер не поддерживает безопасное удаление письма навсегда.",
       "The mail server does not support safe permanent deletion."));
@@ -449,7 +440,6 @@ window.corePageSize = null;
       const savedLocale = settings.locale;
       if (savedLocale && window.applyWizardLanguage) window.applyWizardLanguage(savedLocale, false);
       if (window.applyCoreSettings) window.applyCoreSettings(settings);
-      window.markSettingsLoaded?.();
       await window.reloadMailRules?.();
       await window.reloadSenderSections?.();
       await window.reloadQueueSections?.();
@@ -522,12 +512,6 @@ window.corePageSize = null;
       }
     } catch (e) {
       console.error("truemail bridge:", e);
-    } finally {
-      // Промис готовности настроек обязан разрешиться на любом исходе: на его
-      // ожидании висят обработчики (кнопка сворачивания), и незавершённый
-      // промис оставил бы их неработающими до перезапуска. На первом запуске и
-      // при сбое загрузки в силе документированные значения по умолчанию.
-      window.markSettingsLoaded?.();
     }
   })();
 })();

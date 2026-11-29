@@ -11,6 +11,22 @@
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.activityLogModel = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function() {
+  const temporarySyncKinds = new Set(['network_unavailable', 'server_unavailable', 'timeout']);
+
+  function isTemporarySyncKind(kind) {
+    return temporarySyncKinds.has(kind);
+  }
+
+  function isObsoleteHistoryEntry(entry) {
+    // Старые версии сохраняли эти записи без признака временного уведомления.
+    if (isTemporarySyncKind(entry.kind) &&
+        ['Синхронизация восстановлена.', 'Sync recovered.'].includes(entry.actionStatus)) return true;
+    return entry.kind === 'notice' && [
+      'Действие с письмом остановлено. Сервер изменил номера писем. Обновите папку и проверьте письмо перед повтором.',
+      'An action was stopped because the server changed message identifiers. Refresh the folder and check the message before retrying.',
+    ].includes(entry.text);
+  }
+
   function createLog() {
     return {entries: [], sequence: 0, unseenError: false};
   }
@@ -24,7 +40,7 @@
       item.level || 'info',
       item.kind || 'notice',
       item.accountId ?? null,
-      item.text || '',
+      item.kind === 'imap_reconciliation' || item.kind === 'imap_action_failed' ? '' : item.text || '',
       item.action || '',
       item.key ?? null,
       item.syncScope ?? null,
@@ -93,7 +109,7 @@
         text: typeof formatAccounts === 'function'
           ? formatAccounts(grouped.baseText || item.baseText, accounts, item)
           : grouped.text,
-        count: included ? grouped.count + 1 : grouped.count,
+        count: included && !grouped.transient ? grouped.count + 1 : grouped.count,
         time: now,
       };
       Object.assign(merged, repeatAction(grouped, item, merged.callbacks));
@@ -108,9 +124,10 @@
     if (repeated) {
       const merged = {
         ...repeated,
+        text: item.text || repeated.text,
         details: item.details || repeated.details,
-        count: repeated.count + 1,
-        time: now,
+        count: repeated.transient || repeated.countRepeats === false ? repeated.count : repeated.count + 1,
+        time: Math.max(repeated.time, now),
         ...repeatAction(repeated, item, (item.callbacks || [item.callback]).filter(Boolean)),
       };
       const rest = entries.filter(entry => entry.id !== repeated.id);
@@ -212,12 +229,18 @@
         ...entry, activeSyncIds, resolved: true, hasAction: false,
         actionState: 'success', actionStatus: text,
       };
-    });
+    }).filter(entry => !entry.transient || !entry.resolved);
     return {...log, entries, unseenError: log.unseenError && entries.some(entry => entry.level === 'error' && !entry.resolved)};
   }
 
+  function resolveImapReconciliation(log, accountId, finishedAt) {
+    const entries = log.entries.filter(entry => entry.kind !== 'imap_reconciliation' ||
+      entry.accountId !== accountId || entry.time > finishedAt);
+    return {...log, entries};
+  }
+
   function latestEntry(log) {
-    return log?.entries?.find(entry => !entry.resolved) || null;
+    return log?.entries?.find(entry => !entry.resolved && !entry.historyOnly) || null;
   }
 
   return {
@@ -228,9 +251,12 @@
     actionAvailable,
     beginAction,
     finishAction,
+    isTemporarySyncKind,
+    isObsoleteHistoryEntry,
     markSeen,
     clearLog,
     resolveSync,
+    resolveImapReconciliation,
     latestEntry,
   };
 });

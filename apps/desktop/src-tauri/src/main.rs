@@ -4,6 +4,7 @@
 mod activity;
 mod commands;
 mod diagnostics;
+mod window_behavior;
 
 use commands::AppState;
 use std::sync::Arc;
@@ -81,10 +82,32 @@ fn open_core() -> anyhow::Result<Option<Arc<Core>>> {
 /// Показать и сфокусировать главное окно (из трея/клика).
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn save_main_window_state(app: &tauri::AppHandle) {
+    let _ = app.save_window_state(WINDOW_STATE_FLAGS);
+}
+
+fn quit_application(app: &tauri::AppHandle) {
+    if app
+        .state::<AppState>()
+        .quitting
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    if !commands::resolve_undo_windows_on_quit(app) {
+        app.state::<AppState>()
+            .quitting
+            .store(false, Ordering::SeqCst);
+        return;
+    }
+    save_main_window_state(app);
+    app.exit(0);
 }
 
 pub(crate) fn default_data_dir() -> std::path::PathBuf {
@@ -132,6 +155,7 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
         syncing_aux: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         watching: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         quitting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        window_behavior: std::sync::Mutex::default(),
         reminders_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         outbox_work: Arc::new(tokio::sync::RwLock::new(())),
@@ -338,11 +362,7 @@ fn run() -> anyhow::Result<()> {
                         .ok()
                         .and_then(|actions| actions.get(&shortcut.to_string()).cloned());
                     let Some(action) = action else { return };
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                    }
+                    show_main_window(app);
                     let _ = app.emit("truemail-global-shortcut", action);
                 })
                 .build(),
@@ -405,6 +425,9 @@ fn run() -> anyhow::Result<()> {
                 // отбрасываются вместе с закрытием пулов.
                 let repair_core = core.clone();
                 tauri::async_runtime::block_on(async {
+                    if let Some(core) = core.as_ref() {
+                        window_behavior::load_settings(&state, &core.db).await;
+                    }
                     *state.core.write().await = core;
                 });
                 if let Some(repair_core) = repair_core {
@@ -438,13 +461,7 @@ fn run() -> anyhow::Result<()> {
                         show_main_window(app);
                         let _ = app.emit("truemail-global-shortcut", "compose");
                     }
-                    "tray_quit" => {
-                        // S-031: письма внутри окна отмены решаются до выхода.
-                        commands::resolve_undo_windows_on_quit(app);
-                        let _ = app.save_window_state(WINDOW_STATE_FLAGS);
-                        app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
-                        app.exit(0);
-                    }
+                    "tray_quit" => quit_application(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -525,20 +542,10 @@ fn run() -> anyhow::Result<()> {
             });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // Закрытие окна не завершает приложение, а прячет его в трей.
-            // Настоящий выход - только через пункт "Выход" в меню трея.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                if !app.state::<AppState>().quitting.load(Ordering::SeqCst) {
-                    api.prevent_close();
-                    let _ = app.save_window_state(WINDOW_STATE_FLAGS);
-                    let _ = window.hide();
-                }
-            }
-        })
+        .on_window_event(window_behavior::on_window_event)
         .invoke_handler(desktop_invoke_handler![
             commands::bootstrap_status,
+            window_behavior::minimize_main_window,
             commands::initialize_storage,
             commands::export_key_backup,
             commands::restore_key_backup,

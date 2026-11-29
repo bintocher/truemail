@@ -5283,6 +5283,25 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn is_user_takeaway(&self, operation: &OutboxOperation) -> Result<bool> {
+        if !matches!(operation.op_kind.as_str(), "move" | "delete") {
+            return Ok(false);
+        }
+        let payload: serde_json::Value = serde_json::from_str(&operation.payload)?;
+        if let Some(value) = payload["user_action"].as_bool() {
+            return Ok(value);
+        }
+        // Старые записи различают правило и автоматическую уборку черновика
+        // по ссылкам, которые существовали до поля user_action.
+        Ok(payload["rule_id"].is_null()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT NOT EXISTS(SELECT 1 FROM draft_submissions WHERE cleanup_operation_id=?)",
+            )
+            .bind(operation.id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// Привязать отказавшее действие к единственному подтверждённому письму
     /// после сверки. Действие остаётся отказавшим до ручного повтора.
     pub(crate) async fn rebind_stale_imap_operations(&self, account_id: i64) -> Result<()> {
@@ -9852,6 +9871,7 @@ pub(crate) async fn queue_takeaway_operation(
         "target_folder_id": target_id,
         "target_folder_path": target_path,
         "rule_id": rule_id,
+        "user_action": actor == TakeawayActor::User,
     });
     let inserted = sqlx::query(
         "INSERT INTO outbox_ops(account_id, message_id, op_kind, payload, status, next_attempt_at)

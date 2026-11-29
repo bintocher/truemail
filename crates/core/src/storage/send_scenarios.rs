@@ -8,6 +8,7 @@
 //! код о подмене не знает.
 
 use super::Db;
+use super::repo::OutboxOperation;
 use super::repo::test_storage::{TestDb, open_test_db};
 use crate::backend::{
     DiscoveredFolder, FolderSyncCursor, ImapDiscovery, MailBackend, OutgoingAttachment,
@@ -81,6 +82,24 @@ async fn a_submitted_draft_keeps_its_send_and_cleanup_in_the_same_transaction() 
         actions,
         vec![("send".into(), None), ("move".into(), Some(draft))]
     );
+    let (id, payload): (i64, String) =
+        sqlx::query_as("SELECT id,payload FROM outbox_ops WHERE op_kind='move'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let mut cleanup = OutboxOperation {
+        id,
+        account_id: account,
+        message_id: Some(draft),
+        op_kind: "move".into(),
+        payload,
+        attempts: 0,
+    };
+    assert!(!db.is_user_takeaway(&cleanup).await.unwrap());
+    let mut legacy: serde_json::Value = serde_json::from_str(&cleanup.payload).unwrap();
+    legacy.as_object_mut().unwrap().remove("user_action");
+    cleanup.payload = legacy.to_string();
+    assert!(!db.is_user_takeaway(&cleanup).await.unwrap());
     assert_eq!(
         db.cancel_send_operation(account, queued.operation_id)
             .await
