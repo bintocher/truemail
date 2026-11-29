@@ -7,6 +7,19 @@ versions use Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-11-30
+
+### Window behavior
+
+- General settings let you choose whether closing the window hides it in the notification area or quits the app.
+- When minimizing, you can keep the icon in the notification area, on the taskbar, or in both places.
+- If you choose to send waiting messages before quitting and the queue is busy, the app reports the problem and stays open.
+
+### Event journal
+
+- Temporary connection errors clear after recovery. A folder reconciliation warning appears once per account and clears when reconciliation succeeds.
+- If a move or deletion you started is stopped because server message identifiers changed, the journal keeps one record of the result without a repeat count.
+
 ## [0.3.10] - 2026-11-27
 
 ### Messages and drafts
