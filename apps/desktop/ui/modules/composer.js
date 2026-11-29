@@ -172,14 +172,14 @@ function activityTime(time,history=false){
 }
 function activityAccountsText(baseText,accounts,item){return window.errorPresentation.formatAccountErrorText(baseText,accounts,item.locale,item.translations);}
 function recordActivity(entry){
-  if(!window.tm?.recordUiActivity)return;
+  if(entry?.transient||!window.tm?.recordUiActivity)return;
   const record=entry?{
     id:`${activitySession}/${entry.id}`,time:entry.time,level:entry.level,kind:entry.kind||'notice',
     text:entry.text||'',details:entry.details||'',count:entry.count,actionStatus:entry.actionStatus||'',
   }:null;
   activityWrite=activityWrite.then(()=>window.tm.recordUiActivity(record)).catch(console.error);
 }
-function logActivity(item){const result=activityModel.addEntry(activityLog,item,Date.now(),activityLimit(window.limitsModel?.KEYS.activityLogEntries),activityAccountsText);activityLog=result.log;recordActivity(activityLog.entries.find(entry=>entry.id===result.id));renderActivity();return result;}
+function logActivity(item,time=Date.now()){const result=activityModel.addEntry(activityLog,item,time,activityLimit(window.limitsModel?.KEYS.activityLogEntries),activityAccountsText);activityLog=result.log;recordActivity(activityLog.entries.find(entry=>entry.id===result.id));renderActivity();return result;}
 async function loadActivityHistory(){
   if(activityHistoryLoading||!window.tm?.readUiActivity)return;
   activityHistoryLoading=true;
@@ -188,7 +188,7 @@ async function loadActivityHistory(){
     await activityWrite;
     const history=await window.tm.readUiActivity(500);
     if(generation!==activityHistoryGeneration)return;
-    activityHistory=history||[];
+    activityHistory=(history||[]).filter(entry=>!activityModel.isObsoleteHistoryEntry(entry));
     renderActivityPanel();
   }catch(error){console.error(error);}
   finally{activityHistoryLoading=false;}
@@ -270,7 +270,7 @@ function renderActivityPanel(){
     const row=document.createElement('div');row.className='activity-entry';row.dataset.level=entry.level;row.dataset.activityId=entry.id;
     const head=document.createElement('div');head.className='activity-entry-head';
     const time=document.createElement('span');time.className='activity-entry-time';time.textContent=activityTime(entry.time,true);
-    const text=document.createElement('span');text.className='activity-entry-text';text.textContent=entry.text;
+    const text=document.createElement('span');text.className='activity-entry-text';text.textContent=entry.resolved?entry.text:activitySyncText(entry);
     head.append(time,text);
     if(entry.count>1){const count=document.createElement('span');count.className='activity-count';count.textContent=`x${entry.count}`;head.appendChild(count);}
     const button=activityActionButton(entry,'activity-entry-action');if(button)head.appendChild(button);
@@ -311,7 +311,7 @@ window.logActivity=logActivity;
   });
   renderActivity();
 })();
-function errorToastItem(error,context={}){const account=coreAccounts.find(item=>item.id===Number(error?.account_id));const translations=errorTranslations();const presented=window.errorPresentation.presentError(error,{locale:wizardLocale,translations,connected:context.connected,account});return {level:'error',kind:presented.kind,accountId:presented.accountId,accounts:presented.accounts,baseText:presented.baseText,text:presented.text,details:presented.details,action:presented.action,actionLabel:presented.actionLabel,retryAt:presented.retryAt,hasAction:true,callback:errorAction(presented,context),groupByKind:presented.accountId!=null,syncScope:context.syncScope,locale:presented.locale,translations};}
+function errorToastItem(error,context={}){const account=coreAccounts.find(item=>item.id===Number(error?.account_id));const translations=errorTranslations();const presented=window.errorPresentation.presentError(error,{locale:wizardLocale,translations,connected:context.connected,account});return {level:'error',kind:presented.kind,accountId:presented.accountId,accounts:presented.accounts,baseText:presented.baseText,text:presented.text,details:presented.details,action:presented.action,actionLabel:presented.actionLabel,retryAt:presented.retryAt,hasAction:true,callback:errorAction(presented,context),groupByKind:presented.accountId!=null,syncScope:context.syncScope,transient:Boolean(context.syncScope)&&activityModel.isTemporarySyncKind(presented.kind),locale:presented.locale,translations};}
 function showApiError(error,context={}){return logActivity(errorToastItem(error,context));}
 // Сообщение с действием - это отдельная операция со своим обработчиком: два
 // переноса с одинаковым текстом дают две отмены, а не одну. Поэтому у него
@@ -346,6 +346,18 @@ function rememberSyncToast(scope,failure){
   return decision.show;
 }
 function activitySyncScope(scope){return scope==='auxiliary'||scope==='dav'?'auxiliary':'mail';}
+window.handleImapReconciliation=function({account_id:accountId,pending,time}){
+  if(pending){
+    const account=coreAccounts.find(item=>item.id===accountId);
+    const label=account?.display_name||account?.email;
+    const message=L('Действие с письмом остановлено. Проверяем папки после изменения номеров писем на сервере.',
+      'An action was stopped. Checking folders after the server changed message identifiers.');
+    logActivity({kind:'imap_reconciliation',accountId,text:label?`${label}. ${message}`:message,transient:true},time);
+    return;
+  }
+  activityLog=activityModel.resolveImapReconciliation(activityLog,accountId,time);
+  renderActivity();
+};
 function currentSyncOutcome(state,scope){
   if(state.account_id==null)return true;
   const time=state[`${scope}_finished_at`]??Date.parse(state.attempted_at);
@@ -358,7 +370,7 @@ function currentSyncOutcome(state,scope){
 function resolveActivitySync(scope,state){
   if(state.account_id==null)return;
   rememberSyncToast(scope,{account_id:state.account_id,status:'ready'});
-  const previous=activityLog.entries;
+  const previous=new Set(activityLog.entries);
   activityLog=activityModel.resolveSync(activityLog,state.account_id,scope,
     L('Синхронизация восстановлена.','Sync recovered.'),
     ids=>{
@@ -366,7 +378,7 @@ function resolveActivitySync(scope,state){
         .map(account=>account.display_name||account.email).filter(Boolean).join(', ');
       return labels?L(`Синхронизация восстановлена для ${labels}.`,`Sync recovered for ${labels}.`):'';
     });
-  activityLog.entries.forEach((entry,index)=>{if(entry!==previous[index])recordActivity(entry);});
+  activityLog.entries.forEach(entry=>{if(!previous.has(entry))recordActivity(entry);});
 }
 window.handleSyncState=function(state){
   if(!state)return;
@@ -397,6 +409,10 @@ window.handleSyncState=function(state){
     if(!currentSyncOutcome(state,completedScope))continue;
     settleSyncAction(state,completedScope);
     resolveActivitySync(completedScope,state);
+  }
+  if(state.scope==='all'&&completed.includes('mail')&&Number.isFinite(state.mail_finished_at)&&
+     !failures.some(failure=>activitySyncScope(failure.sync_scope)==='mail')){
+    activityLog=activityModel.resolveImapReconciliation(activityLog,state.account_id,state.mail_finished_at);
   }
   for(const failure of failures){
     failure.account_id=state.account_id;

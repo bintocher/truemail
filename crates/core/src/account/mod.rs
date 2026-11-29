@@ -2765,13 +2765,6 @@ impl AccountManager {
             }
         }
         if stale_identity {
-            if let Err(error) = self.sync_mail_account(account).await {
-                tracing::warn!(
-                    account_id = account.id,
-                    error_kind = error.code(),
-                    "сверка папки IMAP будет повторена при следующей синхронизации"
-                );
-            }
             return Err(crate::Error::ImapMessageIdentityChanged);
         }
         if delete_unavailable {

@@ -483,13 +483,22 @@ if(autostartToggle){
     catch(error){autostartToggle.classList.toggle('on');showToast(error);}
   });
 }
-// Куда девается окно по кнопке "свернуть": в трей или в панель задач.
-const minimizeTrayToggle=document.getElementById('minimizeTrayToggle');
-if(minimizeTrayToggle){
-  minimizeTrayToggle.addEventListener('click',()=>{
-    window.tmMinimizeToTray=minimizeTrayToggle.classList.contains('on');
-    window.updateMinimizeButtonLabel?.();
-    window.tm?.setSetting('minimize_to_tray',window.tmMinimizeToTray?'1':'0').catch(console.error);
+const closeActionSelect=document.getElementById('windowCloseAction');
+const minimizeActionSelect=document.getElementById('windowMinimizeAction');
+for(const [select,key] of [[closeActionSelect,'window_close_action'],[minimizeActionSelect,'window_minimize_action']]){
+  if(!select)continue;
+  select.addEventListener('change',async()=>{
+    const previous=select.dataset.savedValue||'tray';
+    select.disabled=true;
+    try{
+      await window.tm.setSetting(key,select.value);
+      select.dataset.savedValue=select.value;
+    }catch(error){
+      select.value=previous;
+      showToast(error);
+    }finally{
+      select.disabled=false;
+    }
   });
 }
 // Пункт truemail в меню "Отправить" проводника. Меню есть только в Windows,
@@ -596,10 +605,15 @@ if(notifyPositionSelect)notifyPositionSelect.onchange=e=>{window.tm?.setNotifyPo
 
 window.applyCoreSettings=function(settings){
   refreshSystemIntegrationToggles();
-  // По умолчанию прячем в трей: настройка появилась позже самой кнопки.
-  window.tmMinimizeToTray=settings.minimize_to_tray!=='0';
-  if(minimizeTrayToggle)minimizeTrayToggle.classList.toggle('on',window.tmMinimizeToTray);
-  window.updateMinimizeButtonLabel?.();
+  if(closeActionSelect){
+    closeActionSelect.value=settings.window_close_action==='exit'?'exit':'tray';
+    closeActionSelect.dataset.savedValue=closeActionSelect.value;
+  }
+  if(minimizeActionSelect){
+    const mode=settings.window_minimize_action??(settings.minimize_to_tray==='0'?'both':'tray');
+    minimizeActionSelect.value=['taskbar','both'].includes(mode)?mode:'tray';
+    minimizeActionSelect.dataset.savedValue=minimizeActionSelect.value;
+  }
   try{folderCounterModes=JSON.parse(settings.folder_counters||'{}')||{};}catch(_){folderCounterModes={};}
   try{smartCounterModes=JSON.parse(settings.smart_counters||'{}')||{};}catch(_){smartCounterModes={};}
   window.refreshSmartCounts?.();

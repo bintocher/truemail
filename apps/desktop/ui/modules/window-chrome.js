@@ -25,37 +25,11 @@
   }
   window.syncWindowMaximizeState=syncMaximizeState;
 
-  // Куда сворачивать - выбирает пользователь в настройках. По умолчанию в трей:
-  // программа и так живёт там, а скрытое окно освобождает память интерфейса.
-  // Клик до загрузки настроек ждёт их: иначе сохранённое "в панель задач" не
-  // действовало бы первые мгновения после запуска.
-  document.getElementById('winMinimize')?.addEventListener('click',async()=>{
-    // Ждём настоящее значение настройки, но не дольше секунды: кнопка окна не
-    // должна зависеть от того, дошла ли загрузка настроек до конца.
-    if(window.tmMinimizeToTray===undefined){
-      const waited=window.tmSettingsReady?.catch?.(()=>{})||Promise.resolve();
-      await Promise.race([waited,new Promise(resolve=>setTimeout(resolve,1000))]);
-    }
-    const toTray=window.tmMinimizeToTray!==false;
-    try{await (toTray?appWindow.hide():appWindow.minimize());}
-    catch(error){
-      console.error(error);
-      // Если спрятать окно не вышло, сворачиваем обычным способом: мёртвая
-      // кнопка хуже, чем сворачивание не туда, куда просил пользователь.
-      if(toTray)try{await appWindow.minimize();}catch(fallbackError){console.error(fallbackError);}
-    }
+  document.getElementById('winMinimize')?.addEventListener('click',()=>{
+    window.tm?.minimizeWindow().catch(error=>showToast(error));
   });
-  // Подпись кнопки следует за настройкой: иначе она обещала бы трей тем, кто
-  // выбрал обычное сворачивание.
-  const minimizeButton=document.getElementById('winMinimize');
-  window.updateMinimizeButtonLabel=function(){
-    if(!minimizeButton)return;
-    const toTray=window.tmMinimizeToTray!==false;
-    const label=toTray?L('Свернуть в трей','Minimize to tray'):L('Свернуть','Minimize');
-    minimizeButton.title=label;minimizeButton.setAttribute('aria-label',label);
-  };
   maximizeButton?.addEventListener('click',()=>appWindow.toggleMaximize().then(syncMaximizeState).catch(console.error));
-  // Закрытие прячет программу в трей - это решает обработчик CloseRequested в ядре.
+  // Закрытие окна обрабатывается в ядре по сохранённой настройке.
   document.getElementById('winClose')?.addEventListener('click',()=>appWindow.close().catch(console.error));
   appWindow.onResized?.(()=>syncMaximizeState()).catch?.(console.error);
   syncMaximizeState();
@@ -84,7 +58,6 @@
   // установки.
   window.restoreTitlebarState=function(){
     syncMaximizeState();
-    window.updateMinimizeButtonLabel?.();
     if(installing&&updateText)updateText.textContent=L('Обновление…','Updating…');
   };
   // Что нового в выпуске: окно показывается сразу по наведению на кнопку, без

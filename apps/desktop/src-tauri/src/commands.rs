@@ -52,9 +52,9 @@ pub struct AppState {
     pub outbox_work: Arc<tokio::sync::RwLock<()>>,
     pub api_server: Arc<tokio::sync::Mutex<Option<truemail_core::api::RunningApiServer>>>,
     pub shortcut_actions: Arc<std::sync::RwLock<HashMap<String, String>>>,
-    // true, когда пользователь выбрал "Выход" из трея: закрытие окна тогда
-    // действительно завершает приложение, а не сворачивает в трей.
+    // Выход или перезапуск уже начался.
     pub quitting: Arc<std::sync::atomic::AtomicBool>,
+    pub window_behavior: std::sync::Mutex<crate::window_behavior::WindowBehavior>,
     // Гарантирует единственный фоновый цикл напоминаний о встречах.
     pub reminders_started: Arc<std::sync::atomic::AtomicBool>,
     // Куда прижимать окно уведомлений; кэш настройки notify_position,
@@ -426,7 +426,7 @@ impl From<truemail_core::Error> for ApiError {
 
 pub(crate) type CmdResult<T> = Result<T, ApiError>;
 
-fn api_error(message: impl Into<String>) -> ApiError {
+pub(crate) fn api_error(message: impl Into<String>) -> ApiError {
     ApiError {
         message: message.into(),
     }
@@ -2077,6 +2077,7 @@ pub async fn restore_key_backup(
             });
         }
     };
+    crate::window_behavior::load_settings(&state, &opened.db).await;
     *state.core.write().await = Some(opened.clone());
     spawn_charset_repair(opened);
     Ok(())
@@ -2496,11 +2497,7 @@ pub async fn notify_open(
     message_id: Option<i64>,
     event_id: Option<i64>,
 ) -> CmdResult<()> {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    crate::show_main_window(&app);
     if let Some(id) = message_id {
         let _ = app.emit("truemail-open-message", id);
     }
@@ -4976,7 +4973,35 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                     }
                     Ok(_) => {}
                     Err(truemail_core::Error::ImapMessageIdentityChanged) => {
-                        let _ = outbox_app.emit("truemail-imap-action-rejected", outbox_account.id);
+                        let account_id = outbox_account.id;
+                        tracing::info!(
+                            account_id,
+                            "действия IMAP остановлены, начата сверка папок"
+                        );
+                        let _ = outbox_app.emit(
+                            "truemail-imap-reconciliation",
+                            serde_json::json!({"account_id": account_id, "pending": true,
+                                "time": chrono::Utc::now().timestamp_millis()}),
+                        );
+                        match outbox_core
+                            .accounts
+                            .sync_mail_account(&outbox_account)
+                            .await
+                        {
+                            Ok(result) if result.warnings.is_empty() => {
+                                let _ = outbox_app.emit(
+                                    "truemail-imap-reconciliation",
+                                    serde_json::json!({"account_id": account_id, "pending": false,
+                                        "time": chrono::Utc::now().timestamp_millis()}),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => tracing::warn!(
+                                account_id,
+                                error_kind = error.code(),
+                                "сверка папки IMAP будет повторена при следующей синхронизации"
+                            ),
+                        }
                         let _ = outbox_app.emit("truemail-data-changed", outbox_account.id);
                     }
                     Err(truemail_core::Error::PermanentDeleteUnavailable) => {
@@ -5066,12 +5091,7 @@ pub async fn draft_already_submitted(state: State<'_, AppState>, draft_id: i64) 
         .await?)
 }
 
-/// Письма внутри окна отмены при выходе из программы через меню трея.
-///
-/// Вопрос задаётся только здесь: закрытие окна прячет программу в трей и работу
-/// не заканчивает, поэтому там спрашивать не о чем (specs/undo-send.md, S-031,
-/// S-032). Ответ выполняется до завершения работы: выбранная отправка идёт
-/// немедленно, а отказ оставляет письма ждать следующего запуска.
+/// Решение об отправке писем с действующим окном отмены при выходе из программы.
 pub fn resolve_undo_windows_on_quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     let core = tauri::async_runtime::block_on(async { state.core.read().await.clone() });
@@ -5857,12 +5877,20 @@ pub async fn all_settings(state: State<'_, AppState>) -> CmdResult<HashMap<Strin
 
 #[tauri::command]
 pub async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
-    let _storage = if key == "composer_draft" {
+    let window_setting = matches!(
+        key.as_str(),
+        crate::window_behavior::CLOSE_ACTION | crate::window_behavior::MINIMIZE_ACTION
+    );
+    let _storage = if key == "composer_draft" || window_setting {
         Some(state.outbox_work.read().await)
     } else {
         None
     };
-    Ok(core(&state).await?.db.set_setting(&key, &value).await?)
+    core(&state).await?.db.set_setting(&key, &value).await?;
+    if window_setting && let Ok(mut behavior) = state.window_behavior.lock() {
+        behavior.set(&key, &value);
+    }
+    Ok(())
 }
 
 /// Раздел настроек пределов целиком: разделы и поля. Одним ответом, а не

@@ -398,7 +398,7 @@ test('журнал загружает записи с диска, не пере�
   assert.ok(app.calls.some(call=>call.command==='recordUiActivity'&&call.args[0]===null));
 });
 
-test('успех почты убирает сбой только восстановившегося ящика, прежний текст остаётся в журнале', async () => {
+test('временная ошибка исчезает из журнала после восстановления всех затронутых ящиков', async () => {
   const app = await errorApp({accounts:[ACCOUNT,{id:2,email:'second@example.test',display_name:'Второй ящик'}]});
   const sync = app.sandbox.window.handleSyncState;
   const failure = {scope:'mail',status:'error',error_kind:'network_unavailable',retries_exhausted:true};
@@ -410,13 +410,49 @@ test('успех почты убирает сбой только восстан�
   sync({account_id:1,scope:'all',status:'ready',mail_synced:true});
   assert.doesNotMatch(statusText(app), /Мой ящик/);
   assert.match(statusText(app), /Второй ящик/);
+  assert.doesNotMatch(entryText(entries(app)[0]), /Мой ящик/);
   sync({account_id:2,scope:'mail',status:'ready'});
   assert.equal(statusText(app), '');
-  assert.match(entryText(entries(app)[0]), /Мой ящик.*Второй ящик/);
-  assert.equal(entries(app)[0].querySelector('.activity-entry-action'), null);
+  assert.equal(entries(app).length, 0);
+  await app.settle(3);
+  assert.equal(app.calls.some(call=>call.command==='recordUiActivity'), false);
   sync({...failure,account_id:1});
   assert.match(statusText(app), /Мой ящик/);
-  assert.equal(entries(app).length, 2);
+  assert.equal(entries(app).length, 1);
+});
+
+test('сверка IMAP снимает только своё предупреждение и не показывает счётчик повторов', async () => {
+  const app = await errorApp({accounts:[ACCOUNT,{id:2,email:'second@example.test',display_name:'Второй ящик'}]});
+  const reconciliation=app.sandbox.window.handleImapReconciliation;
+  const sync=app.sandbox.window.handleSyncState;
+  const time=Date.now();
+  reconciliation({account_id:1,pending:true,time});
+  reconciliation({account_id:1,pending:true,time:time+1});
+  reconciliation({account_id:2,pending:true,time});
+  assert.equal(entries(app).length,2);
+  assert.equal(app.document.querySelectorAll('#activityPanel .activity-count').length,0);
+  reconciliation({account_id:1,pending:false,time});
+  sync({account_id:2,scope:'mail',status:'ready',mail_finished_at:time+2});
+  assert.equal(entries(app).length,2);
+  sync({account_id:2,scope:'all',status:'ready',mail_synced:true,mail_finished_at:time+3,
+    warnings:[{kind:'network_unavailable',sync_scope:'mail'}]});
+  assert.equal(entries(app).length,2);
+  reconciliation({account_id:1,pending:false,time:time+2});
+  assert.match(entryText(entries(app)[0]),/Второй ящик/);
+  sync({account_id:2,scope:'all',status:'ready',mail_synced:true,mail_finished_at:time+4});
+  assert.equal(entries(app).length,0);
+});
+
+test('журнал скрывает сохранённые старой версией сообщения об устранённых сбоях', async () => {
+  const time=Date.now();
+  const app=await errorApp({bridge:{readUiActivity:()=>[
+    {id:'old/1',time,level:'info',kind:'notice',text:'Действие с письмом остановлено. Сервер изменил номера писем. Обновите папку и проверьте письмо перед повтором.',count:83},
+    {id:'old/2',time,level:'error',kind:'network_unavailable',text:'Нет соединения с сетью.',actionStatus:'Синхронизация восстановлена.',count:1},
+    {id:'old/3',time,level:'error',kind:'invalid_credentials',text:'Требуется вход.',count:1},
+  ]}});
+  app.document.getElementById('statusbarText').click();
+  await app.settle(3);
+  assert.deepEqual(entries(app).map(entryText),['Требуется вход.']);
 });
 
 test('позднее событие об успехе не скрывает более свежий сбой', async () => {
