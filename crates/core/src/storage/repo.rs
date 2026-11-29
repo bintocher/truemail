@@ -5283,26 +5283,23 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn is_user_takeaway(&self, operation: &OutboxOperation) -> bool {
+    pub(crate) async fn is_user_takeaway(&self, operation: &OutboxOperation) -> Result<bool> {
         if !matches!(operation.op_kind.as_str(), "move" | "delete") {
-            return false;
+            return Ok(false);
         }
-        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&operation.payload) else {
-            return false;
-        };
+        let payload: serde_json::Value = serde_json::from_str(&operation.payload)?;
         if let Some(value) = payload["user_action"].as_bool() {
-            return value;
+            return Ok(value);
         }
         // Старые записи различают правило и автоматическую уборку черновика
         // по ссылкам, которые существовали до поля user_action.
-        payload["rule_id"].is_null()
+        Ok(payload["rule_id"].is_null()
             && sqlx::query_scalar::<_, bool>(
                 "SELECT NOT EXISTS(SELECT 1 FROM draft_submissions WHERE cleanup_operation_id=?)",
             )
             .bind(operation.id)
             .fetch_one(&self.pool)
-            .await
-            .unwrap_or(false)
+            .await?)
     }
 
     /// Привязать отказавшее действие к единственному подтверждённому письму

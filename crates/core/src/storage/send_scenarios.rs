@@ -95,11 +95,11 @@ async fn a_submitted_draft_keeps_its_send_and_cleanup_in_the_same_transaction() 
         payload,
         attempts: 0,
     };
-    assert!(!db.is_user_takeaway(&cleanup).await);
+    assert!(!db.is_user_takeaway(&cleanup).await.unwrap());
     let mut legacy: serde_json::Value = serde_json::from_str(&cleanup.payload).unwrap();
     legacy.as_object_mut().unwrap().remove("user_action");
     cleanup.payload = legacy.to_string();
-    assert!(!db.is_user_takeaway(&cleanup).await);
+    assert!(!db.is_user_takeaway(&cleanup).await.unwrap());
     assert_eq!(
         db.cancel_send_operation(account, queued.operation_id)
             .await

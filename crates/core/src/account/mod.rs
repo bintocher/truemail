@@ -2750,8 +2750,15 @@ impl AccountManager {
                     .map(|()| completed += 1),
                 Err(crate::Error::ImapMessageIdentityChanged) => {
                     stale_identity = true;
-                    if !user_action_stopped && self.db.is_user_takeaway(&operation).await {
-                        user_action_stopped = true;
+                    if !user_action_stopped {
+                        match self.db.is_user_takeaway(&operation).await {
+                            Ok(manual) => user_action_stopped = manual,
+                            Err(error) => tracing::warn!(
+                                operation = operation.id,
+                                error_kind = error.code(),
+                                "не удалось определить, кто запустил действие с письмом"
+                            ),
+                        }
                     }
                     self.db.reject_stale_imap_operation(&operation).await
                 }
@@ -2813,13 +2820,14 @@ impl AccountManager {
     }
 
     async fn reconcile_outbox_imap(&self, account: &Account) -> Result<ConnectedAccountSync> {
-        let _permit = self
-            .sync_registry
-            .semaphore(account.id)
-            .await
-            .acquire_owned()
-            .await
-            .map_err(|error| crate::Error::Other(error.to_string()))?;
+        let semaphore = self.sync_registry.semaphore(account.id).await;
+        let _permit =
+            tokio::time::timeout(std::time::Duration::from_secs(5), semaphore.acquire_owned())
+                .await
+                .map_err(|_| {
+                    crate::Error::Other("Предыдущая синхронизация ещё выполняется".into())
+                })?
+                .map_err(|error| crate::Error::Other(error.to_string()))?;
         self.sync_mail_account_inner(account, false).await
     }
 
