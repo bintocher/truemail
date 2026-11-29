@@ -4965,7 +4965,13 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                 wakeup_signal.as_mut().enable();
                 match outbox_core
                     .accounts
-                    .process_mail_outbox(&outbox_account)
+                    .process_mail_outbox_with_reconciliation(&outbox_account, |pending| {
+                        let _ = outbox_app.emit(
+                            "truemail-imap-reconciliation",
+                            serde_json::json!({"account_id": outbox_account.id, "pending": pending,
+                                "time": chrono::Utc::now().timestamp_millis()}),
+                        );
+                    })
                     .await
                 {
                     Ok(count) if count > 0 => {
@@ -4973,35 +4979,6 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                     }
                     Ok(_) => {}
                     Err(truemail_core::Error::ImapMessageIdentityChanged) => {
-                        let account_id = outbox_account.id;
-                        tracing::info!(
-                            account_id,
-                            "действия IMAP остановлены, начата сверка папок"
-                        );
-                        let _ = outbox_app.emit(
-                            "truemail-imap-reconciliation",
-                            serde_json::json!({"account_id": account_id, "pending": true,
-                                "time": chrono::Utc::now().timestamp_millis()}),
-                        );
-                        match outbox_core
-                            .accounts
-                            .sync_mail_account(&outbox_account)
-                            .await
-                        {
-                            Ok(result) if result.warnings.is_empty() => {
-                                let _ = outbox_app.emit(
-                                    "truemail-imap-reconciliation",
-                                    serde_json::json!({"account_id": account_id, "pending": false,
-                                        "time": chrono::Utc::now().timestamp_millis()}),
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(error) => tracing::warn!(
-                                account_id,
-                                error_kind = error.code(),
-                                "сверка папки IMAP будет повторена при следующей синхронизации"
-                            ),
-                        }
                         let _ = outbox_app.emit("truemail-data-changed", outbox_account.id);
                     }
                     Err(truemail_core::Error::PermanentDeleteUnavailable) => {

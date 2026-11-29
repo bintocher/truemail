@@ -101,10 +101,10 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let state = app.state::<AppState>();
     match event {
         WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
             if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            api.prevent_close();
             let exit = state
                 .window_behavior
                 .lock()

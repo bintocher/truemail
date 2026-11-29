@@ -350,8 +350,8 @@ window.handleImapReconciliation=function({account_id:accountId,pending,time}){
   if(pending){
     const account=coreAccounts.find(item=>item.id===accountId);
     const label=account?.display_name||account?.email;
-    const message=L('Действие с письмом остановлено. Проверяем папки после изменения номеров писем на сервере.',
-      'An action was stopped. Checking folders after the server changed message identifiers.');
+    const message=L('Действие с письмом остановлено. Требуется сверка папок с сервером.',
+      'An action was stopped. The folders need to be checked against the server.');
     logActivity({kind:'imap_reconciliation',accountId,text:label?`${label}. ${message}`:message,transient:true},time);
     return;
   }

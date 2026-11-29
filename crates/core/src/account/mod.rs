@@ -2678,6 +2678,15 @@ impl AccountManager {
 
     /// Доставить накопленные локальные операции с ограниченным retry/backoff.
     pub async fn process_mail_outbox(&self, account: &Account) -> Result<usize> {
+        self.process_mail_outbox_with_reconciliation(account, |_| {})
+            .await
+    }
+
+    pub async fn process_mail_outbox_with_reconciliation(
+        &self,
+        account: &Account,
+        mut reconciliation_pending: impl FnMut(bool),
+    ) -> Result<usize> {
         if account.provider == Provider::Exchange
             && !self
                 .exchange_outbox_repaired
@@ -2765,6 +2774,20 @@ impl AccountManager {
             }
         }
         if stale_identity {
+            tracing::info!(
+                account_id = account.id,
+                "действия IMAP остановлены, начата сверка папок"
+            );
+            reconciliation_pending(true);
+            match self.sync_mail_account(account).await {
+                Ok(result) if result.warnings.is_empty() => reconciliation_pending(false),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    account_id = account.id,
+                    error_kind = error.code(),
+                    "сверка папки IMAP будет повторена при следующей синхронизации"
+                ),
+            }
             return Err(crate::Error::ImapMessageIdentityChanged);
         }
         if delete_unavailable {
