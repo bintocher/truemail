@@ -38,6 +38,7 @@ use crate::model::{
 use crate::storage::Db;
 use crate::storage::repo::AuxiliarySaveResult;
 use base64::Engine as _;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Состояние сервера в том виде, в каком его хранит локальная база.
@@ -804,24 +805,26 @@ mod sync_registry_tests {
 
 #[derive(Default)]
 struct SyncRegistry {
-    locks:
-        tokio::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::Semaphore>>>,
+    locks: tokio::sync::Mutex<std::collections::HashMap<i64, Arc<tokio::sync::Semaphore>>>,
 }
 
 impl SyncRegistry {
+    async fn semaphore(&self, account_id: i64) -> Arc<tokio::sync::Semaphore> {
+        self.locks
+            .lock()
+            .await
+            .entry(account_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+    }
+
     async fn exclusive<T>(
         &self,
         account_id: i64,
         _kind: SyncKind,
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let semaphore = self
-            .locks
-            .lock()
-            .await
-            .entry(account_id)
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .clone();
+        let semaphore = self.semaphore(account_id).await;
         let _permit = semaphore.try_acquire_owned().map_err(|_| {
             crate::Error::Other(format!(
                 "синхронизация аккаунта {account_id} уже выполняется"
@@ -2747,11 +2750,7 @@ impl AccountManager {
                     .map(|()| completed += 1),
                 Err(crate::Error::ImapMessageIdentityChanged) => {
                     stale_identity = true;
-                    if matches!(operation.op_kind.as_str(), "move" | "delete")
-                        && let Ok(payload) =
-                            serde_json::from_str::<serde_json::Value>(&operation.payload)
-                        && payload["rule_id"].is_null()
-                    {
+                    if !user_action_stopped && self.db.is_user_takeaway(&operation).await {
                         user_action_stopped = true;
                     }
                     self.db.reject_stale_imap_operation(&operation).await
@@ -2794,7 +2793,7 @@ impl AccountManager {
             report_reconciliation(ImapReconciliation::Required {
                 user_action_stopped,
             });
-            match self.sync_mail_account(account).await {
+            match self.reconcile_outbox_imap(account).await {
                 Ok(result) if result.warnings.is_empty() => {
                     report_reconciliation(ImapReconciliation::Completed);
                 }
@@ -2811,6 +2810,17 @@ impl AccountManager {
             return Err(crate::Error::PermanentDeleteUnavailable);
         }
         Ok(completed)
+    }
+
+    async fn reconcile_outbox_imap(&self, account: &Account) -> Result<ConnectedAccountSync> {
+        let _permit = self
+            .sync_registry
+            .semaphore(account.id)
+            .await
+            .acquire_owned()
+            .await
+            .map_err(|error| crate::Error::Other(error.to_string()))?;
+        self.sync_mail_account_inner(account, false).await
     }
 
     /// Передать одно письмо очереди отправки серверу.

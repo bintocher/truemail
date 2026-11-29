@@ -100,7 +100,12 @@ fn quit_application(app: &tauri::AppHandle) {
     {
         return;
     }
-    commands::resolve_undo_windows_on_quit(app);
+    if !commands::resolve_undo_windows_on_quit(app) {
+        app.state::<AppState>()
+            .quitting
+            .store(false, Ordering::SeqCst);
+        return;
+    }
     save_main_window_state(app);
     app.exit(0);
 }

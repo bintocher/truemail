@@ -5077,19 +5077,19 @@ pub async fn draft_already_submitted(state: State<'_, AppState>, draft_id: i64) 
 }
 
 /// Решение об отправке писем с действующим окном отмены при выходе из программы.
-pub fn resolve_undo_windows_on_quit(app: &AppHandle) {
+pub fn resolve_undo_windows_on_quit(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     let core = tauri::async_runtime::block_on(async { state.core.read().await.clone() });
-    let Some(core) = core else { return };
+    let Some(core) = core else { return true };
     let waiting = match tauri::async_runtime::block_on(core.db.startup_send_state()) {
         Ok(state) => state.pending.len(),
         Err(error) => {
             tracing::warn!(%error, "очередь отправки при выходе не прочитана");
-            return;
+            return true;
         }
     };
     if waiting == 0 {
-        return;
+        return true;
     }
     let answer = rfd::MessageDialog::new()
         .set_title("truemail")
@@ -5100,29 +5100,22 @@ pub fn resolve_undo_windows_on_quit(app: &AppHandle) {
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
     if answer != rfd::MessageDialogResult::Yes {
-        return;
+        return true;
     }
-    tauri::async_runtime::block_on(async move {
-        let Ok(shared_work) = state.outbox_work.try_read() else {
-            return;
+    let can_quit = tauri::async_runtime::block_on(async move {
+        let Ok(_work) = state.outbox_work.try_write() else {
+            return false;
         };
         let Some(core) = state.core.read().await.clone() else {
-            return;
+            return false;
+        };
+        let Ok(accounts) = core.db.list_accounts().await else {
+            return false;
         };
         if let Err(error) = core.db.release_undo_windows().await {
             tracing::warn!(%error, "окна отмены не отпущены при выходе");
-            return;
+            return false;
         }
-        drop(shared_work);
-        let Ok(_exclusive_work) = state.outbox_work.try_write() else {
-            return;
-        };
-        let Some(core) = state.core.read().await.clone() else {
-            return;
-        };
-        let Ok(accounts) = core.db.list_accounts().await else {
-            return;
-        };
         for account in accounts.into_iter().filter(|account| account.enabled) {
             // Выход не должен зависнуть на недоступном сервере: письмо,
             // которое не успело уйти, остаётся в очереди и уйдёт при следующем
@@ -5133,7 +5126,16 @@ pub fn resolve_undo_windows_on_quit(app: &AppHandle) {
             )
             .await;
         }
+        true
     });
+    if !can_quit {
+        rfd::MessageDialog::new()
+            .set_title("truemail")
+            .set_description("Не удалось начать отправку. Программа остаётся открытой. Повторите выход чуть позже.")
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+    }
+    can_quit
 }
 
 /// Длительность окна отмены: одно значение на все ящики (S-011, S-014).

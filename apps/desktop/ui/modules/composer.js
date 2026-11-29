@@ -353,7 +353,7 @@ window.handleImapReconciliation=function({account_id:accountId,pending,time,user
     if(userActionStopped){
       const message=L('Перенос или удаление письма остановлено. Обновите папку и проверьте письмо перед повтором.',
         'A move or deletion was stopped. Refresh the folder and check the message before retrying.');
-      logActivity({kind:'imap_action_failed',level:'error',accountId,text:label?`${label}. ${message}`:message,countRepeats:false},time);
+      logActivity({kind:'imap_action_failed',level:'error',accountId,text:label?`${label}. ${message}`:message,countRepeats:false,historyOnly:true},time);
     }
     const message=L('Требуется сверка папок с сервером после изменения номеров писем.',
       'The folders need to be checked after the server changed message identifiers.');

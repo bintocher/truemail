@@ -240,7 +240,7 @@
   }
 
   function latestEntry(log) {
-    return log?.entries?.find(entry => !entry.resolved) || null;
+    return log?.entries?.find(entry => !entry.resolved && !entry.historyOnly) || null;
   }
 
   return {

@@ -453,6 +453,7 @@ test('успешная сверка IMAP сохраняет итог остан�
   reconciliation({account_id:1,pending:false,time:time+1});
   assert.equal(entries(app).length,1);
   assert.match(entryText(entries(app)[0]),/Перенос или удаление письма остановлено/);
+  assert.equal(statusText(app),'');
   assert.equal(entries(app)[0].querySelector('.activity-count'),null);
   await app.settle(3);
   assert.deepEqual(app.calls.filter(call=>call.command==='recordUiActivity').map(call=>call.args[0].kind),
