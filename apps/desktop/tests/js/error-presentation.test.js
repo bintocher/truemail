@@ -443,6 +443,22 @@ test('сверка IMAP снимает только своё предупреж�
   assert.equal(entries(app).length,0);
 });
 
+test('успешная сверка IMAP сохраняет итог остановленного пользователем переноса или удаления', async () => {
+  const app = await errorApp();
+  const reconciliation=app.sandbox.window.handleImapReconciliation;
+  const time=Date.now();
+  const pending={account_id:1,pending:true,time,user_action_stopped:true};
+  reconciliation(pending);
+  reconciliation(pending);
+  reconciliation({account_id:1,pending:false,time:time+1});
+  assert.equal(entries(app).length,1);
+  assert.match(entryText(entries(app)[0]),/Перенос или удаление письма остановлено/);
+  assert.equal(entries(app)[0].querySelector('.activity-count'),null);
+  await app.settle(3);
+  assert.deepEqual(app.calls.filter(call=>call.command==='recordUiActivity').map(call=>call.args[0].kind),
+    ['imap_action_failed','imap_action_failed']);
+});
+
 test('журнал скрывает сохранённые старой версией сообщения об устранённых сбоях', async () => {
   const time=Date.now();
   const app=await errorApp({bridge:{readUiActivity:()=>[

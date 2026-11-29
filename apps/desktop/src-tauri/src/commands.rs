@@ -4965,10 +4965,18 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                 wakeup_signal.as_mut().enable();
                 match outbox_core
                     .accounts
-                    .process_mail_outbox_with_reconciliation(&outbox_account, |pending| {
+                    .process_mail_outbox_with_reconciliation(&outbox_account, |progress| {
+                        use truemail_core::account::ImapReconciliation;
+                        let (pending, user_action_stopped) = match progress {
+                            ImapReconciliation::Required {
+                                user_action_stopped,
+                            } => (true, user_action_stopped),
+                            ImapReconciliation::Completed => (false, false),
+                        };
                         let _ = outbox_app.emit(
                             "truemail-imap-reconciliation",
                             serde_json::json!({"account_id": outbox_account.id, "pending": pending,
+                                "user_action_stopped": user_action_stopped,
                                 "time": chrono::Utc::now().timestamp_millis()}),
                         );
                     })

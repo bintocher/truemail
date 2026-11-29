@@ -346,12 +346,17 @@ function rememberSyncToast(scope,failure){
   return decision.show;
 }
 function activitySyncScope(scope){return scope==='auxiliary'||scope==='dav'?'auxiliary':'mail';}
-window.handleImapReconciliation=function({account_id:accountId,pending,time}){
+window.handleImapReconciliation=function({account_id:accountId,pending,time,user_action_stopped:userActionStopped}){
   if(pending){
     const account=coreAccounts.find(item=>item.id===accountId);
     const label=account?.display_name||account?.email;
-    const message=L('Действие с письмом остановлено. Требуется сверка папок с сервером.',
-      'An action was stopped. The folders need to be checked against the server.');
+    if(userActionStopped){
+      const message=L('Перенос или удаление письма остановлено. Обновите папку и проверьте письмо перед повтором.',
+        'A move or deletion was stopped. Refresh the folder and check the message before retrying.');
+      logActivity({kind:'imap_action_failed',level:'error',accountId,text:label?`${label}. ${message}`:message,countRepeats:false},time);
+    }
+    const message=L('Требуется сверка папок с сервером после изменения номеров писем.',
+      'The folders need to be checked after the server changed message identifiers.');
     logActivity({kind:'imap_reconciliation',accountId,text:label?`${label}. ${message}`:message,transient:true},time);
     return;
   }

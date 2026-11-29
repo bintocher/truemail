@@ -1005,6 +1005,11 @@ pub struct ConnectedAccountSync {
     pub warnings: Vec<SyncWarning>,
 }
 
+pub enum ImapReconciliation {
+    Required { user_action_stopped: bool },
+    Completed,
+}
+
 /// Структурированное предупреждение частично успешного прохода. Вид ошибки
 /// нужен интерфейсу для общей таблицы текста, а исходная причина остаётся
 /// только в подробностях.
@@ -2685,7 +2690,7 @@ impl AccountManager {
     pub async fn process_mail_outbox_with_reconciliation(
         &self,
         account: &Account,
-        mut reconciliation_pending: impl FnMut(bool),
+        mut report_reconciliation: impl FnMut(ImapReconciliation),
     ) -> Result<usize> {
         if account.provider == Provider::Exchange
             && !self
@@ -2716,6 +2721,7 @@ impl AccountManager {
         let token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
         let mut stale_identity = false;
+        let mut user_action_stopped = false;
         let mut delete_unavailable = false;
         for operation in operations {
             let applied = if operation.op_kind == "append_sent" {
@@ -2741,6 +2747,13 @@ impl AccountManager {
                     .map(|()| completed += 1),
                 Err(crate::Error::ImapMessageIdentityChanged) => {
                     stale_identity = true;
+                    if matches!(operation.op_kind.as_str(), "move" | "delete")
+                        && let Ok(payload) =
+                            serde_json::from_str::<serde_json::Value>(&operation.payload)
+                        && payload["rule_id"].is_null()
+                    {
+                        user_action_stopped = true;
+                    }
                     self.db.reject_stale_imap_operation(&operation).await
                 }
                 Err(error @ crate::Error::PermanentDeleteUnavailable) => {
@@ -2778,9 +2791,13 @@ impl AccountManager {
                 account_id = account.id,
                 "действия IMAP остановлены, начата сверка папок"
             );
-            reconciliation_pending(true);
+            report_reconciliation(ImapReconciliation::Required {
+                user_action_stopped,
+            });
             match self.sync_mail_account(account).await {
-                Ok(result) if result.warnings.is_empty() => reconciliation_pending(false),
+                Ok(result) if result.warnings.is_empty() => {
+                    report_reconciliation(ImapReconciliation::Completed);
+                }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(
                     account_id = account.id,

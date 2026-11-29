@@ -40,7 +40,7 @@
       item.level || 'info',
       item.kind || 'notice',
       item.accountId ?? null,
-      item.kind === 'imap_reconciliation' ? '' : item.text || '',
+      item.kind === 'imap_reconciliation' || item.kind === 'imap_action_failed' ? '' : item.text || '',
       item.action || '',
       item.key ?? null,
       item.syncScope ?? null,
@@ -126,7 +126,7 @@
         ...repeated,
         text: item.text || repeated.text,
         details: item.details || repeated.details,
-        count: repeated.transient ? repeated.count : repeated.count + 1,
+        count: repeated.transient || repeated.countRepeats === false ? repeated.count : repeated.count + 1,
         time: Math.max(repeated.time, now),
         ...repeatAction(repeated, item, (item.callbacks || [item.callback]).filter(Boolean)),
       };
