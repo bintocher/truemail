@@ -1,17 +1,21 @@
 name: Release
 
-# Только main. Релиз публикуется, когда версия в Cargo.toml выросла - для
-# существующего тега сборка пропускается. Схема: meta создаёт черновик релиза,
-# три платформы параллельно собирают и заливают ассеты, manifest собирает
-# updater latest.json и публикует релиз.
+# Выпуск выбранного коммита main запускается только по отдельной команде.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Коммит main
+        required: true
+        type: string
+      expected_tag:
+        description: Тег версии
+        required: true
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -30,6 +34,7 @@ env:
 
 jobs:
   meta:
+    if: github.ref == 'refs/heads/main' && github.actor == 'bintocher' && github.triggering_actor == 'bintocher'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -37,10 +42,16 @@ jobs:
       publish: ${{ steps.gate.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
-      - name: Версия из Cargo.toml
+      - name: Сверить коммит и тег
         id: version
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_TAG: ${{ inputs.expected_tag }}
         run: |
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$version" = "$EXPECTED_TAG"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "Версия: $version"
@@ -50,20 +61,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if gh release view "$TAG" --json isDraft -q .isDraft >/dev/null 2>&1; then
-            if [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = "true" ]; then
-              # Остатки прерванного прогона: пересоздаём черновик начисто.
-              gh release delete "$TAG" --yes
+          remote_tag=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          tag_sha=$(awk '$2 ~ /\^\{\}$/ { peeled=$1 } $2 !~ /\^\{\}$/ { direct=$1 } END { print peeled ? peeled : direct }' <<< "$remote_tag")
+          test -z "$tag_sha" || test "$tag_sha" = "$GITHUB_SHA"
+          echo "create=false" >> "$GITHUB_OUTPUT"
+          if release=$(gh release view "$TAG" --json isDraft,targetCommitish); then
+            if [ "$(jq -r .isDraft <<< "$release")" = "true" ]; then
+              test "$(jq -r .targetCommitish <<< "$release")" = "$GITHUB_SHA"
               echo "publish=true" >> "$GITHUB_OUTPUT"
             else
-              echo "Релиз $TAG уже опубликован - сборка пропускается"
+              echo "Релиз $TAG уже опубликован"
               echo "publish=false" >> "$GITHUB_OUTPUT"
             fi
           else
+            echo "create=true" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Черновик релиза
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.gate.outputs.create == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -356,5 +371,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+          remote_tag=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          tag_sha=$(awk '$2 ~ /\^\{\}$/ { peeled=$1 } $2 !~ /\^\{\}$/ { direct=$1 } END { print peeled ? peeled : direct }' <<< "$remote_tag")
+          test -z "$tag_sha" || test "$tag_sha" = "$GITHUB_SHA"
           gh release upload "$TAG" latest.json --clobber
           gh release edit "$TAG" --draft=false --latest
