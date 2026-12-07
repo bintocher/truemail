@@ -7,6 +7,7 @@ mod jmap;
 mod mail_image;
 mod smtp;
 
+pub(crate) use ews::legacy_calendar_description;
 pub use ews::{EwsBackend, EwsTimeouts, OofState, discover_ews_url};
 pub use imap::{
     DiscoveredFlagUpdate, DiscoveredFolder, DiscoveredMessage, FolderSyncCursor, ImapDiscovery,

@@ -822,6 +822,56 @@ mod tests {
         key
     }
 
+    #[tokio::test]
+    async fn stored_exchange_events_expose_readable_descriptions() {
+        let db = open_test_db("exchange-calendar-description").await;
+        sqlx::query(
+            "INSERT INTO accounts (id, uuid, email, provider, backend_kind, auth_kind)
+             VALUES (1, 'account-1', 'user@example.test', 'exchange', 'ews', 'password')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO calendars (id, account_id, name, kind, url)
+             VALUES (1, 1, 'Exchange', 'exchange', 'ews-calendar:calendar'),
+                    (2, 1, 'Другой календарь', 'caldav', 'https://example.test/calendar')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let html = "<html><head><title>Служебное поле</title></head><body><p>Описание встречи</p></body></html>";
+        sqlx::query(
+            "INSERT INTO events (id, calendar_id, summary, description, dtstart, remote_url)
+             VALUES (1, 1, 'Старая встреча', ?, '20261207T120000Z', 'ews-event:old'),
+                    (2, 1, 'Текстовое описание', '<html> - пример тега', '20261207T130000Z', 'ews-event:text'),
+                    (3, 2, 'Другая встреча', ?, '20261207T140000Z', 'https://example.test/calendar/event.ics')",
+        )
+        .bind(html)
+        .bind(html)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let (_, events) = db.list_calendars_and_events().await.unwrap();
+        assert_eq!(events[0].description.as_deref(), Some("Описание встречи"));
+        assert_eq!(
+            events[1].description.as_deref(),
+            Some("<html> - пример тега")
+        );
+        assert_eq!(events[2].description.as_deref(), Some(html));
+        let context = db.event_for_response(1).await.unwrap().unwrap();
+        assert_eq!(
+            context.event.description.as_deref(),
+            Some("Описание встречи")
+        );
+        let stored: String = sqlx::query_scalar("SELECT description FROM events WHERE id=1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, html);
+    }
+
     /// Уже применённая миграция неизменна. Если её текст правят задним числом,
     /// контрольная сумма расходится с записанной в базе, и обновление обязано
     /// встать: применить новый текст поверх старой базы уже нельзя, а молча
