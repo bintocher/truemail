@@ -4329,14 +4329,31 @@ impl Db {
         // запись без срока годности лежала бы вечно и однажды досталась бы
         // письму с тем же заголовком.
         let age = format!("-{} days", self.limit(LIMIT_MESSAGE_TRAITS_DAYS));
-        sqlx::query(
-            "DELETE FROM outbox_ops WHERE message_id IS NULL AND op_kind='flag'
-                 AND json_extract(payload,'$.awaiting_jmap_projection')=1 AND id IN (
-                     SELECT ids.value FROM storage_meta m, json_each(m.value,'$.pending_flag_ids') ids
-                     WHERE m.key LIKE 'jmap_message_traits:%'
-                       AND COALESCE(json_extract(m.value,'$.saved_at'),'9999-12-31 23:59:59') < datetime('now',?)
-                 )",
-        ).bind(&age).execute(&mut *tx).await?;
+        let parked: Vec<(String, i64, i64, String)> = sqlx::query_as(
+            "SELECT m.key, op.id, op.account_id, json_extract(op.payload,'$.remote_id')
+             FROM storage_meta m, json_each(m.value,'$.pending_flag_ids') ids
+             JOIN outbox_ops op ON op.id=ids.value
+             WHERE m.key LIKE 'jmap_message_traits:%'
+               AND COALESCE(json_extract(m.value,'$.saved_at'),'9999-12-31 23:59:59') < datetime('now',?)
+               AND op.message_id IS NULL AND op.op_kind='flag'
+               AND json_extract(op.payload,'$.awaiting_jmap_projection')=1
+               AND json_type(op.payload,'$.remote_id')='text'",
+        ).bind(&age).fetch_all(&mut *tx).await?;
+        // SQLite может повторно выдать освобождённый ID. Проверяем владельца
+        // каждой строки по ключу ящика и серверного ID в той же транзакции.
+        let expired_ids: Vec<_> = parked
+            .into_iter()
+            .filter_map(|(key, id, account, remote_id)| {
+                (key == transferred_traits_key(account, TraitIdentity::JmapRemoteId(&remote_id)))
+                    .then_some(id)
+            })
+            .collect();
+        if !expired_ids.is_empty() {
+            sqlx::query("DELETE FROM outbox_ops WHERE id IN (SELECT value FROM json_each(?))")
+                .bind(serde_json::to_string(&expired_ids)?)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(
             "DELETE FROM storage_meta WHERE (key LIKE 'message_traits:%' OR key LIKE 'jmap_message_traits:%')
                AND COALESCE(json_extract(value,'$.saved_at'),'9999-12-31 23:59:59') < datetime('now',?)",
@@ -7166,8 +7183,9 @@ impl Db {
                     snapshot.remote_id.as_deref(),
                     seen,
                     flagged,
-                    // Правило и быстрое действие меняют именно важность.
-                    true,
+                    // Для JMAP важно передать ровно выбранное поле. Другие
+                    // протоколы сохраняют прежнюю защиту обоих флагов.
+                    action.kind == "mark_flagged" || !snapshot.is_jmap,
                 )
                 .await?;
             }
@@ -9343,10 +9361,17 @@ async fn preserve_message_traits_to(
         // Уже захваченная операция может завершиться после удаления папки.
         // Оставляем запись работнику для подтверждения или записи повтора.
         sqlx::query_scalar(concat!(
-            "UPDATE outbox_ops SET message_id=NULL, payload=json_set(payload,'$.awaiting_jmap_projection',1)
+            "UPDATE outbox_ops SET message_id=NULL, payload=json_set(payload,'$.remote_id',?,'$.awaiting_jmap_projection',1)
              WHERE message_id=? AND account_id=? AND op_kind='flag' AND status IN ", unfinished_flag_op_sql!(),
             " AND coalesce(json_extract(payload,'$.remote_id'),?)=? RETURNING id",
-        )).bind(message_id).bind(source.account_id).bind(remote_id).bind(remote_id).fetch_all(&mut **tx).await?
+        ))
+        .bind(remote_id)
+        .bind(message_id)
+        .bind(source.account_id)
+        .bind(remote_id)
+        .bind(remote_id)
+        .fetch_all(&mut **tx)
+        .await?
     } else {
         Vec::new()
     };
@@ -9590,15 +9615,17 @@ async fn restore_transferred_message_traits(
             .await?;
         }
         apply_transferred_message_traits(tx, message_id, traits, limits).await?;
-    } else if matches!(identity, TraitIdentity::JmapRemoteId(_))
+    } else if let TraitIdentity::JmapRemoteId(remote_id) = identity
         && !traits.pending_flag_ids.is_empty()
     {
         sqlx::query(
             "DELETE FROM outbox_ops WHERE account_id=? AND message_id IS NULL AND op_kind='flag'
                AND json_extract(payload,'$.awaiting_jmap_projection')=1
+               AND json_extract(payload,'$.remote_id')=?
                AND id IN (SELECT value FROM json_each(?))",
         )
         .bind(account_id)
+        .bind(remote_id)
         .bind(serde_json::to_string(&traits.pending_flag_ids)?)
         .execute(&mut **tx)
         .await?;
@@ -9627,7 +9654,7 @@ async fn restore_deferred_jmap_flags(
          WHERE target.id=? AND target.remote_id=? AND target.account_id=?
            AND op.account_id=target.account_id AND op.message_id IS NULL AND op.op_kind='flag'
            AND json_extract(op.payload,'$.awaiting_jmap_projection')=1
-           AND coalesce(json_extract(op.payload,'$.remote_id'),target.remote_id)=target.remote_id
+           AND json_extract(op.payload,'$.remote_id')=target.remote_id
            AND op.id IN (SELECT value FROM json_each(?))",
     ).bind(target_id).bind(remote_id).bind(account_id).bind(serde_json::to_string(flag_ids)?)
         .execute(&mut **tx).await?;
@@ -9990,6 +10017,7 @@ struct RuleSnapshotRow {
     display_name: Option<String>,
     role: Option<String>,
     email: String,
+    is_jmap: bool,
     remote_id: Option<String>,
     from_name: Option<String>,
     from_addr: Option<String>,
@@ -10037,6 +10065,7 @@ impl From<RuleSnapshotRow> for RuleMessageSnapshot {
             remote_path: row.remote_path.clone(),
             remote_id: row.remote_id,
             account_email: row.email,
+            is_jmap: row.is_jmap,
             folder_name: format!(
                 "{} {}",
                 row.display_name.unwrap_or_default(),
@@ -10340,6 +10369,7 @@ pub(crate) struct RuleMessageSnapshot {
     pub remote_path: String,
     pub remote_id: Option<String>,
     pub account_email: String,
+    is_jmap: bool,
     pub folder_name: String,
     pub folder_role: Option<String>,
     pub from_name: Option<String>,
@@ -10397,7 +10427,7 @@ async fn load_rule_snapshots(
     let sql = format!(
         "SELECT m.id, coalesce(m.processing_origin_id,m.id) AS processing_origin_id,
                 m.account_id, m.folder_id, m.uid, f.remote_path, f.display_name,
-                f.role, a.email, m.remote_id, m.from_name, m.from_addr, m.to_addrs,
+                f.role, a.email, a.backend_kind='jmap' AS is_jmap, m.remote_id, m.from_name, m.from_addr, m.to_addrs,
                 m.cc_addrs, m.subject, m.preview, m.date, m.size, m.seen, m.flagged,
                 m.answered, m.draft, m.has_attachments,
                 EXISTS(SELECT 1 FROM outbox_ops o WHERE o.message_id=m.id
@@ -14199,9 +14229,20 @@ mod mail_rules_tests {
     /// раньше вторая отметка брала первый признак из снимка и отменяла первую.
     #[tokio::test]
     async fn mark_read_and_mark_flagged_chain_keeps_both_flags() {
-        for (first, second) in [("mark_read", "mark_flagged"), ("mark_flagged", "mark_read")] {
+        for (backend, first, second) in [
+            ("imap", "mark_read", "mark_flagged"),
+            ("imap", "mark_flagged", "mark_read"),
+            ("jmap", "mark_read", "mark_flagged"),
+            ("jmap", "mark_flagged", "mark_read"),
+        ] {
             let db = test_db().await;
             let account = seed_account(&db, "rules-flags@example.test").await;
+            sqlx::query("UPDATE accounts SET backend_kind=? WHERE id=?")
+                .bind(backend)
+                .bind(account)
+                .execute(&db.write_pool)
+                .await
+                .unwrap();
             let inbox = seed_folder(&db, account, "INBOX", Some("inbox")).await;
             let message = seed_message(
                 &db,
@@ -14239,6 +14280,10 @@ mod mail_rules_tests {
                 serde_json::from_str(&queued.0).expect("разобрать данные операции");
             assert_eq!(payload["seen"], serde_json::Value::Bool(true));
             assert_eq!(payload["flagged"], serde_json::Value::Bool(true));
+            if backend == "jmap" {
+                assert_eq!(payload["sets_seen"], true);
+                assert_eq!(payload["sets_flagged"], true);
+            }
             db.close().await;
         }
     }

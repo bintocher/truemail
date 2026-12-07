@@ -1077,6 +1077,145 @@ async fn check_deferred_jmap_flags(mode: DeferredJmapFlagState) {
 }
 
 #[tokio::test]
+async fn expired_jmap_traits_do_not_delete_another_flags_reused_outbox_id() {
+    for (restore_expired, different_account) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        check_expired_jmap_flag_owner(restore_expired, different_account).await;
+    }
+}
+
+async fn check_expired_jmap_flag_owner(restore_expired: bool, different_account: bool) {
+    let db = open_test_db("expired-jmap-outbox-id").await;
+    let old_account = seed_account(&db, "old-flag@example.test").await;
+    let new_account = if different_account {
+        seed_account(&db, "new-flag@example.test").await
+    } else {
+        old_account
+    };
+    sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id IN (?, ?)")
+        .bind(old_account)
+        .bind(new_account)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let old_folder = seed_folder(&db, old_account, "Old", None).await;
+    let new_folder = seed_folder(&db, new_account, "New", None).await;
+    let mail = |folder: &str, remote: &str| DiscoveredMessage {
+        received_at_ms: None,
+        folder_path: folder.into(),
+        uid: 7,
+        uidvalidity: None,
+        remote_id: Some(remote.into()),
+        size: None,
+        seen: false,
+        flagged: false,
+        answered: false,
+        draft: false,
+        raw: CACHED_JMAP_MIME.to_vec(),
+        body_fetched: true,
+        has_attachments: None,
+    };
+    let message_id = |folder| {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
+            .bind(folder)
+            .fetch_one(&db.pool)
+    };
+    db.save_discovered_messages(old_account, &[mail("Old", "email-a")], false)
+        .await
+        .unwrap();
+    db.mark_seen(message_id(old_folder).await.unwrap(), true)
+        .await
+        .unwrap();
+    let captured = db
+        .claim_outbox_operations(old_account, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    db.delete_folder_local(old_folder).await.unwrap();
+    let old_key: String =
+        sqlx::query_scalar("SELECT key FROM storage_meta WHERE key LIKE 'jmap_message_traits:%'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    db.complete_outbox_operation(&captured).await.unwrap();
+
+    // В другом ящике используем тот же серверный ID, в том же ящике другой.
+    let new_remote_id = if different_account {
+        "email-a"
+    } else {
+        "email-b"
+    };
+    db.save_discovered_messages(new_account, &[mail("New", new_remote_id)], false)
+        .await
+        .unwrap();
+    let new_message = message_id(new_folder).await.unwrap();
+    db.mark_flagged(new_message, true).await.unwrap();
+    let reused: i64 = sqlx::query_scalar("SELECT id FROM outbox_ops WHERE message_id=?")
+        .bind(new_message)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reused, captured.id,
+        "SQLite повторно выдал освобождённый ID"
+    );
+    db.fail_outbox_operation(reused, "Временный отказ")
+        .await
+        .unwrap();
+    db.delete_folder_local(new_folder).await.unwrap();
+    let parked = || {
+        sqlx::query_as::<_, (i64, Option<i64>, String, i64, Option<String>, String)>(
+        "SELECT account_id,message_id,status,attempts,next_attempt_at,payload FROM outbox_ops WHERE id=?",
+    ).bind(reused).fetch_one(&db.pool)
+    };
+    let expected = parked().await.unwrap();
+    assert_eq!(
+        (expected.0, expected.1, expected.2.as_str()),
+        (new_account, None, "retry")
+    );
+
+    sqlx::query("UPDATE storage_meta SET value=json_set(value,'$.saved_at','2000-01-01 10:00:00') WHERE key=?")
+        .bind(&old_key).execute(&db.write_pool).await.unwrap();
+    if restore_expired {
+        seed_folder(&db, old_account, "Expired", None).await;
+        db.save_discovered_messages(old_account, &[mail("Expired", "email-a")], false)
+            .await
+            .unwrap();
+    } else {
+        db.purge_completed_message_tasks().await.unwrap();
+    }
+    let expired: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storage_meta WHERE key=?)")
+        .bind(&old_key)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(!expired);
+    assert_eq!(parked().await.unwrap(), expected);
+
+    let destination = seed_folder(&db, new_account, "Destination", None).await;
+    db.save_discovered_messages(new_account, &[mail("Destination", new_remote_id)], false)
+        .await
+        .unwrap();
+    let restored = parked().await.unwrap();
+    assert_eq!(
+        (restored.0, restored.1, restored.2, restored.3, restored.4),
+        (
+            expected.0,
+            Some(message_id(destination).await.unwrap()),
+            expected.2,
+            expected.3,
+            expected.4
+        )
+    );
+    let payload: serde_json::Value = serde_json::from_str(&restored.5).unwrap();
+    assert_eq!(payload["remote_id"], new_remote_id);
+    assert_eq!(payload["folder_path"], "Destination");
+    assert!(payload.get("awaiting_jmap_projection").is_none());
+    db.close().await;
+}
+
+#[tokio::test]
 async fn cache_policy_counts_a_gmail_message_once_and_limits_background_folders() {
     let db = open_test_db("cache-policy-folders").await;
     let account = seed_account(&db, "cache@example.test").await;

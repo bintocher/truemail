@@ -202,6 +202,37 @@ async fn seed_message(db: &Db, account_id: i64, folder_id: i64, uid: i64) -> i64
     .0
 }
 
+#[tokio::test]
+async fn jmap_quick_steps_queue_only_the_selected_flag() {
+    let db = open_test_db("quick-steps-jmap-flags").await;
+    let account = seed_account(&db, "quick-flags@example.test").await;
+    sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+        .bind(account)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    for (uid, kind, set_seen) in [(7, "mark_read", true), (8, "mark_flagged", false)] {
+        let message = seed_message(&db, account, folder, uid).await;
+        let step = seed_step(&db, kind, uid).await;
+        seed_action(&db, step, 0, kind, None, None).await;
+        db.apply_quick_step(step, &[message]).await.unwrap();
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM outbox_ops WHERE message_id=? AND op_kind='flag'",
+        )
+        .bind(message)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["seen"], set_seen);
+        assert_eq!(payload["flagged"], !set_seen);
+        assert_eq!(payload["sets_seen"], set_seen);
+        assert_eq!(payload["sets_flagged"], !set_seen);
+    }
+    db.close().await;
+}
+
 /// Незавершённые операции увода письма: вид и состояние.
 async fn takeaways(db: &Db, message_id: i64) -> Vec<(String, String)> {
     sqlx::query_as::<_, (String, String)>(
