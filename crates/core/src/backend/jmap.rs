@@ -2787,12 +2787,20 @@ mod tests {
             .await
             .unwrap();
         db.complete_outbox_operation(&operation).await.unwrap();
-        let (remaining,): (i64,) = sqlx::query_as("SELECT count(*) FROM messages WHERE id=?")
+        let (folder_after,): (i64,) = sqlx::query_as("SELECT folder_id FROM messages WHERE id=?")
             .bind(message_id)
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(remaining, 0);
+        assert_eq!(folder_after, archive_id);
+        assert!(
+            db.get_message_for_display(message_id)
+                .await
+                .unwrap()
+                .body_html
+                .unwrap()
+                .contains("<b>Hello</b>")
+        );
 
         db.close().await;
         server.abort();

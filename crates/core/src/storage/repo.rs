@@ -1307,8 +1307,30 @@ impl Db {
 
     pub async fn delete_folder_local(&self, folder_id: i64) -> Result<()> {
         let mut tx = self.begin_write().await?;
-        let references =
-            remove_discovered_folder(&mut tx, folder_id, &self.limit_set(), None).await?;
+        let jmap_account: Option<i64> = sqlx::query_scalar(
+            "SELECT f.account_id FROM folders f JOIN accounts a ON a.id=f.account_id
+             WHERE f.id=? AND a.backend_kind='jmap'",
+        )
+        .bind(folder_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let remaining: Vec<String> = if let Some(account) = jmap_account {
+            sqlx::query_scalar("SELECT remote_path FROM folders WHERE account_id=? AND id<>?")
+                .bind(account)
+                .bind(folder_id)
+                .fetch_all(&mut *tx)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let paths = remaining.iter().map(String::as_str).collect();
+        let references = remove_discovered_folder(
+            &mut tx,
+            folder_id,
+            &self.limit_set(),
+            jmap_account.map(|_| &paths),
+        )
+        .await?;
         tx.commit().await?;
         self.release_mail_blobs(references).await;
         Ok(())
@@ -5903,29 +5925,53 @@ impl Db {
         if matches!(operation.op_kind.as_str(), "move" | "delete")
             && let Some(message_id) = operation.message_id
         {
-            // Безвозвратное удаление уносит дело вместе со строкой письма
-            // (flag-due-dates.md, S-088), а перенос обязан его сохранить.
-            // Отказ переноса примет не отменяет завершения операции: письмо на
-            // сервере уже переехало, и откат вернул бы строку письма на старое
-            // место, а операцию оставил бы в состоянии выполнения навсегда.
-            let target_folder = serde_json::from_str::<serde_json::Value>(&operation.payload)
-                .ok()
-                .and_then(|payload| payload["target_folder_id"].as_i64());
-            if operation.op_kind == "move"
-                && let Err(error) =
-                    preserve_message_traits(&mut tx, message_id, &self.limit_set(), target_folder)
-                        .await
-            {
-                tracing::warn!(
-                    message_id,
-                    error = %crate::logging::mask_error_text(&error.to_string()),
-                    "приметы письма не перенесены на новое место"
-                );
-            }
-            sqlx::query("DELETE FROM messages WHERE id=?")
-                .bind(message_id)
-                .execute(&mut *tx)
+            let payload = serde_json::from_str::<serde_json::Value>(&operation.payload).ok();
+            let jmap_move = operation.op_kind == "move"
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND backend_kind='jmap')",
+                )
+                .bind(operation.account_id)
+                .fetch_one(&mut *tx)
                 .await?;
+            if jmap_move {
+                if let Some(payload) = &payload {
+                    complete_jmap_move(
+                        &mut tx,
+                        operation.account_id,
+                        message_id,
+                        payload,
+                        &self.limit_set(),
+                    )
+                    .await?;
+                }
+            } else {
+                // Безвозвратное удаление уносит дело вместе со строкой письма
+                // (flag-due-dates.md, S-088), а перенос обязан его сохранить.
+                // Отказ переноса примет не отменяет завершения операции: письмо на
+                // сервере уже переехало, и откат вернул бы строку письма на старое
+                // место, а операцию оставил бы в состоянии выполнения навсегда.
+                let target_folder =
+                    payload.and_then(|payload| payload["target_folder_id"].as_i64());
+                if operation.op_kind == "move"
+                    && let Err(error) = preserve_message_traits(
+                        &mut tx,
+                        message_id,
+                        &self.limit_set(),
+                        target_folder,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        message_id,
+                        error = %crate::logging::mask_error_text(&error.to_string()),
+                        "приметы письма не перенесены на новое место"
+                    );
+                }
+                sqlx::query("DELETE FROM messages WHERE id=?")
+                    .bind(message_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         sqlx::query("DELETE FROM outbox_ops WHERE id=?")
             .bind(operation.id)
@@ -9080,6 +9126,79 @@ async fn confirmed_jmap_projection(
 enum TraitDestination {
     RfcMessageId(Option<i64>),
     JmapProjection(Option<i64>),
+}
+
+/// Сервер подтвердил смену папок для конкретного JMAP Email. Если локальная
+/// сверка уже переместила письмо, его более новую проекцию не меняем.
+async fn complete_jmap_move(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    message_id: i64,
+    payload: &serde_json::Value,
+    limits: &LimitSet,
+) -> Result<()> {
+    let (Some(remote_id), Some(source_path), Some(target_path)) = (
+        payload["remote_id"].as_str(),
+        payload["folder_path"].as_str(),
+        payload["target_folder_path"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let current: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT m.folder_id, target.id, m.uid FROM messages m
+         JOIN folders source ON source.id=m.folder_id
+         JOIN folders target ON target.account_id=m.account_id AND target.remote_path=?
+         WHERE m.id=? AND m.account_id=? AND m.remote_id=? AND source.remote_path=?",
+    )
+    .bind(target_path)
+    .bind(message_id)
+    .bind(account_id)
+    .bind(remote_id)
+    .bind(source_path)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((source_folder, target_folder, uid)) = current else {
+        return Ok(());
+    };
+    if source_folder == target_folder {
+        return Ok(());
+    }
+    let exact: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE account_id=? AND folder_id=? AND remote_id=? ORDER BY id LIMIT 1",
+    )
+    .bind(account_id).bind(target_folder).bind(remote_id).fetch_optional(&mut **tx).await?;
+    if let Some(target_id) = exact {
+        preserve_message_traits_to(
+            tx,
+            message_id,
+            limits,
+            TraitDestination::JmapProjection(Some(target_id)),
+        )
+        .await?;
+        sqlx::query("DELETE FROM messages WHERE id=?")
+            .bind(message_id)
+            .execute(&mut **tx)
+            .await?;
+    } else {
+        let occupied: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id=? AND uid=?)")
+                .bind(target_folder)
+                .bind(uid)
+                .fetch_one(&mut **tx)
+                .await?;
+        let uid = if occupied {
+            i64::from(u32::MAX) + message_id
+        } else {
+            uid
+        };
+        sqlx::query("UPDATE messages SET folder_id=?, uid=? WHERE id=?")
+            .bind(target_folder)
+            .bind(uid)
+            .bind(message_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn preserve_message_traits_to(

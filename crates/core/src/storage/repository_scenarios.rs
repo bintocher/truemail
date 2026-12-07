@@ -222,7 +222,7 @@ async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
 
 #[tokio::test]
 async fn jmap_traits_follow_the_oldest_confirmed_projection() {
-    for remove_folder in [false, true] {
+    for (reconcile_folder, delete_folder) in [(false, false), (true, false), (false, true)] {
         let db = open_test_db("jmap-multiple-projection-traits").await;
         let account = seed_account(&db, "move@example.test").await;
         sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
@@ -285,7 +285,9 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
         db.save_discovered_messages(account, &desired, false)
             .await
             .unwrap();
-        if remove_folder {
+        if delete_folder {
+            db.delete_folder_local(source_folder).await.unwrap();
+        } else if reconcile_folder {
             let active =
                 ["Other", "Existing", "New"].map(|path| discovered_folder(path, path, None));
             assert_eq!(
@@ -341,7 +343,7 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
 
 #[tokio::test]
 async fn deleted_jmap_messages_do_not_transfer_traits_by_rfc_message_id() {
-    for remove_folder in [false, true] {
+    for (reconcile_folder, delete_folder) in [(false, false), (true, false), (false, true)] {
         let db = open_test_db("jmap-delete-traits").await;
         let account = seed_account(&db, "delete@example.test").await;
         sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
@@ -397,7 +399,9 @@ async fn deleted_jmap_messages_do_not_transfer_traits_by_rfc_message_id() {
             .unwrap();
         }
 
-        if remove_folder {
+        if delete_folder {
+            db.delete_folder_local(source_folder).await.unwrap();
+        } else if reconcile_folder {
             assert_eq!(
                 db.reconcile_discovered_folders(
                     account,
@@ -447,6 +451,154 @@ async fn deleted_jmap_messages_do_not_transfer_traits_by_rfc_message_id() {
             assert!(db.message_label_ids(id).await.unwrap().is_empty());
             assert!(db.get_message_task(id).await.unwrap().is_none());
         }
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
+    enum Target {
+        Unloaded,
+        AlreadyLoaded,
+        Missing,
+    }
+    for mode in [Target::Unloaded, Target::AlreadyLoaded, Target::Missing] {
+        let db = open_test_db("acknowledged-jmap-move").await;
+        let account = seed_account(&db, "move-ack@example.test").await;
+        sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+            .bind(account)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let source_folder = seed_folder(&db, account, "Source", None).await;
+        let target_folder = seed_folder(&db, account, "Target", None).await;
+        let raw =
+            b"Message-ID: <same-header@example.test>\r\nSubject: Original\r\n\r\nCached content";
+        let mail = |folder: &str, remote: &str, uid, raw: &[u8]| DiscoveredMessage {
+            received_at_ms: None,
+            folder_path: folder.into(),
+            uid,
+            uidvalidity: None,
+            remote_id: Some(remote.into()),
+            size: None,
+            seen: true,
+            flagged: false,
+            answered: false,
+            draft: false,
+            has_attachments: None,
+            body_fetched: true,
+            raw: raw.to_vec(),
+        };
+        db.save_discovered_messages(account, &[
+            mail("Source", "our-email", 7, raw),
+            mail("Target", "unrelated-email", 7,
+                b"Message-ID: <same-header@example.test>\r\nSubject: Unrelated\r\n\r\nDifferent body"),
+        ], false).await.unwrap();
+        let source: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
+            .bind(source_folder)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let unrelated: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
+            .bind(target_folder)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let label = db.create_label("Перенос", "#224488").await.unwrap();
+        db.set_messages_pinned(&[source], true).await.unwrap();
+        db.toggle_message_label(source, label, true).await.unwrap();
+        let task = db
+            .save_message_task(&MessageTaskInput {
+                message_id: source,
+                start_at: None,
+                due_at: Some("2030-01-01T10:00:00Z".into()),
+                reminder_at: None,
+            })
+            .await
+            .unwrap();
+        let queued = db
+            .queue_message_move(&[source], target_folder)
+            .await
+            .unwrap();
+        let id = queued.operation_ids[0];
+        sqlx::query("UPDATE outbox_ops SET next_attempt_at=datetime('now') WHERE id=?")
+            .bind(id)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let operation = db
+            .claim_outbox_operations(account, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|operation| operation.id == id)
+            .unwrap();
+
+        let (expected_id, expected_folder) = match mode {
+            Target::Unloaded => (source, target_folder),
+            Target::AlreadyLoaded => {
+                db.save_discovered_messages(account, &[mail("Target", "our-email", 8, raw)], false)
+                    .await
+                    .unwrap();
+                let destination = sqlx::query_scalar(
+                    "SELECT id FROM messages WHERE folder_id=? AND remote_id='our-email'",
+                )
+                .bind(target_folder)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                (destination, target_folder)
+            }
+            Target::Missing => {
+                db.delete_folder_local(target_folder).await.unwrap();
+                (source, source_folder)
+            }
+        };
+        db.complete_outbox_operation(&operation).await.unwrap();
+        let remaining: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE account_id=? AND remote_id='our-email'",
+        )
+        .bind(account)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, [expected_id]);
+        let moved = db.get_message_for_display(expected_id).await.unwrap();
+        assert_eq!(moved.meta.folder_id, expected_folder);
+        assert!(moved.meta.pinned_at.is_some());
+        assert!(moved.body_text.unwrap().contains("Cached content"));
+        assert_eq!(db.message_label_ids(expected_id).await.unwrap(), [label]);
+        assert_eq!(
+            db.get_message_task(expected_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .due_at,
+            task.due_at
+        );
+        if expected_folder == target_folder {
+            assert_ne!(
+                moved.meta.uid, 7,
+                "UID другого письма уже занят в папке назначения"
+            );
+            assert!(
+                db.get_message_for_display(unrelated)
+                    .await
+                    .unwrap()
+                    .meta
+                    .pinned_at
+                    .is_none()
+            );
+            assert!(db.message_label_ids(unrelated).await.unwrap().is_empty());
+            assert!(db.get_message_task(unrelated).await.unwrap().is_none());
+        }
+        let pending: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE id=?)")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(!pending);
         db.close().await;
     }
 }
