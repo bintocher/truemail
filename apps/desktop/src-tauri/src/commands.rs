@@ -1585,6 +1585,10 @@ async fn gmail_realtime_loop(
                 continue;
             }
             let synced = core.accounts.sync_mail_inbox(&account).await;
+            if matches!(synced, Err(truemail_core::Error::AccountWorkBusy)) {
+                syncing.lock().await.remove(&account.id);
+                continue;
+            }
             let mail_finished_at = chrono::Utc::now().timestamp_millis();
             // F4: постоянное состояние синхронизации почты аккаунта пишем и
             // публикуем по фактическому исходу этого прохода - как и общий
@@ -4575,6 +4579,13 @@ async fn lock_storage_maintenance(state: &AppState) -> CmdResult<StorageMaintena
     })
 }
 
+fn settle_deferred_mail_status(app: &AppHandle, account_id: i64) {
+    let _ = app.emit(
+        "truemail-sync-state",
+        serde_json::json!({"account_id": account_id, "scope": "mail", "status": "idle"}),
+    );
+}
+
 fn emit_account_data(app: &AppHandle, account_id: i64, scope: &str) {
     let _ = app.emit(
         "truemail-data-changed",
@@ -4786,8 +4797,15 @@ async fn refresh_mail_folder(
 pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
     for account in core.db.list_accounts().await? {
-        if !account.enabled {
+        if !account.enabled
+            || state
+                .manual_mail_refresh
+                .lock()
+                .await
+                .contains_key(&(generation, account.id))
+        {
             continue;
         }
         let mut syncing = state.syncing.lock().await;
@@ -4826,12 +4844,18 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
                         )
                         .await;
                     }
+                    Err(truemail_core::Error::AccountWorkBusy) => {}
                     Err(error) => {
                         tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), %error, "Exchange: быстрые входящие не загрузились");
                     }
                 }
             }
             let mail = sync_core.accounts.sync_mail_account(&account).await;
+            if matches!(mail, Err(truemail_core::Error::AccountWorkBusy)) {
+                sync_set.lock().await.remove(&account.id);
+                settle_deferred_mail_status(&sync_app, account.id);
+                return;
+            }
             let mail_finished_at = chrono::Utc::now().timestamp_millis();
             // Постоянное состояние пишем по фактическому исходу sync_mail_account,
             // а не по итоговому статусу события ниже - они расходятся при
@@ -5080,6 +5104,11 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                             } else {
                                 watch_core.accounts.sync_mail_inbox(&watch_account).await
                             };
+                            if matches!(inbox_sync, Err(truemail_core::Error::AccountWorkBusy)) {
+                                watch_syncing.lock().await.remove(&watch_account.id);
+                                settle_deferred_mail_status(&watch_app, watch_account.id);
+                                continue;
+                            }
                             let mail_finished_at = chrono::Utc::now().timestamp_millis();
                             // Постоянное состояние - по фактическому исходу этого
                             // прохода (mail-sync-visible-state.md, S-002, S-003);
@@ -6703,6 +6732,11 @@ async fn spawn_initial_mail_sync(
     );
     tokio::spawn(async move {
         let mail_result = core.accounts.sync_initial_mail_account(&account).await;
+        if matches!(mail_result, Err(truemail_core::Error::AccountWorkBusy)) {
+            sync_set.lock().await.remove(&account.id);
+            settle_deferred_mail_status(&sync_app, account.id);
+            return;
+        }
         let mail_finished_at = chrono::Utc::now().timestamp_millis();
         // Постоянное состояние - по факту Ok/Err этого прохода (S-002, S-003).
         if let Err(error) = core

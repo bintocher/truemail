@@ -860,6 +860,7 @@ async function saveDraftNow(){
 window.flushComposerDraft=async()=>{
   await attachChain;
   await pendingComposerHandoff?.catch(()=>{});
+  if(window.pendingComposerDraft){await draftSaveChain;return;}
   if(composerGeneration!==handedOverGeneration&&composerHasContent()){
     await saveDraftNow();
   }else{
@@ -1364,19 +1365,27 @@ async function settleDraftLink(){
 // The saved copy of the letter that went out is cleared. A failure to clear it is
 // written to the log: it does not undo the sending.
 function clearSavedLetter(){
-  writeDraft(null).catch(error=>{window.tm?.uiLog?.(`the saved copy of a sent letter was not cleared: ${error?.message||error}`);});
+  return writeDraft(null).catch(error=>{window.tm?.uiLog?.(`the saved copy of a sent letter was not cleared: ${error?.message||error}`);});
 }
 // Another letter is in the editor while the queue answers for the old one: the
 // new one is saved at once, so that the copy of the sent one does not come back
 // after a restart.
 function saveLetterOfEditor(){
   if(letterHandedOver(composerGeneration))return;
-  saveDraftNow().catch(error=>{window.tm?.uiLog?.(`the letter of the editor was not saved after another letter went out: ${error?.message||error}`);});
+  return saveDraftNow().catch(error=>{window.tm?.uiLog?.(`the letter of the editor was not saved after another letter went out: ${error?.message||error}`);});
 }
 // The generation of the editor whose letter the queue has already taken, and the
 // one being handed over now. Both buttons ask them: a letter goes to the queue
 // once, whichever button and whichever click.
 let handedOverGeneration=null,handingOverGeneration=null,pendingComposerHandoff=null;
+function trackComposerHandoff(work){
+  const operation=work();
+  const combined=pendingComposerHandoff?Promise.allSettled([pendingComposerHandoff,operation]):operation;
+  pendingComposerHandoff=combined;
+  const clear=()=>{if(pendingComposerHandoff===combined)pendingComposerHandoff=null;};
+  combined.then(clear,clear);
+  return operation;
+}
 function letterHandedOver(generation){return generation===handedOverGeneration||generation===handingOverGeneration;}
 function showSubmittedEditorNotice(){
   const status=document.getElementById('composeStatus');
@@ -1391,7 +1400,7 @@ document.getElementById('compCopySubmitted').onclick=()=>{
   document.getElementById('composeStatus').textContent='';
   scheduleDraftSave();
 };
-document.getElementById('compSend').onclick=async()=>{
+document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   // Крупный файл может ещё дочитываться: без ожидания письмо ушло бы без него,
   // а вложение легло бы в уже очищенный композер. Если за это время открыли
   // другое письмо, нажатие относилось к прежнему - отправлять нечего.
@@ -1415,25 +1424,26 @@ document.getElementById('compSend').onclick=async()=>{
   handingOverGeneration=generation;
   status.textContent=L('Сохраняю в исходящие…','Saving to Outbox…');
   try{
-    pendingComposerHandoff=window.tm.sendMessage(request,composerRequestKey,sentDraft);
-    queued=await pendingComposerHandoff;
+    queued=await window.tm.sendMessage(request,composerRequestKey,sentDraft);
   }
   catch(error){
     // S-003: письмо не принято - композер и черновик остаются нетронутыми.
     showToast(error);return;
-  }finally{if(handingOverGeneration===generation){handingOverGeneration=null;pendingComposerHandoff=null;if(generation===composerGeneration)status.textContent='';}}
+  }finally{if(handingOverGeneration===generation){handingOverGeneration=null;if(generation===composerGeneration)status.textContent='';}}
   // S-002: композер очищается только после подтверждённой записи в очередь;
   // очистка снимает и ключ запроса - следующее письмо получит свой. Другое
   // письмо, начатое за время ожидания, остаётся.
+  let finalized;
   if(generation===composerGeneration){
     handedOverGeneration=generation;
     clearTimeout(draftSaveTimer);
-    resetComposer();showView('mailView');clearSavedLetter();
-  }else saveLetterOfEditor();
+    resetComposer();showView('mailView');finalized=clearSavedLetter();
+  }else finalized=saveLetterOfEditor();
   showUndoSendCard(queued,request);
   if(sentDraft!==null)draftQueued(sentDraft,queued?.draft_recorded,queued?.draft_cleanup_failed);
-};
-document.getElementById('compSendLater').onclick=async()=>{
+  await finalized;
+});
+document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async()=>{
   const generation=composerGeneration;
   // The letter already taken by the queue, or being taken now, is not scheduled
   // twice. The sign is set before the first wait, so a second click sees it.
@@ -1461,11 +1471,12 @@ document.getElementById('compSendLater').onclick=async()=>{
         draftBeingSent=null;
         // The saved copy is cleared after the queue has the letter. A failure to
         // clear it is written to the log: it does not undo the scheduling.
-        clearSavedLetter();
+        const finalized=clearSavedLetter();
         status.textContent=L(`Запланировано (задача ${id})`,`Scheduled (task ${id})`);status.dataset.kind='success';
         setTimeout(()=>{if(generation===composerGeneration){resetComposer();showView('mailView');}},700);
-      }else saveLetterOfEditor();
+        await finalized;
+      }else await saveLetterOfEditor();
     }catch(error){if(generation!==composerGeneration)return;status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}
   }finally{if(handingOverGeneration===generation)handingOverGeneration=null;}
-};
+});
 document.getElementById('compDeleteDraft').onclick=async()=>{resetComposer();showView('mailView');await writeDraft(null).catch(error=>showToast(error));};

@@ -1229,7 +1229,6 @@ pub async fn fetch_older_messages(
                     || message.label_ids.iter().any(|label| label == folder_path))
         }));
         if result.len() >= limit {
-            result.truncate(limit);
             break;
         }
         let Some(token) = next else { break };
@@ -1238,7 +1237,20 @@ pub async fn fetch_older_messages(
         }
         page_token = Some(token);
     }
+    limit_older_page(&mut result, limit);
     project_messages(result, &HashSet::from([folder_path.to_owned()]))
+}
+
+fn limit_older_page(messages: &mut Vec<RawMessage>, limit: usize) {
+    // Метаданные запрашиваются параллельно и возвращаются в произвольном
+    // порядке. Граница следующей порции берётся из реально сохранённых писем.
+    messages.sort_unstable_by(|left, right| {
+        right
+            .received_at_ms()
+            .cmp(&left.received_at_ms())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    messages.truncate(limit);
 }
 
 /// Какие метки поставить и снять при переносе письма между папками Gmail.
@@ -1509,6 +1521,37 @@ mod tests {
             projected
                 .iter()
                 .all(|message| message.remote_id.as_deref() == Some("remote-1"))
+        );
+    }
+
+    #[test]
+    fn older_page_keeps_newest_messages_when_fetches_finish_in_reverse_order() {
+        let message = |id: &str, date: i64| RawMessage {
+            id: id.into(),
+            label_ids: Vec::new(),
+            raw: None,
+            size_estimate: 0,
+            snippet: String::new(),
+            payload: GmailPayload::default(),
+            internal_date: Some(date.to_string()),
+        };
+        let mut messages = vec![
+            message("old", 500),
+            message("middle", 1000),
+            message("b", 1500),
+            message("a", 1500),
+        ];
+        limit_older_page(&mut messages, 2);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            messages.last().and_then(RawMessage::received_at_ms),
+            Some(1500)
         );
     }
 

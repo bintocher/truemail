@@ -823,6 +823,34 @@ test('S-019: a letter taken by the queue is not sent again by either button', as
   assert.equal(ui.callsOf('sendMessage').length, 1, 'the next letter could not be sent');
 });
 
+test('выход ждёт запись отложенной отправки и очистку её черновика', async () => {
+  let releaseSchedule, releaseClear;
+  const ui = await openMail({
+    scheduleMessage: () => new Promise(resolve => { releaseSchedule = resolve; }),
+    setSetting: (key, value) => (key === 'composer_draft' && value === ''
+      ? new Promise(resolve => { releaseClear = resolve; }) : null),
+  });
+  await openLetter(ui, 22);
+  ui.byId('threadSendDraft').onclick();
+  await settle();
+  ui.evaluate("setRecipients('compTo',['mate@example.test']);const at=document.getElementById('compSendAt');at.classList.remove('hidden');at.value='2030-01-01T09:00';");
+  const scheduling = ui.byId('compSendLater').onclick();
+  await settle();
+  let canQuit = false;
+  const quitting = ui.context.flushComposerDraft().then(() => { canQuit = true; });
+  await settle();
+  assert.equal(canQuit, false);
+  releaseSchedule(77);
+  await settle();
+  assert.ok(releaseClear);
+  assert.equal(canQuit, false);
+  releaseClear();
+  await Promise.all([scheduling, quitting]);
+  assert.equal(canQuit, true);
+  const saves = ui.callsOf('setSetting').map(call => call.args).filter(([key]) => key === 'composer_draft');
+  assert.equal(saves.at(-1)[1], '', 'поставленный в очередь черновик не должен сохраниться заново');
+});
+
 test('S-014: a failure to clear the saved copy does not undo the scheduling of a draft', async () => {
   const ui = await openMail({
     scheduleMessage: () => 77,

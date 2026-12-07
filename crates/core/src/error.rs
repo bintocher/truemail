@@ -190,6 +190,9 @@ pub enum Error {
     #[error("SMTP отклонил отправку: {0}")]
     SmtpRejected(String),
 
+    #[error("Работа с почтовым ящиком уже выполняется")]
+    AccountWorkBusy,
+
     #[error("нет доступа: право '{0}' не выдано")]
     Forbidden(String),
 
@@ -221,6 +224,7 @@ impl Error {
             },
             Self::Json(_)
             | Self::Other(_)
+            | Self::AccountWorkBusy
             | Self::ImapMessageIdentityChanged
             | Self::SmtpRejected(_) => ErrorKind::Unknown,
             Self::Backend { message, .. } => classify_backend_message(message),

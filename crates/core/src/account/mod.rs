@@ -693,6 +693,33 @@ mod sync_registry_tests {
     }
 
     #[tokio::test]
+    async fn manual_priority_interrupts_background_network_reads_only() {
+        let db = crate::storage::repo::test_storage::open_test_db("manual-mail-priority").await;
+        let manager = AccountManager::new((*db).clone());
+        let work = manager.sync_registry.account(7).await;
+        work.manual_priority.send_replace(1);
+        let background = manager
+            .mail_network_read(
+                7,
+                MailSyncMode::Regular,
+                std::future::pending::<crate::Result<()>>(),
+            )
+            .await;
+        assert!(matches!(background, Err(crate::Error::AccountWorkBusy)));
+        let manual = manager
+            .mail_network_read(
+                7,
+                MailSyncMode::Manual {
+                    folder_path: Some("INBOX"),
+                },
+                std::future::ready(Ok(7)),
+            )
+            .await;
+        assert_eq!(manual.unwrap(), 7);
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn gmail_retry_after_survives_a_new_account_manager() {
         let root = std::env::temp_dir().join(format!(
             "truemail-gmail-retry-after-{}",
@@ -822,6 +849,7 @@ struct AccountWork {
     auxiliary: tokio::sync::Semaphore,
     sending: tokio::sync::Mutex<()>,
     actions: tokio::sync::Mutex<()>,
+    manual_priority: tokio::sync::watch::Sender<usize>,
     token_refresh: tokio::sync::Mutex<()>,
     password_change: tokio::sync::Mutex<()>,
     prefetch: tokio::sync::Mutex<()>,
@@ -836,11 +864,20 @@ impl Default for AccountWork {
             auxiliary: tokio::sync::Semaphore::new(1),
             sending: tokio::sync::Mutex::new(()),
             actions: tokio::sync::Mutex::new(()),
+            manual_priority: tokio::sync::watch::channel(0).0,
             token_refresh: tokio::sync::Mutex::new(()),
             password_change: tokio::sync::Mutex::new(()),
             prefetch: tokio::sync::Mutex::new(()),
             prefetch_failures: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+}
+
+struct ManualPriority<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for ManualPriority<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -861,17 +898,17 @@ impl SyncRegistry {
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         let account = self.account(account_id).await;
-        let busy = || {
-            crate::Error::Other(format!(
-                "синхронизация аккаунта {account_id} уже выполняется"
-            ))
-        };
-        let _lifecycle = account.lifecycle.try_read().map_err(|_| busy())?;
+        let _lifecycle = account
+            .lifecycle
+            .try_read()
+            .map_err(|_| crate::Error::AccountWorkBusy)?;
         let lane = match kind {
             SyncKind::Mail => &account.mail,
             SyncKind::Auxiliary => &account.auxiliary,
         };
-        let _permit = lane.try_acquire().map_err(|_| busy())?;
+        let _permit = lane
+            .try_acquire()
+            .map_err(|_| crate::Error::AccountWorkBusy)?;
         operation.await
     }
 }
@@ -1583,8 +1620,12 @@ impl AccountManager {
         let access_token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
         let cursors = self.mail_cursors(account).await?;
-        let discovery_result = backend
-            .discover_inbox(&account.email, &access_token, &cursors)
+        let discovery_result = self
+            .mail_network_read(
+                account.id,
+                MailSyncMode::Regular,
+                backend.discover_inbox(&account.email, &access_token, &cursors),
+            )
             .await;
         if let Err(error) = &discovery_result {
             self.remember_gmail_rate_limit(account, error).await;
@@ -3793,14 +3834,55 @@ impl AccountManager {
         folder_path: Option<&str>,
     ) -> Result<ConnectedAccountSync> {
         let work = self.sync_registry.account(account.id).await;
-        let _lifecycle = work.lifecycle.read().await;
-        let _permit = work
-            .mail
-            .acquire()
+        work.manual_priority.send_modify(|count| *count += 1);
+        let _priority = ManualPriority(&work.manual_priority);
+        let (_lifecycle, _permit) =
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                let lifecycle = work.lifecycle.read().await;
+                let permit =
+                    work.mail.acquire().await.map_err(|_| {
+                        crate::Error::Other("Не удалось начать проверку почты".into())
+                    })?;
+                Ok::<_, crate::Error>((lifecycle, permit))
+            })
             .await
-            .map_err(|_| crate::Error::Other("Не удалось начать проверку почты".into()))?;
+            .map_err(|_| {
+                crate::Error::classified_backend(
+                    "mail-queue",
+                    ErrorKind::Timeout,
+                    "Предыдущая работа с ящиком ещё выполняется",
+                )
+            })??;
         self.sync_mail_account_inner(account, MailSyncMode::Manual { folder_path })
             .await
+    }
+
+    async fn mail_network_read<T>(
+        &self,
+        account_id: i64,
+        mode: MailSyncMode<'_>,
+        request: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if !matches!(mode, MailSyncMode::Regular) {
+            return tokio::time::timeout(std::time::Duration::from_secs(90), request)
+                .await
+                .map_err(|_| {
+                    crate::Error::classified_backend(
+                        "mail-sync",
+                        ErrorKind::Timeout,
+                        "Сервер не ответил при проверке почты",
+                    )
+                })?;
+        }
+        let work = self.sync_registry.account(account_id).await;
+        let mut priority = work.manual_priority.subscribe();
+        // Пока транспорт только читает, ручная проверка может остановить
+        // удалённый проход. Сохранение полученных данных не прерывается.
+        tokio::select! {
+            biased;
+            _ = priority.wait_for(|count| *count > 0) => Err(crate::Error::AccountWorkBusy),
+            result = request => result,
+        }
     }
 
     async fn mail_cursors(
@@ -3849,23 +3931,39 @@ impl AccountManager {
             MailSyncMode::Manual {
                 folder_path: Some(_)
             }
-        ) && let Ok(folders) = backend
-            .discover_folders(&account.email, &access_token)
-            .await
-            && let Err(error) = self.db.save_discovered_folders(account.id, &folders).await
-        {
-            warnings.push(SyncWarning::from_error(
-                "Папки почты не сохранились",
-                &error,
-                None,
-            ));
+        ) {
+            match self
+                .mail_network_read(
+                    account.id,
+                    mode,
+                    backend.discover_folders(&account.email, &access_token),
+                )
+                .await
+            {
+                Ok(folders) => {
+                    if let Err(error) = self.db.save_discovered_folders(account.id, &folders).await
+                    {
+                        warnings.push(SyncWarning::from_error(
+                            "Папки почты не сохранились",
+                            &error,
+                            None,
+                        ));
+                    }
+                }
+                Err(crate::Error::AccountWorkBusy) => return Err(crate::Error::AccountWorkBusy),
+                Err(_) => {}
+            }
         }
-        let imap_result = backend
-            .discover(
-                &account.email,
-                &access_token,
-                &cursors,
-                account.retention_days,
+        let imap_result = self
+            .mail_network_read(
+                account.id,
+                mode,
+                backend.discover(
+                    &account.email,
+                    &access_token,
+                    &cursors,
+                    account.retention_days,
+                ),
             )
             .await;
         let mail_folders = match imap_result {
@@ -4003,6 +4101,7 @@ impl AccountManager {
                     }
                 }
             }
+            Err(crate::Error::AccountWorkBusy) => return Err(crate::Error::AccountWorkBusy),
             Err(error) => {
                 self.remember_gmail_rate_limit(account, &error).await;
                 if matches!(mode, MailSyncMode::Manual { .. }) {
