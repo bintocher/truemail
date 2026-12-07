@@ -221,6 +221,125 @@ async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
 }
 
 #[tokio::test]
+async fn jmap_traits_follow_the_oldest_confirmed_projection() {
+    for remove_folder in [false, true] {
+        let db = open_test_db("jmap-multiple-projection-traits").await;
+        let account = seed_account(&db, "move@example.test").await;
+        sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+            .bind(account)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let other_folder = seed_folder(&db, account, "Other", None).await;
+        let source_folder = seed_folder(&db, account, "Source", None).await;
+        let existing_folder = seed_folder(&db, account, "Existing", None).await;
+        let new_folder = seed_folder(&db, account, "New", None).await;
+        let mail = |folder: &str, remote: &str| DiscoveredMessage {
+            received_at_ms: None,
+            folder_path: folder.into(),
+            uid: 7,
+            uidvalidity: None,
+            remote_id: Some(remote.into()),
+            size: None,
+            seen: true,
+            flagged: false,
+            answered: false,
+            draft: false,
+            has_attachments: None,
+            body_fetched: true,
+            raw: b"Message-ID: <shared-header@example.test>\r\nSubject: Test\r\n\r\nBody".to_vec(),
+        };
+        db.save_discovered_messages(
+            account,
+            &[
+                mail("Other", "different"),
+                mail("Source", "same"),
+                mail("Existing", "same"),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+        let id = |folder| {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
+                .bind(folder)
+                .fetch_one(&db.pool)
+        };
+        let source = id(source_folder).await.unwrap();
+        let existing = id(existing_folder).await.unwrap();
+        let other = id(other_folder).await.unwrap();
+        db.set_messages_pinned(&[source], true).await.unwrap();
+        let label = db.create_label("Перенос", "#224488").await.unwrap();
+        db.toggle_message_label(source, label, true).await.unwrap();
+        let task = db
+            .save_message_task(&MessageTaskInput {
+                message_id: source,
+                start_at: None,
+                due_at: Some("2030-01-01T10:00:00Z".into()),
+                reminder_at: None,
+            })
+            .await
+            .unwrap();
+
+        let desired = [mail("Existing", "same"), mail("New", "same")];
+        db.save_discovered_messages(account, &desired, false)
+            .await
+            .unwrap();
+        if remove_folder {
+            let active =
+                ["Other", "Existing", "New"].map(|path| discovered_folder(path, path, None));
+            assert_eq!(
+                db.reconcile_discovered_folders(account, &active)
+                    .await
+                    .unwrap(),
+                1
+            );
+        } else {
+            assert_eq!(
+                db.reconcile_exact_remote_projections(
+                    account,
+                    &desired,
+                    &["same".into()],
+                    None,
+                    &[("Source".into(), vec![])],
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        }
+        let new = id(new_folder).await.unwrap();
+        assert!(db.get_message_for_display(source).await.is_err());
+        assert!(
+            db.get_message_for_display(existing)
+                .await
+                .unwrap()
+                .meta
+                .pinned_at
+                .is_some()
+        );
+        assert_eq!(db.message_label_ids(existing).await.unwrap(), [label]);
+        assert_eq!(
+            db.get_message_task(existing).await.unwrap().unwrap().due_at,
+            task.due_at
+        );
+        for id in [other, new] {
+            assert!(
+                db.get_message_for_display(id)
+                    .await
+                    .unwrap()
+                    .meta
+                    .pinned_at
+                    .is_none()
+            );
+            assert!(db.message_label_ids(id).await.unwrap().is_empty());
+            assert!(db.get_message_task(id).await.unwrap().is_none());
+        }
+        db.close().await;
+    }
+}
+
+#[tokio::test]
 async fn cache_policy_counts_a_gmail_message_once_and_limits_background_folders() {
     let db = open_test_db("cache-policy-folders").await;
     let account = seed_account(&db, "cache@example.test").await;
