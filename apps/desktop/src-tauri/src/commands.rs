@@ -5338,7 +5338,7 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
             }
             // В этой очереди есть append_sent. Если сервер уже сохранил копию,
             // выход не должен прервать запись подтверждения в локальной базе.
-            let sending = state.outbox_work.read().await;
+            let mut sending = Some(state.outbox_work.read().await);
             if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
                 drop(sending);
                 drop(work);
@@ -5352,7 +5352,10 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
                     let (pending, user_action_stopped) = match progress {
                         ImapReconciliation::Required {
                             user_action_stopped,
-                        } => (true, user_action_stopped),
+                        } => {
+                            drop(sending.take());
+                            (true, user_action_stopped)
+                        }
                         ImapReconciliation::Completed => (false, false),
                     };
                     let _ = app.emit(

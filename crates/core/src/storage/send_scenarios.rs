@@ -107,6 +107,9 @@ async fn a_submitted_draft_keeps_its_send_and_cleanup_in_the_same_transaction() 
     legacy.as_object_mut().unwrap().remove("user_action");
     cleanup.payload = legacy.to_string();
     assert!(!db.is_user_takeaway(&cleanup).await.unwrap());
+    // Предыдущая версия могла оставить уже захваченную уборку на диске.
+    sqlx::query("UPDATE outbox_ops SET status='processing', next_attempt_at=datetime('now','-1 minute') WHERE id=?")
+        .bind(id).execute(&db.write_pool).await.unwrap();
     assert_eq!(
         db.cancel_send_operation(account, queued.operation_id)
             .await
@@ -458,6 +461,31 @@ async fn delayed_sent_copy_keeps_its_owner_past_the_normal_retry_time() {
             .await
             .unwrap()
             .is_empty()
+    );
+    db.retry_send_operation(account, current.id).await.unwrap();
+    let mailbox = db
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == account)
+        .unwrap();
+    let manager = crate::account::AccountManager::new((*db).clone());
+    assert!(
+        manager
+            .process_mail_actions(&mailbox, |_| {})
+            .await
+            .is_err(),
+        "поддельный ящик без учётных данных должен остановиться до сети"
+    );
+    let pending: String = sqlx::query_scalar("SELECT status FROM outbox_ops WHERE id=?")
+        .bind(current.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending, "pending",
+        "проверка доступа не должна захватывать APPEND"
     );
     db.close().await;
 }

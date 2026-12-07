@@ -7,6 +7,25 @@ use crate::model::*;
 use futures::TryStreamExt;
 use sqlx::AssertSqlSafe;
 
+// Один набор условий для чтения готовности и последующего захвата.
+macro_rules! ready_mail_actions_sql {
+    () => {
+        "SELECT candidate.id FROM outbox_ops candidate
+                WHERE candidate.account_id=? AND candidate.op_kind<>'send'
+                  AND candidate.status IN ('pending','retry','processing')
+                  AND (candidate.op_kind<>'append_sent' OR candidate.status<>'processing')
+                  AND coalesce(candidate.next_attempt_at, candidate.created_at) <= datetime('now')
+                  AND NOT EXISTS(SELECT 1 FROM draft_submissions d JOIN outbox_ops send ON send.id=d.operation_id
+                       WHERE d.cleanup_operation_id=candidate.id AND send.op_kind='send'
+                         AND send.status IN ('pending','retry','processing','uncertain','failed'))
+                  AND NOT EXISTS(SELECT 1 FROM outbox_ops preceding
+                       WHERE preceding.message_id=candidate.message_id AND preceding.id<candidate.id
+                         AND preceding.status IN ('pending','retry','processing')
+                         AND (preceding.op_kind='send'
+                              OR coalesce(preceding.next_attempt_at,preceding.created_at)>datetime('now')))"
+    };
+}
+
 /// Состояния операции признака важности, при которых значение сервера к письму
 /// не применяется. Состояние отказа входит сюда наравне с остальными: после
 /// восьми попыток операция повтору не подлежит и лежит в очереди до решения
@@ -5737,6 +5756,17 @@ impl Db {
         Ok(outcome)
     }
 
+    pub(crate) async fn has_ready_mail_actions(&self, account_id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT EXISTS(",
+            ready_mail_actions_sql!(),
+            " LIMIT 1)"
+        ))
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn claim_outbox_operations(
         &self,
         account_id: i64,
@@ -5748,24 +5778,12 @@ impl Db {
             // перед обращением к серверу, иначе последнее письмо пачки
             // показывалось бы начавшим передачу и его отмена отклонялась бы
             // сообщением, не соответствующим действительности.
-            "UPDATE outbox_ops SET status='processing', next_attempt_at=datetime('now','+2 minutes')
-             WHERE id IN (
-               SELECT candidate.id FROM outbox_ops candidate
-                WHERE candidate.account_id=? AND candidate.op_kind<>'send'
-                  AND candidate.status IN ('pending','retry','processing')
-                  AND (candidate.op_kind<>'append_sent' OR candidate.status<>'processing')
-                  AND coalesce(candidate.next_attempt_at, candidate.created_at) <= datetime('now')
-                  AND NOT EXISTS(SELECT 1 FROM draft_submissions d JOIN outbox_ops send ON send.id=d.operation_id
-                       WHERE d.cleanup_operation_id=candidate.id AND send.op_kind='send'
-                         AND send.status IN ('pending','retry','processing','uncertain','failed'))
-                  AND NOT EXISTS(SELECT 1 FROM outbox_ops preceding
-                       WHERE preceding.message_id=candidate.message_id AND preceding.id<candidate.id
-                         AND preceding.status IN ('pending','retry','processing')
-                         AND (preceding.op_kind='send'
-                              OR coalesce(preceding.next_attempt_at,preceding.created_at)>datetime('now')))
-                ORDER BY candidate.id LIMIT ?
-             )
-             RETURNING id, account_id, message_id, op_kind, payload, attempts",
+            concat!(
+                "UPDATE outbox_ops SET status='processing', next_attempt_at=datetime('now','+2 minutes')
+                 WHERE id IN (", ready_mail_actions_sql!(),
+                " ORDER BY candidate.id LIMIT ?)
+                  RETURNING id, account_id, message_id, op_kind, payload, attempts",
+            ),
         )
         .bind(account_id)
         .bind(limit)

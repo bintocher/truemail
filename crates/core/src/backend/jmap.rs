@@ -568,12 +568,18 @@ impl JmapBackend {
         let session = self.session(password).await?;
         let account_id = self.mail_account(&session)?.to_owned();
         let mailboxes = self.mailboxes(&session, password).await?;
+        let requested = cursors
+            .iter()
+            .find_map(|(id, cursor)| cursor.refresh_selected.then_some(id.as_str()));
         let mut selected: Vec<_> = mailboxes
             .iter()
-            .filter(|mailbox| !inbox_only || mailbox.role.as_deref() == Some("inbox"))
+            .filter(|mailbox| {
+                requested.is_none_or(|id| mailbox.id == id)
+                    && (!inbox_only || mailbox.role.as_deref() == Some("inbox"))
+            })
             .collect();
         selected.sort_by_key(|mailbox| mailbox.role.as_deref() != Some("inbox"));
-        if selected.is_empty() {
+        if selected.is_empty() && requested.is_none() {
             return Err(backend_error("mailboxes", "папка Входящие не найдена"));
         }
 
@@ -618,9 +624,12 @@ impl JmapBackend {
             .next()
             .flatten()
             .filter(|state| states.all(|next| next == Some(*state)));
-        let (mut changed_ids, changed_state) = self
-            .email_changes(&session, password, &account_id, previous_email_state)
-            .await?;
+        let (mut changed_ids, changed_state) = if requested.is_some() {
+            (HashSet::new(), previous_email_state.map(str::to_owned))
+        } else {
+            self.email_changes(&session, password, &account_id, previous_email_state)
+                .await?
+        };
         let had_email_changes = changed_state.is_some();
         // Запоминаем состояние до чтения папок: изменения, пришедшие во время
         // поиска или загрузки, попадут в следующий проход.
@@ -634,7 +643,7 @@ impl JmapBackend {
         };
 
         let mut query_results = HashMap::new();
-        let mut all_full = !inbox_only;
+        let mut all_full = !inbox_only && requested.is_none();
         let mut snapshot = HashSet::new();
         let mut server_remote_ids = Vec::new();
         let mut body_ids = HashSet::new();
@@ -647,14 +656,14 @@ impl JmapBackend {
                     &mailbox.id,
                     parsed_cursors
                         .get(mailbox.id.as_str())
-                        .filter(|_| had_email_changes),
+                        .filter(|_| had_email_changes && requested.is_none()),
                     None,
                 )
                 .await?;
             let policy_changed = parsed_cursors
                 .get(mailbox.id.as_str())
                 .is_none_or(|cursor| cursor.retention_days != Some(retention_days));
-            let archive = if result.full || policy_changed && !inbox_only {
+            let archive = if requested.is_none() && (result.full || policy_changed && !inbox_only) {
                 if after.is_some() || !result.full {
                     Some(
                         self.query_mailbox(
@@ -674,7 +683,10 @@ impl JmapBackend {
             } else {
                 None
             };
-            let imported = archive.as_deref().unwrap_or(&result.ids);
+            let mut imported = archive.as_deref().unwrap_or(&result.ids);
+            if requested.is_some() {
+                imported = &imported[..imported.len().min(EMAIL_QUERY_PAGE_SIZE)];
+            }
             changed_ids.extend(imported.iter().cloned());
             if !cursors
                 .get(&mailbox.id)
@@ -721,7 +733,13 @@ impl JmapBackend {
                     serde_json::to_string(&JmapCursor {
                         query_state: result.query_state.clone(),
                         email_state: email_state.clone(),
-                        retention_days: Some(retention_days),
+                        retention_days: if requested.is_some() {
+                            parsed_cursors
+                                .get(mailbox.id.as_str())
+                                .and_then(|cursor| cursor.retention_days)
+                        } else {
+                            Some(retention_days)
+                        },
                     })
                     .expect("JMAP cursor JSON")
                 });
@@ -1639,6 +1657,8 @@ mod tests {
             .unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let filtered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = queried.clone();
         let seen = filtered.clone();
         let app = Router::new()
             .route("/.well-known/jmap", get(mock_session))
@@ -1646,8 +1666,14 @@ mod tests {
                 "/api",
                 post(move |Json(request): Json<Value>| {
                     let seen = seen.clone();
+                    let requests = requests.clone();
                     async move {
                         let query = request["methodCalls"][0].clone();
+                        if query[0] == "Email/query"
+                            && let Some(mailbox) = query[1]["filter"]["inMailbox"].as_str()
+                        {
+                            requests.lock().unwrap().push(mailbox.to_owned());
+                        }
                         let Json(mut response) = mock_api(Json(request)).await;
                         if query[0] == "Email/query"
                             && query[1]["filter"]["inMailbox"] == "inbox-id"
@@ -1671,7 +1697,7 @@ mod tests {
             session_url: format!("{base}/.well-known/jmap"),
             username: "user@example.test".into(),
         };
-        let cursors = ["inbox-id", "archive-id"]
+        let mut cursors: HashMap<_, _> = ["inbox-id", "archive-id"]
             .into_iter()
             .map(|name| {
                 (
@@ -1701,6 +1727,24 @@ mod tests {
         );
         assert_eq!(discovered.messages.len(), 1);
         assert!(!discovered.messages[0].body_fetched);
+        queried.lock().unwrap().clear();
+        cursors.get_mut("inbox-id").unwrap().refresh_selected = true;
+        let targeted = backend
+            .discover("user@example.test", "password", &cursors, 30)
+            .await
+            .unwrap();
+        assert_eq!(&*queried.lock().unwrap(), &["inbox-id"]);
+        assert!(targeted.remote_snapshot.is_none());
+        assert_eq!(targeted.server_remote_ids.len(), 1);
+        assert!(
+            targeted
+                .folders
+                .iter()
+                .find(|folder| folder.remote_path == "archive-id")
+                .unwrap()
+                .sync_token
+                .is_none()
+        );
         server.abort();
     }
 

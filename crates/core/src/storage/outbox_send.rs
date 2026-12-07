@@ -911,7 +911,7 @@ async fn release_unsent_draft(
     operation_id: i64,
 ) -> Result<()> {
     sqlx::query(
-        "DELETE FROM outbox_ops WHERE op_kind='move' AND status IN ('pending','retry') AND id IN (
+        "DELETE FROM outbox_ops WHERE op_kind='move' AND status IN ('pending','retry','processing') AND id IN (
          SELECT cleanup_operation_id FROM draft_submissions WHERE operation_id=?)",
     )
     .bind(operation_id)

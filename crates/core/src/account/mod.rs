@@ -175,19 +175,7 @@ pub(crate) async fn transmit_with_backend(
         );
         return 1;
     }
-    let appended = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        backend.append_sent(account_email, token, &raw),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(crate::Error::classified_backend(
-            "append-sent",
-            ErrorKind::Timeout,
-            "сервер не подтвердил сохранение копии в Отправленных",
-        ))
-    });
-    match appended {
+    match append_sent_with_deadline(backend, account_email, token, &raw).await {
         Ok(()) => complete_send(db, account_email, operation.id).await,
         Err(error) => {
             // S-052: письмо получателю уже доставлено, поэтому повторяется
@@ -211,6 +199,26 @@ pub(crate) async fn transmit_with_backend(
         }
     }
     1
+}
+
+async fn append_sent_with_deadline(
+    backend: &dyn MailBackend,
+    email: &str,
+    credential: &str,
+    raw: &[u8],
+) -> Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        backend.append_sent(email, credential, raw),
+    )
+    .await
+    .map_err(|_| {
+        crate::Error::classified_backend(
+            "append-sent",
+            ErrorKind::Timeout,
+            "сервер не подтвердил сохранение копии в Отправленных",
+        )
+    })?
 }
 
 async fn record_sent_append_failure(
@@ -2990,15 +2998,16 @@ impl AccountManager {
                 .await
                 .insert(account.id);
         }
-        let mut completed = 0;
-        let operations = self.db.claim_outbox_operations(account.id, 50).await?;
-        if operations.is_empty() {
-            return Ok(completed);
+        if !self.db.has_ready_mail_actions(account.id).await? {
+            return Ok(0);
         }
+        // Готовим доступ, пока операция ещё не захвачена для передачи.
+        // Отказ входа не должен переводить дозапись в неопределённый итог.
         let account = &self.account_by_id(account.id).await?;
-        // Не трогаем transport/OAuth/quota gate, когда отправлять нечего.
         let token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
+        let operations = self.db.claim_outbox_operations(account.id, 50).await?;
+        let mut completed = 0;
         let mut stale_identity = false;
         let mut user_action_stopped = false;
         let mut delete_unavailable = false;
@@ -3012,10 +3021,26 @@ impl AccountManager {
                 continue;
             }
             let applied = if operation.op_kind == "append_sent" {
-                match self.sent_append_bytes_of(&operation).await {
-                    Ok(raw) => backend.append_sent(&account.email, &token, &raw).await,
-                    Err(error) => Err(error),
-                }
+                let raw = match self.sent_append_bytes_of(&operation).await {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        deferred_messages.extend(operation.message_id);
+                        if let Err(write) = self
+                            .db
+                            .fail_outbox_operation(operation.id, &error.to_string())
+                            .await
+                        {
+                            warn_send(
+                                &account.email,
+                                operation.id,
+                                &write,
+                                "ошибка подготовки копии не записана",
+                            );
+                        }
+                        continue;
+                    }
+                };
+                append_sent_with_deadline(backend.as_ref(), &account.email, &token, &raw).await
             } else {
                 backend
                     .apply_operation(
@@ -3079,7 +3104,7 @@ impl AccountManager {
                 tracing::warn!(
                     operation = operation.id,
                     error_kind = error.code(),
-                    "итог операции не записан, она снова станет доступна после истечения срока"
+                    "не удалось записать итог операции с письмом"
                 );
             }
         }
