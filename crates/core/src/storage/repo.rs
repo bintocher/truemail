@@ -14,6 +14,9 @@ macro_rules! ready_mail_actions_sql {
                 WHERE candidate.account_id=? AND candidate.op_kind<>'send'
                   AND candidate.status IN ('pending','retry','processing')
                   AND (candidate.op_kind<>'append_sent' OR candidate.status<>'processing')
+                  AND NOT (candidate.op_kind='flag' AND candidate.message_id IS NULL
+                       AND CASE WHEN json_valid(candidate.payload)
+                           THEN json_extract(candidate.payload,'$.awaiting_jmap_projection') IS TRUE ELSE 0 END)
                   AND coalesce(candidate.next_attempt_at, candidate.created_at) <= datetime('now')
                   AND NOT EXISTS(SELECT 1 FROM draft_submissions d JOIN outbox_ops send ON send.id=d.operation_id
                        WHERE d.cleanup_operation_id=candidate.id AND send.op_kind='send'
@@ -3227,7 +3230,8 @@ impl Db {
                         seen=CASE WHEN ? AND EXISTS(
                             SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
                              AND o.op_kind='flag' AND o.status IN ", unfinished_flag_op_sql!(),
-                        ") THEN messages.seen ELSE excluded.seen END,
+                        " AND coalesce(json_extract(o.payload,'$.sets_seen'),1)=1
+                        ) THEN messages.seen ELSE excluded.seen END,
                         flagged=CASE WHEN EXISTS(
                             SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
                              AND o.op_kind='flag' AND o.status IN ",
@@ -4310,6 +4314,7 @@ impl Db {
     }
 
     pub async fn purge_completed_message_tasks(&self) -> Result<usize> {
+        let mut tx = self.begin_write().await?;
         // Срок хранения выполненного дела - настройка, а не число в запросе:
         // сроки у всех разные, а прежде дело исчезало ровно через месяц.
         let removed = sqlx::query(
@@ -4317,20 +4322,29 @@ impl Db {
               AND completed_at < datetime('now', ?)",
         )
         .bind(format!("-{} days", self.limit(LIMIT_DONE_TASK_DAYS)))
-        .execute(&self.write_pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected() as usize;
         // Тем же проходом уходят приметы писем, которые так и не вернулись:
         // запись без срока годности лежала бы вечно и однажды досталась бы
         // письму с тем же заголовком.
-        sqlx::query(AssertSqlSafe(format!(
+        let age = format!("-{} days", self.limit(LIMIT_MESSAGE_TRAITS_DAYS));
+        sqlx::query(
+            "DELETE FROM outbox_ops WHERE message_id IS NULL AND op_kind='flag'
+                 AND json_extract(payload,'$.awaiting_jmap_projection')=1 AND id IN (
+                     SELECT ids.value FROM storage_meta m, json_each(m.value,'$.pending_flag_ids') ids
+                     WHERE m.key LIKE 'jmap_message_traits:%'
+                       AND COALESCE(json_extract(m.value,'$.saved_at'),'9999-12-31 23:59:59') < datetime('now',?)
+                 )",
+        ).bind(&age).execute(&mut *tx).await?;
+        sqlx::query(
             "DELETE FROM storage_meta WHERE (key LIKE 'message_traits:%' OR key LIKE 'jmap_message_traits:%')
-               AND COALESCE(json_extract(value,'$.saved_at'),'9999-12-31 23:59:59')
-                   < datetime('now','-{} days')",
-            self.limit(LIMIT_MESSAGE_TRAITS_DAYS)
-        )))
-        .execute(&self.write_pool)
+               AND COALESCE(json_extract(value,'$.saved_at'),'9999-12-31 23:59:59') < datetime('now',?)",
+        )
+        .bind(age)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(removed)
     }
 
@@ -5475,21 +5489,25 @@ impl Db {
         // об изменении важности наследуется: иначе отметка о прочтении
         // отменила бы придержку значения сервера для ещё не отправленного
         // флажка.
-        let previous: Option<(String,)> = sqlx::query_as(
-            "SELECT payload FROM outbox_ops WHERE message_id=? AND op_kind='flag'
-              AND status IN ('pending','retry')",
+        let previous: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT o.payload, a.backend_kind='jmap'
+             FROM outbox_ops o JOIN accounts a ON a.id=o.account_id
+             WHERE o.message_id=? AND o.op_kind='flag' AND o.status IN ('pending','retry')",
         )
         .bind(message_id)
-        .fetch_optional(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        let inherited = previous
-            .and_then(|(payload,)| serde_json::from_str::<serde_json::Value>(&payload).ok())
-            .and_then(|payload| {
-                payload
-                    .get("sets_flagged")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(false);
+        let mut writes_seen = !sets_flagged;
+        let mut writes_flagged = sets_flagged;
+        for (payload, jmap) in previous {
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload) {
+                writes_seen |=
+                    payload["seen"].is_boolean() && payload["sets_seen"].as_bool().unwrap_or(true);
+                writes_flagged |= payload["sets_flagged"]
+                    .as_bool()
+                    .unwrap_or(jmap && payload["flagged"].is_boolean());
+            }
+        }
         let (uidvalidity, rfc822_message_id) = outbox_message_identity(tx, message_id).await?;
         let payload = serde_json::json!({
             "message_id": message_id,
@@ -5500,7 +5518,8 @@ impl Db {
             "remote_id": remote_id,
             "seen": seen,
             "flagged": flagged,
-            "sets_flagged": sets_flagged || inherited,
+            "sets_seen": writes_seen,
+            "sets_flagged": writes_flagged,
         });
         sqlx::query("DELETE FROM outbox_ops WHERE message_id=? AND op_kind='flag' AND status IN ('pending','retry')")
             .bind(message_id)
@@ -8969,6 +8988,8 @@ struct TransferredMessageTraits {
     backfilled: bool,
     #[serde(default)]
     target_folder: Option<i64>,
+    #[serde(default)]
+    pending_flag_ids: Vec<i64>,
     /// Время, когда приметы отложены. Письмо может не вернуться вовсе, и без
     /// срока годности запись лежала бы вечно, а письмо с повторяющимся
     /// заголовком однажды унаследовало бы чужое закрепление.
@@ -9009,6 +9030,20 @@ async fn store_transferred_message_traits(
     mut traits: TransferredMessageTraits,
 ) -> Result<()> {
     let key = transferred_traits_key(account_id, identity);
+    if matches!(identity, TraitIdentity::JmapRemoteId(_)) {
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT value FROM storage_meta WHERE key=?")
+                .bind(&key)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some(previous) = previous {
+            traits.pending_flag_ids.extend(
+                serde_json::from_str::<TransferredMessageTraits>(&previous)?.pending_flag_ids,
+            );
+            traits.pending_flag_ids.sort_unstable();
+            traits.pending_flag_ids.dedup();
+        }
+    }
     traits.saved_at = Some(chrono::Utc::now().format(TASK_TIME_FORMAT).to_string());
     let value = serde_json::to_string(&traits)?;
     sqlx::query(
@@ -9304,6 +9339,15 @@ async fn preserve_message_traits_to(
             }
         }
     };
+    let pending_flag_ids = if defer_jmap && let Some(remote_id) = source.remote_id.as_deref() {
+        sqlx::query_scalar(
+            "UPDATE outbox_ops SET message_id=NULL, payload=json_set(payload,'$.awaiting_jmap_projection',1)
+             WHERE message_id=? AND account_id=? AND op_kind='flag' AND status IN ('pending','retry')
+               AND coalesce(json_extract(payload,'$.remote_id'),?)=? RETURNING id",
+        ).bind(message_id).bind(source.account_id).bind(remote_id).bind(remote_id).fetch_all(&mut **tx).await?
+    } else {
+        Vec::new()
+    };
     let traits = TransferredMessageTraits {
         pinned_at: source.pinned_at,
         snoozed_until: source.snoozed_until,
@@ -9311,6 +9355,7 @@ async fn preserve_message_traits_to(
         processing_origin_id: Some(source.processing_origin_id),
         backfilled: source.backfilled,
         target_folder,
+        pending_flag_ids,
         task: sqlx::query_as::<_, MessageTaskRow>(MESSAGE_TASK_BY_ID_SQL)
             .bind(message_id)
             .fetch_optional(&mut **tx)
@@ -9377,24 +9422,34 @@ async fn transfer_pending_jmap_flags(
     .execute(&mut **tx)
     .await?;
     if updated.rows_affected() != 0 {
-        let flags: (Option<bool>, Option<bool>) = sqlx::query_as(concat!(
-            "SELECT json_extract(payload,'$.seen'),json_extract(payload,'$.flagged')
-             FROM outbox_ops WHERE message_id=? AND op_kind='flag' AND status IN ",
-            unfinished_flag_op_sql!(),
-            " ORDER BY id DESC LIMIT 1",
-        ))
-        .bind(target_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        sqlx::query(
-            "UPDATE messages SET seen=coalesce(?,seen), flagged=coalesce(?,flagged) WHERE id=?",
-        )
-        .bind(flags.0)
-        .bind(flags.1)
-        .bind(target_id)
-        .execute(&mut **tx)
-        .await?;
+        apply_pending_jmap_flags(tx, target_id).await?;
     }
+    Ok(())
+}
+
+async fn apply_pending_jmap_flags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    target_id: i64,
+) -> Result<()> {
+    let flags: (Option<bool>, Option<bool>) = sqlx::query_as(concat!(
+        "WITH pending AS (SELECT id,payload FROM outbox_ops WHERE message_id=? AND op_kind='flag' AND status IN ",
+        unfinished_flag_op_sql!(), ") SELECT
+         (SELECT json_extract(payload,'$.seen') FROM pending
+            WHERE coalesce(json_extract(payload,'$.sets_seen'),1)=1
+              AND json_type(payload,'$.seen') IN ('true','false') ORDER BY id DESC LIMIT 1),
+         (SELECT json_extract(payload,'$.flagged') FROM pending
+            WHERE coalesce(json_extract(payload,'$.sets_flagged'),1)=1
+              AND json_type(payload,'$.flagged') IN ('true','false') ORDER BY id DESC LIMIT 1)",
+    ))
+    .bind(target_id).fetch_one(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE messages SET seen=coalesce(?,seen), flagged=coalesce(?,flagged) WHERE id=?",
+    )
+    .bind(flags.0)
+    .bind(flags.1)
+    .bind(target_id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -9520,13 +9575,64 @@ async fn restore_transferred_message_traits(
                 return Ok(false);
             }
         }
+        if let TraitIdentity::JmapRemoteId(remote_id) = identity
+            && !traits.pending_flag_ids.is_empty()
+        {
+            restore_deferred_jmap_flags(
+                tx,
+                account_id,
+                remote_id,
+                message_id,
+                &traits.pending_flag_ids,
+            )
+            .await?;
+        }
         apply_transferred_message_traits(tx, message_id, traits, limits).await?;
+    } else if matches!(identity, TraitIdentity::JmapRemoteId(_))
+        && !traits.pending_flag_ids.is_empty()
+    {
+        sqlx::query(
+            "DELETE FROM outbox_ops WHERE account_id=? AND message_id IS NULL AND op_kind='flag'
+               AND json_extract(payload,'$.awaiting_jmap_projection')=1
+               AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(account_id)
+        .bind(serde_json::to_string(&traits.pending_flag_ids)?)
+        .execute(&mut **tx)
+        .await?;
     }
     sqlx::query("DELETE FROM storage_meta WHERE key=?")
         .bind(key)
         .execute(&mut **tx)
         .await?;
     Ok(true)
+}
+
+/// Пока проекции нет, операции хранятся в outbox под прежними ID. Возвращаем
+/// связь и локальные флаги без пересоздания записи и сброса времени повтора.
+async fn restore_deferred_jmap_flags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    remote_id: &str,
+    target_id: i64,
+    flag_ids: &[i64],
+) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE outbox_ops AS op SET message_id=target.id,
+            payload=json_remove(json_set(op.payload,'$.message_id',target.id,'$.remote_id',target.remote_id,
+                         '$.folder_path',folder.remote_path,'$.uid',target.uid),'$.awaiting_jmap_projection')
+         FROM messages target JOIN folders folder ON folder.id=target.folder_id
+         WHERE target.id=? AND target.remote_id=? AND target.account_id=?
+           AND op.account_id=target.account_id AND op.message_id IS NULL AND op.op_kind='flag'
+           AND json_extract(op.payload,'$.awaiting_jmap_projection')=1
+           AND coalesce(json_extract(op.payload,'$.remote_id'),target.remote_id)=target.remote_id
+           AND op.id IN (SELECT value FROM json_each(?))",
+    ).bind(target_id).bind(remote_id).bind(account_id).bind(serde_json::to_string(flag_ids)?)
+        .execute(&mut **tx).await?;
+    if updated.rows_affected() != 0 {
+        apply_pending_jmap_flags(tx, target_id).await?;
+    }
+    Ok(())
 }
 
 async fn apply_transferred_message_traits(

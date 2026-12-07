@@ -699,103 +699,126 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
 
 #[tokio::test]
 async fn acknowledged_jmap_move_rebinds_retrying_flags_and_preserves_local_state() {
-    let db = open_test_db("acknowledged-jmap-move-flags").await;
-    let account = seed_account(&db, "move-flags@example.test").await;
-    sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
-        .bind(account)
-        .execute(&db.write_pool)
-        .await
-        .unwrap();
-    let source_folder = seed_folder(&db, account, "Source", None).await;
-    let target_folder = seed_folder(&db, account, "Target", None).await;
-    let mail = |folder: &str, uid| DiscoveredMessage {
-        received_at_ms: None,
-        folder_path: folder.into(),
-        uid,
-        uidvalidity: None,
-        remote_id: Some("immutable-id".into()),
-        size: None,
-        seen: false,
-        flagged: false,
-        answered: false,
-        draft: false,
-        raw: CACHED_JMAP_MIME.to_vec(),
-        body_fetched: true,
-        has_attachments: None,
-    };
-    db.save_discovered_messages(account, &[mail("Source", 7), mail("Target", 8)], false)
-        .await
-        .unwrap();
-    let id = |folder| {
-        sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
-            .bind(folder)
-            .fetch_one(&db.pool)
-    };
-    let source = id(source_folder).await.unwrap();
-    let target = id(target_folder).await.unwrap();
-    let queued = db
-        .queue_message_move(&[source], target_folder)
-        .await
-        .unwrap();
-    let move_id = queued.operation_ids[0];
-    sqlx::query("UPDATE outbox_ops SET next_attempt_at=datetime('now') WHERE id=?")
-        .bind(move_id)
-        .execute(&db.write_pool)
-        .await
-        .unwrap();
-    let operation = db
-        .claim_outbox_operations(account, 1)
-        .await
-        .unwrap()
-        .remove(0);
-    db.mark_seen(source, true).await.unwrap();
-    db.mark_flagged(source, true).await.unwrap();
-    let flag: i64 =
-        sqlx::query_scalar("SELECT id FROM outbox_ops WHERE message_id=? AND op_kind='flag'")
-            .bind(source)
-            .fetch_one(&db.pool)
+    for seen_first in [true, false] {
+        let db = open_test_db("acknowledged-jmap-move-flags").await;
+        let account = seed_account(&db, "move-flags@example.test").await;
+        sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+            .bind(account)
+            .execute(&db.write_pool)
             .await
             .unwrap();
-    db.fail_outbox_operation(flag, "Временный отказ")
-        .await
-        .unwrap();
-    db.complete_outbox_operation(&operation).await.unwrap();
-    let pending: (i64, i64, String, i64, String) = sqlx::query_as(
-        "SELECT id,message_id,status,attempts,payload FROM outbox_ops WHERE account_id=?",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        (pending.0, pending.1, pending.2.as_str(), pending.3),
-        (flag, target, "retry", 1)
-    );
-    let payload: serde_json::Value = serde_json::from_str(&pending.4).unwrap();
-    assert_eq!(payload["message_id"], target);
-    assert_eq!(payload["folder_path"], "Target");
-    assert_eq!(payload["remote_id"], "immutable-id");
-    assert_eq!(payload["uid"], 8);
-    assert_eq!(payload["seen"], true);
-    assert_eq!(payload["flagged"], true);
-    let pending_move: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE id=?)")
+        let source_folder = seed_folder(&db, account, "Source", None).await;
+        let target_folder = seed_folder(&db, account, "Target", None).await;
+        let mail = |folder: &str, uid| DiscoveredMessage {
+            received_at_ms: None,
+            folder_path: folder.into(),
+            uid,
+            uidvalidity: None,
+            remote_id: Some("immutable-id".into()),
+            size: None,
+            seen: false,
+            flagged: false,
+            answered: false,
+            draft: false,
+            raw: CACHED_JMAP_MIME.to_vec(),
+            body_fetched: true,
+            has_attachments: None,
+        };
+        db.save_discovered_messages(account, &[mail("Source", 7), mail("Target", 8)], false)
+            .await
+            .unwrap();
+        let id = |folder| {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
+                .bind(folder)
+                .fetch_one(&db.pool)
+        };
+        let source = id(source_folder).await.unwrap();
+        let target = id(target_folder).await.unwrap();
+        let queued = db
+            .queue_message_move(&[source], target_folder)
+            .await
+            .unwrap();
+        let move_id = queued.operation_ids[0];
+        sqlx::query("UPDATE outbox_ops SET next_attempt_at=datetime('now') WHERE id=?")
             .bind(move_id)
-            .fetch_one(&db.pool)
+            .execute(&db.write_pool)
             .await
             .unwrap();
-    assert!(!pending_move);
-    assert!(db.get_message_for_display(source).await.is_err());
-    let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
-    assert!(flags.seen && flags.flagged);
-
-    // Устаревший ответ сервера приходит раньше повтора пользовательских пометок.
-    db.save_discovered_messages(account, &[mail("Target", 8)], false)
+        let operation = db
+            .claim_outbox_operations(account, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        if seen_first {
+            db.mark_seen(source, true).await.unwrap();
+            db.mark_flagged(target, true).await.unwrap();
+        } else {
+            db.mark_flagged(source, true).await.unwrap();
+            db.mark_seen(target, true).await.unwrap();
+        }
+        let flag: i64 =
+            sqlx::query_scalar("SELECT id FROM outbox_ops WHERE message_id=? AND op_kind='flag'")
+                .bind(source)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        db.fail_outbox_operation(flag, "Временный отказ")
+            .await
+            .unwrap();
+        db.complete_outbox_operation(&operation).await.unwrap();
+        let pending: (i64, i64, String, i64, String) = sqlx::query_as(
+            "SELECT id,message_id,status,attempts,payload FROM outbox_ops WHERE id=?",
+        )
+        .bind(flag)
+        .fetch_one(&db.pool)
         .await
         .unwrap();
-    let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
-    assert!(flags.seen && flags.flagged);
-    db.close().await;
+        assert_eq!(
+            (pending.0, pending.1, pending.2.as_str(), pending.3),
+            (flag, target, "retry", 1)
+        );
+        let payload: serde_json::Value = serde_json::from_str(&pending.4).unwrap();
+        assert_eq!(payload["message_id"], target);
+        assert_eq!(payload["folder_path"], "Target");
+        assert_eq!(payload["remote_id"], "immutable-id");
+        assert_eq!(payload["uid"], 8);
+        assert_eq!(payload["seen"], seen_first);
+        assert_eq!(payload["flagged"], !seen_first);
+        assert_eq!(payload["sets_seen"], seen_first);
+        assert_eq!(payload["sets_flagged"], !seen_first);
+        let pending_move: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE id=?)")
+                .bind(move_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(!pending_move);
+        assert!(db.get_message_for_display(source).await.is_err());
+        let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
+        assert!(flags.seen && flags.flagged);
+
+        // Устаревший ответ сервера приходит раньше повтора пользовательских пометок.
+        db.save_discovered_messages(account, &[mail("Target", 8)], false)
+            .await
+            .unwrap();
+        let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
+        assert!(flags.seen && flags.flagged);
+        // Следующее действие над B объединяет незавершённые намерения обеих копий.
+        db.mark_seen(target, true).await.unwrap();
+        let coalesced: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM outbox_ops WHERE message_id=? AND op_kind='flag'",
+        )
+        .bind(target)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(coalesced.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&coalesced[0]).unwrap();
+        assert_eq!(payload["sets_seen"], true);
+        assert_eq!(payload["sets_flagged"], true);
+        assert_eq!(payload["flagged"], true);
+        db.close().await;
+    }
 }
 
 #[tokio::test]
@@ -853,7 +876,31 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
         })
         .await
         .unwrap();
+    db.mark_seen(source, true).await.unwrap();
+    let flag: i64 =
+        sqlx::query_scalar("SELECT id FROM outbox_ops WHERE message_id=? AND op_kind='flag'")
+            .bind(source)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    db.fail_outbox_operation(flag, "Временный отказ")
+        .await
+        .unwrap();
+    let retry_at = "2026-01-01 10:00:00";
+    sqlx::query("UPDATE outbox_ops SET next_attempt_at=? WHERE id=?")
+        .bind(retry_at)
+        .bind(flag)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
     db.delete_folder_local(source_folder).await.unwrap();
+    assert!(!db.has_ready_mail_actions(account).await.unwrap());
+    assert!(
+        db.claim_outbox_operations(account, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(db.get_message_for_display(source).await.is_err());
 
     db.save_discovered_messages(other_account, &[mail("Other", "exact", 7)], false)
@@ -879,6 +926,29 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
         task.due_at
     );
 
+    let restored = db.get_message_task(target).await.unwrap().unwrap();
+    assert_eq!(restored.state, "active");
+    let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
+    assert!(flags.seen && flags.flagged);
+    let (message_id, status, attempts, next_attempt, payload): (i64, String, i64, String, String) =
+        sqlx::query_as(
+            "SELECT message_id,status,attempts,next_attempt_at,payload FROM outbox_ops WHERE id=?",
+        )
+        .bind(flag)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (message_id, status.as_str(), attempts, next_attempt.as_str()),
+        (target, "retry", 1, retry_at)
+    );
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["remote_id"], "exact");
+    assert_eq!(payload["folder_path"], "Target");
+    assert_eq!(payload["message_id"], target);
+    assert_eq!(payload["sets_seen"], true);
+    assert_eq!(payload["sets_flagged"], true);
+    assert!(payload.get("awaiting_jmap_projection").is_none());
     let another_folder = seed_folder(&db, account, "Another", None).await;
     db.save_discovered_messages(account, &[mail("Another", "exact", 7)], false)
         .await
@@ -896,6 +966,15 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
         assert!(db.message_label_ids(id).await.unwrap().is_empty());
         assert!(db.get_message_task(id).await.unwrap().is_none());
     }
+    let replay = db.claim_outbox_operations(account, 10).await.unwrap();
+    assert_eq!(
+        replay
+            .iter()
+            .map(|operation| operation.id)
+            .collect::<Vec<_>>(),
+        [flag]
+    );
+    assert_eq!(replay[0].message_id, Some(target));
     db.close().await;
 }
 

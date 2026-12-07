@@ -1234,17 +1234,18 @@ impl MailBackend for JmapBackend {
         let mut patch = serde_json::Map::new();
         match operation {
             "flag" => {
-                patch.insert(
-                    "keywords/$seen".into(),
-                    payload["seen"]
-                        .as_bool()
-                        .map(Value::Bool)
-                        .unwrap_or(Value::Null),
-                );
-                // Ключ "flagged" опционален - его нет в операциях, поставленных в
-                // outbox до появления звёздочки, и тогда патч $flagged не шлём вовсе,
-                // чтобы не сбросить состояние на сервере.
-                if let Some(flagged) = payload["flagged"].as_bool() {
+                if payload["sets_seen"].as_bool() != Some(false) {
+                    patch.insert(
+                        "keywords/$seen".into(),
+                        payload["seen"]
+                            .as_bool()
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                if payload["sets_flagged"].as_bool() != Some(false)
+                    && let Some(flagged) = payload["flagged"].as_bool()
+                {
                     patch.insert("keywords/$flagged".into(), Value::Bool(flagged));
                 }
             }
@@ -1825,6 +1826,61 @@ mod tests {
         Json(json!({
             "accountId":"a1", "blobId":"blob-upload", "type":"message/rfc822", "size":100
         }))
+    }
+
+    #[tokio::test]
+    async fn flag_operations_only_send_fields_with_local_intent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = updates.clone();
+        let app = Router::new()
+            .route("/jmap", get(mock_session))
+            .route(
+                "/api",
+                post(move |Json(request): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        let call = &request["methodCalls"][0];
+                        assert_eq!(call[0], "Email/set");
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(call[1]["update"]["email-1"].clone());
+                        mock_api(Json(request)).await
+                    }
+                }),
+            )
+            .with_state(base.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = JmapBackend {
+            session_url: format!("{base}/jmap"),
+            username: "user@example.test".into(),
+        };
+        for payload in [
+            json!({"remote_id":"email-1","seen":true,"flagged":false,"sets_seen":true,"sets_flagged":false}),
+            json!({"remote_id":"email-1","seen":false,"flagged":true,"sets_seen":false,"sets_flagged":true}),
+            json!({"remote_id":"email-1","seen":true,"flagged":true}),
+        ] {
+            backend
+                .apply_operation(
+                    "user@example.test",
+                    "password",
+                    "flag",
+                    &payload.to_string(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *updates.lock().unwrap(),
+            [
+                json!({"keywords/$seen":true}),
+                json!({"keywords/$flagged":true}),
+                json!({"keywords/$seen":true,"keywords/$flagged":true}),
+            ]
+        );
+        server.abort();
     }
 
     #[tokio::test]
