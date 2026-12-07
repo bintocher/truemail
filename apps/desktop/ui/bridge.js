@@ -367,6 +367,8 @@ window.corePageSize = null;
       "The mail server does not support safe permanent deletion."));
   }).catch(console.error);
   tauri.event?.listen("truemail-before-quit", async event => {
+    const composer = document.getElementById("composeView");
+    if (composer) composer.inert = true;
     let saved = false;
     try {
       await window.flushComposerDraft?.();
@@ -377,6 +379,11 @@ window.corePageSize = null;
       await window.tm.quitDraftSaved(event.payload, saved);
     }
   }).catch(console.error);
+  tauri.event?.listen("truemail-exit-suspended", () => {
+    const composer = document.getElementById("composeView");
+    if (composer) composer.inert = false;
+  }).catch(console.error);
+  tauri.event?.listen("truemail-exit-delayed", event => showToast(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-draft-quit-error", () => {
     showToast(L("Черновик не сохранился. Окно остаётся открытым.", "The draft could not be saved. The window stays open."));
   }).catch(console.error);

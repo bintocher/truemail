@@ -826,19 +826,25 @@ document.getElementById('linkApply').onclick=applyLinkDialog;
 document.getElementById('linkOverlay').addEventListener('click',e=>{if(e.target.id==='linkOverlay')closeLinkDialog();});
 document.getElementById('linkHref').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();applyLinkDialog();}});
 let draftSaveTimer=null,draftSaveChain=Promise.resolve();
+let submittedDraftCleanupVersion=0,submittedDraftNeedsClearing=false;
 function typedAddresses(id){return [...recipientModel[id],...splitAddresses(document.getElementById(id).value).map(email=>({name:'',email}))];}
 function draftPayload(){return {account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
 function writeDraft(draft,attachments=[]){
   // A delayed write cannot restore a draft that was deleted or sent while it ran.
+  const submittedVersion=submittedDraftCleanupVersion;
   const saved=draftSaveChain.then(async()=>{
-    if(!draft)return window.tm?.setSetting('composer_draft','');
     if(!window.tm?.setSetting)return;
-    draft.attachments=attachments.map(item=>{
-      const file={id:item.id,filename:item.filename,mime_type:item.mime_type,size:item.size};
-      return item.persisted?file:{...file,base64:encodeComposerAttachment(item)};
-    });
-    await window.tm.setSetting('composer_draft',JSON.stringify(draft));
-    for(const item of attachments){item.persisted=true;item.bytes=null;}
+    if(!draft){
+      await window.tm.setSetting('composer_draft','');
+    }else{
+      draft.attachments=attachments.map(item=>{
+        const file={id:item.id,filename:item.filename,mime_type:item.mime_type,size:item.size};
+        return item.persisted?file:{...file,base64:encodeComposerAttachment(item)};
+      });
+      await window.tm.setSetting('composer_draft',JSON.stringify(draft));
+      for(const item of attachments){item.persisted=true;item.bytes=null;}
+    }
+    if(submittedVersion===submittedDraftCleanupVersion)submittedDraftNeedsClearing=false;
   });
   draftSaveChain=saved.catch(()=>{});
   return saved;
@@ -863,6 +869,8 @@ window.flushComposerDraft=async()=>{
   if(window.pendingComposerDraft){await draftSaveChain;return;}
   if(composerGeneration!==handedOverGeneration&&composerHasContent()){
     await saveDraftNow();
+  }else if(submittedDraftNeedsClearing){
+    await writeDraft(null);
   }else{
     await draftSaveChain;
   }
@@ -1365,6 +1373,8 @@ async function settleDraftLink(){
 // The saved copy of the letter that went out is cleared. A failure to clear it is
 // written to the log: it does not undo the sending.
 function clearSavedLetter(){
+  submittedDraftCleanupVersion++;
+  submittedDraftNeedsClearing=true;
   return writeDraft(null).catch(error=>{window.tm?.uiLog?.(`the saved copy of a sent letter was not cleared: ${error?.message||error}`);});
 }
 // Another letter is in the editor while the queue answers for the old one: the

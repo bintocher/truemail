@@ -851,6 +851,25 @@ test('выход ждёт запись отложенной отправки и 
   assert.equal(saves.at(-1)[1], '', 'поставленный в очередь черновик не должен сохраниться заново');
 });
 
+test('выход откладывается при ошибке очистки принятого черновика и сохраняет следующий редактор', async () => {
+  const ui = await openMail({
+    scheduleMessage: () => 77,
+    setSetting: (key, value) => (key === 'composer_draft' && value === ''
+      ? Promise.reject(new Error('не удалось записать черновик')) : null),
+  });
+  await openLetter(ui, 22);
+  ui.byId('threadSendDraft').onclick();
+  await settle();
+  ui.evaluate("setRecipients('compTo',['mate@example.test']);const at=document.getElementById('compSendAt');at.classList.remove('hidden');at.value='2030-01-01T09:00';");
+  await ui.byId('compSendLater').onclick();
+  await assert.rejects(ui.context.flushComposerDraft(), /не удалось записать черновик/);
+  assert.equal(ui.callsOf('scheduleMessage').length, 1);
+  ui.evaluate("resetComposer();document.getElementById('compSubj').value='Новое письмо'");
+  await ui.context.flushComposerDraft();
+  const saves = ui.callsOf('setSetting').map(call => call.args).filter(([key]) => key === 'composer_draft');
+  assert.equal(JSON.parse(saves.at(-1)[1]).subject, 'Новое письмо');
+});
+
 test('S-014: a failure to clear the saved copy does not undo the scheduling of a draft', async () => {
   const ui = await openMail({
     scheduleMessage: () => 77,

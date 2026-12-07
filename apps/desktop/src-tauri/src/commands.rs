@@ -828,29 +828,14 @@ async fn run_update_installation(app: &AppHandle) -> CmdResult<()> {
         },
         None => None,
     };
-    // Дальше начинается собственно установка: с этого места процесс уже не
-    // вернётся в наше управление, поэтому признак ставим здесь, а не раньше.
-    mark_show_window_after_update(&update.version);
-    match bytes {
-        Some(bytes) => {
-            let _ = app.emit(
-                "truemail-update-progress",
-                UpdateProgress {
-                    event: "finished",
-                    downloaded: 0,
-                    total: None,
-                },
-            );
-            update
-                .install(bytes)
-                .map_err(|error| api_error(format!("установка обновления: {error}")))?;
-        }
+    let bytes = match bytes {
+        Some(bytes) => bytes,
         None => {
             let progress_app = app.clone();
             let finished_app = app.clone();
             let mut downloaded = 0_u64;
             update
-                .download_and_install(
+                .download(
                     move |chunk, total| {
                         downloaded = downloaded.saturating_add(chunk as u64);
                         let _ = progress_app.emit(
@@ -874,13 +859,40 @@ async fn run_update_installation(app: &AppHandle) -> CmdResult<()> {
                     },
                 )
                 .await
-                .map_err(|error| api_error(format!("установка обновления: {error}")))?;
+                .map_err(|error| api_error(format!("загрузка обновления: {error}")))?
+        }
+    };
+    let state: State<'_, AppState> = app.state();
+    if state
+        .quitting
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(api_error("Программа уже завершает работу"));
+    }
+    let prepared = async {
+        let shutdown = prepare_shutdown(&app).await?;
+        mark_show_window_after_update(&update.version);
+        let _ = app.emit(
+            "truemail-update-progress",
+            UpdateProgress {
+                event: "finished",
+                downloaded: 0,
+                total: None,
+            },
+        );
+        update
+            .install(bytes)
+            .map_err(|error| api_error(format!("установка обновления: {error}")))?;
+        Ok::<_, ApiError>(shutdown)
+    }
+    .await;
+    match prepared {
+        Ok(_shutdown) => app.restart(),
+        Err(error) => {
+            resume_after_delayed_shutdown(&app);
+            Err(error)
         }
     }
-    app.state::<AppState>()
-        .quitting
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    app.restart();
 }
 
 #[derive(Serialize)]
@@ -2507,7 +2519,11 @@ pub async fn fetch_older_messages(
 }
 
 #[tauri::command]
-pub async fn get_message(state: State<'_, AppState>, message_id: i64) -> CmdResult<MessageFull> {
+pub async fn get_message<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    message_id: i64,
+) -> CmdResult<MessageFull> {
     let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     let result = tokio::time::timeout(
@@ -2518,18 +2534,14 @@ pub async fn get_message(state: State<'_, AppState>, message_id: i64) -> CmdResu
     let message = core.db.get_message_for_display(message_id).await?;
     match result {
         Ok(Err(truemail_core::Error::ImapMessageIdentityChanged)) => {
-            let account_id = message.meta.account_id;
-            let storage = state.storage_work.clone();
-            let generation = state.generation.clone();
-            let current = generation.load(std::sync::atomic::Ordering::SeqCst);
-            tokio::spawn(async move {
-                let _storage = storage.read().await;
-                if generation.load(std::sync::atomic::Ordering::SeqCst) == current
-                    && let Ok(account) = account_by_id(&core, account_id).await
-                {
-                    let _ = core.accounts.sync_mail_account(&account).await;
-                }
-            });
+            enqueue_mail_refresh(
+                app,
+                &state,
+                message.meta.account_id,
+                Some(message.meta.folder_id),
+                false,
+            )
+            .await;
         }
         Ok(Err(error)) => tracing::warn!(
             message_id,
@@ -4586,14 +4598,14 @@ fn settle_deferred_mail_status(app: &AppHandle, account_id: i64) {
     );
 }
 
-fn emit_account_data(app: &AppHandle, account_id: i64, scope: &str) {
+fn emit_account_data<R: tauri::Runtime>(app: &AppHandle<R>, account_id: i64, scope: &str) {
     let _ = app.emit(
         "truemail-data-changed",
         serde_json::json!({"account_id": account_id, "scope": scope}),
     );
 }
 
-fn schedule_body_prefetch(app: &AppHandle, core: Arc<Core>, account_id: i64) {
+fn schedule_body_prefetch<R: tauri::Runtime>(app: &AppHandle<R>, core: Arc<Core>, account_id: i64) {
     let app = app.clone();
     tokio::spawn(async move {
         let state: State<'_, AppState> = app.state();
@@ -4614,8 +4626,8 @@ fn schedule_body_prefetch(app: &AppHandle, core: Arc<Core>, account_id: i64) {
     });
 }
 
-async fn run_body_prefetch(
-    app: &AppHandle,
+async fn run_body_prefetch<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     core: &Arc<Core>,
     (generation, account_id): (u64, i64),
@@ -4666,8 +4678,8 @@ pub async fn refresh_mail_account(
     Ok(true)
 }
 
-async fn enqueue_mail_refresh(
-    app: AppHandle,
+async fn enqueue_mail_refresh<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: &AppState,
     account_id: i64,
     folder_id: Option<i64>,
@@ -4692,7 +4704,7 @@ async fn enqueue_mail_refresh(
     }
 }
 
-async fn run_mail_refresh(app: AppHandle, account_id: i64, generation: u64) {
+async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64, generation: u64) {
     let state: State<'_, AppState> = app.state();
     let key = (generation, account_id);
     loop {
@@ -5339,6 +5351,14 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
             if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
                 return;
             }
+            if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(work);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            // В этой очереди есть append_sent. Если сервер уже сохранил копию,
+            // выход не должен прервать запись подтверждения в локальной базе.
+            let sending = state.outbox_work.read().await;
             let result = core
                 .accounts
                 .process_mail_actions(&account, |progress| {
@@ -5376,6 +5396,7 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
                     "действия с письмами отложены"
                 ),
             }
+            drop(sending);
             drop(work);
             if made_progress {
                 tokio::task::yield_now().await;
@@ -5397,7 +5418,17 @@ pub async fn send_message(
     request_key: Option<String>,
     draft_id: Option<i64>,
 ) -> CmdResult<truemail_core::model::SendQueued> {
+    if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(api_error(
+            "Программа завершает работу. Письмо осталось в редакторе.",
+        ));
+    }
     let _storage = state.outbox_work.read().await;
+    if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(api_error(
+            "Программа завершает работу. Письмо осталось в редакторе.",
+        ));
+    }
     let core = core(&state).await?;
     let account = core
         .db
@@ -5460,6 +5491,46 @@ pub async fn quit_draft_saved(
     Ok(())
 }
 
+pub(crate) struct ShutdownGuards {
+    _storage: tokio::sync::OwnedRwLockReadGuard<()>,
+    _sending: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+pub(crate) async fn prepare_shutdown(app: &AppHandle) -> CmdResult<ShutdownGuards> {
+    let state: State<'_, AppState> = app.state();
+    let storage = state.storage_work.clone().try_read_owned().map_err(|_| {
+        api_error("Хранилище переносится. Повторите выход после завершения переноса.")
+    })?;
+    let busy = || {
+        api_error(
+            "Сервер подтверждает отправку или действие с письмом. Повторите выход чуть позже.",
+        )
+    };
+    // Не начинаем сохранение с закрытием окна, пока передача ещё не завершена.
+    // Само сохранение выполняется без блокировки очереди: открытый редактор
+    // может ждать ещё не принятую команду отправки.
+    drop(state.outbox_work.try_write().map_err(|_| busy())?);
+    if !flush_draft_before_quit(app).await {
+        return Err(api_error("Не удалось сохранить черновик"));
+    }
+    let sending = state
+        .outbox_work
+        .clone()
+        .try_write_owned()
+        .map_err(|_| busy())?;
+    Ok(ShutdownGuards {
+        _storage: storage,
+        _sending: sending,
+    })
+}
+
+pub(crate) fn resume_after_delayed_shutdown(app: &AppHandle) {
+    app.state::<AppState>()
+        .quitting
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = app.emit("truemail-exit-suspended", ());
+}
+
 pub async fn flush_draft_before_quit(app: &AppHandle) -> bool {
     let state: State<'_, AppState> = app.state();
     if state.core.read().await.is_none() {
@@ -5487,7 +5558,6 @@ pub async fn flush_draft_before_quit(app: &AppHandle) -> bool {
 /// Дожидается только уже начатой передачи, сохраняя исходящую очередь на диске.
 pub async fn resolve_undo_windows_on_quit(app: &AppHandle) -> bool {
     let state: State<'_, AppState> = app.state();
-    let _sending = state.outbox_work.write().await;
     let Some(core) = state.core.read().await.clone() else {
         return true;
     };
@@ -5844,7 +5914,17 @@ pub async fn schedule_message(
     send_at: String,
     draft_id: Option<i64>,
 ) -> CmdResult<truemail_core::model::SendQueued> {
+    if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(api_error(
+            "Программа завершает работу. Письмо осталось в редакторе.",
+        ));
+    }
     let _storage = state.outbox_work.read().await;
+    if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(api_error(
+            "Программа завершает работу. Письмо осталось в редакторе.",
+        ));
+    }
     let core = core(&state).await?;
     let account = core
         .db

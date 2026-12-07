@@ -100,22 +100,23 @@ fn quit_application(app: &tauri::AppHandle) {
     {
         return;
     }
-    save_main_window_state(app);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if commands::flush_draft_before_quit(&app).await
-            && commands::resolve_undo_windows_on_quit(&app).await
-        {
-            app.exit(0);
-        } else {
-            app.state::<AppState>()
-                .quitting
-                .store(false, Ordering::SeqCst);
-            show_main_window(&app);
+        match commands::prepare_shutdown(&app).await {
+            Ok(_shutdown) => {
+                if commands::resolve_undo_windows_on_quit(&app).await {
+                    save_main_window_state(&app);
+                    app.exit(0);
+                    return;
+                }
+            }
+            Err(error) => {
+                use tauri::Emitter as _;
+                let _ = app.emit("truemail-exit-delayed", &error);
+            }
         }
+        commands::resume_after_delayed_shutdown(&app);
+        show_main_window(&app);
     });
 }
 
@@ -952,7 +953,8 @@ mod command_contract_tests {
                 "{command} is missing from generate_handler"
             );
             assert!(
-                COMMANDS.contains(&format!("fn {command}(")),
+                COMMANDS.contains(&format!("fn {command}("))
+                    || COMMANDS.contains(&format!("fn {command}<")),
                 "{command} implementation is missing"
             );
             assert!(
