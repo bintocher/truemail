@@ -458,13 +458,33 @@ impl JmapBackend {
                 )
                 .await?;
             let args = method_args(&response, "emails")?;
-            state = args["state"].as_str().map(str::to_owned).or(state);
-            values.extend(args["list"].as_array().cloned().unwrap_or_default());
-            not_found.extend(
-                string_array(&args["notFound"])
-                    .into_iter()
-                    .filter(|id| chunk.contains(id)),
-            );
+            state = Some(required_string(args, "state")?);
+            let list = args["list"]
+                .as_array()
+                .ok_or_else(|| backend_error("emails", "Email/get не вернул список"))?;
+            let expected: HashSet<_> = chunk.iter().map(String::as_str).collect();
+            let mut accounted_for = HashSet::new();
+            for value in list {
+                let id = required_string(value, "id")?;
+                if !expected.contains(id.as_str()) || !accounted_for.insert(id) {
+                    return Err(backend_error(
+                        "emails",
+                        "Email/get вернул лишний или повторный ID",
+                    ));
+                }
+                values.push(value.clone());
+            }
+            if !args["notFound"].is_null() {
+                for id in required_ids(args, "notFound")? {
+                    if !expected.contains(id.as_str()) || !accounted_for.insert(id.clone()) {
+                        return Err(backend_error(
+                            "emails",
+                            "Email/get вернул неверный notFound",
+                        ));
+                    }
+                    not_found.insert(id);
+                }
+            }
         }
         Ok((
             values,
@@ -766,11 +786,10 @@ impl JmapBackend {
             query_results.insert(mailbox.id.clone(), result);
         }
         let active_paths: HashSet<_> = mailboxes.iter().map(|folder| folder.id.as_str()).collect();
-        let mut planned_projections = HashSet::new();
         if requested.is_none() {
             for (path, ids) in &server_remote_ids {
                 let known = local_ids.get(path.as_str());
-                planned_projections.extend(
+                changed_ids.extend(
                     ids.iter()
                         .filter(|id| {
                             locally_known.contains(id.as_str())
@@ -778,21 +797,24 @@ impl JmapBackend {
                         })
                         .cloned(),
                 );
+                if let Some(known) = known {
+                    // Две папки могли читаться в разные моменты переноса.
+                    // Отсутствие известного ID даже во всём объединении
+                    // снимков перепроверяем отдельным Email/get.
+                    let listed: HashSet<_> = ids.iter().map(String::as_str).collect();
+                    changed_ids.extend(known.difference(&listed).map(|id| (*id).to_owned()));
+                }
             }
             // Mailbox/get может убрать папку до того, как дельта выдаст
             // назначение для уже известных писем.
             for (path, ids) in &local_ids {
                 if !active_paths.contains(path) {
-                    planned_projections.extend(
-                        ids.iter()
-                            .filter(|id| !all_full || snapshot.contains(**id))
-                            .map(|id| (*id).to_owned()),
-                    );
+                    changed_ids.extend(ids.iter().map(|id| (*id).to_owned()));
                 }
             }
         }
-        changed_ids.extend(planned_projections.iter().cloned());
-        let fetch_ids: Vec<_> = changed_ids.iter().cloned().collect();
+        let mut fetch_ids: Vec<_> = changed_ids.iter().cloned().collect();
+        fetch_ids.sort_unstable();
         let (mut messages, mut not_found) = self
             .discover_messages(
                 &session,
@@ -809,24 +831,19 @@ impl JmapBackend {
             )
             .await?;
 
-        let observed_ids: HashSet<_> = messages
-            .iter()
-            .filter_map(|message| message.remote_id.clone())
-            .collect();
-        not_found.retain(|id| !observed_ids.contains(id));
-        let mut unresolved: HashSet<_> = planned_projections
-            .difference(&observed_ids)
-            .filter(|id| !not_found.contains(*id))
-            .cloned()
-            .collect();
         if let Some(requested) = requested {
             // Отдельно проверяем изменения за первой страницей и судьбу писем,
             // ушедших из выбранной папки. Неполный ответ не подтверждает их удаление.
+            let listed: HashSet<_> = query_results
+                .get(requested)
+                .into_iter()
+                .flat_map(|result| result.ids.iter().map(String::as_str))
+                .collect();
             let removed: HashSet<_> = cursors
                 .get(requested)
                 .into_iter()
                 .flat_map(|cursor| &cursor.known_remote_ids)
-                .filter(|id| !snapshot.contains(*id))
+                .filter(|id| !listed.contains(id.as_str()))
                 .cloned()
                 .collect();
             let mut additional = removed.clone();
@@ -841,13 +858,16 @@ impl JmapBackend {
                 )
                 .await
                 {
-                    delta.retain(|id| snapshot.contains(id) && !changed_ids.contains(id));
+                    delta.retain(|id| listed.contains(id.as_str()) && !changed_ids.contains(id));
                     additional.extend(delta);
                 }
             }
-            let mut confirmed = HashSet::new();
-            if !additional.is_empty() && tokio::time::Instant::now() < optional_deadline {
-                let ids = additional.into_iter().collect::<Vec<_>>();
+            let mut ids: Vec<_> = additional.difference(&changed_ids).cloned().collect();
+            ids.sort_unstable();
+            // Если дополнительный запрос завершился не полностью или не
+            // уложился в отведённое время, его ID не подтверждают удаление.
+            changed_ids.extend(ids.iter().cloned());
+            if !ids.is_empty() && tokio::time::Instant::now() < optional_deadline {
                 let policy = ProjectionPolicy {
                     cursors,
                     body_ids: &HashSet::new(),
@@ -867,21 +887,31 @@ impl JmapBackend {
                 )
                 .await
                 {
-                    confirmed.extend(extra.iter().filter_map(|message| message.remote_id.clone()));
-                    changed_ids.extend(confirmed.iter().cloned());
-                    changed_ids.extend(missing.iter().cloned());
-                    not_found.extend(missing.into_iter().filter(|id| !confirmed.contains(id)));
+                    not_found.extend(missing);
                     messages.extend(extra);
                 }
             }
-            unresolved.extend(
-                removed
-                    .difference(&confirmed)
-                    .filter(|id| !not_found.contains(*id))
-                    .cloned(),
-            );
         }
+        // Запись в папку, которой ещё нет в Mailbox/get, нельзя сохранить.
+        // Сохраняем старое письмо и курсор до следующей сверки структуры.
+        messages.retain(|message| active_paths.contains(message.folder_path.as_str()));
+        let observed_ids: HashSet<_> = messages
+            .iter()
+            .filter_map(|message| message.remote_id.as_deref())
+            .collect();
+        not_found.retain(|id| !observed_ids.contains(id.as_str()));
+        let unresolved: HashSet<_> = changed_ids
+            .iter()
+            .filter(|id| !observed_ids.contains(id.as_str()) && !not_found.contains(*id))
+            .cloned()
+            .collect();
         changed_ids.retain(|id| !unresolved.contains(id));
+        snapshot.extend(
+            unresolved
+                .iter()
+                .filter(|id| locally_known.contains(id.as_str()))
+                .cloned(),
+        );
         let mut retain_folder_paths = HashSet::new();
         for (path, ids) in &local_ids {
             if !active_paths.contains(path) && ids.iter().any(|id| unresolved.contains(*id)) {
@@ -928,7 +958,7 @@ impl JmapBackend {
             .map(|mailbox| {
                 let sync_token = query_results
                     .get(mailbox.id.as_str())
-                    .filter(|_| unresolved.is_empty() || requested.is_some())
+                    .filter(|_| unresolved.is_empty())
                     .map(|result| {
                         serde_json::to_string(&JmapCursor {
                             query_state: result.query_state.clone(),
@@ -1710,14 +1740,18 @@ mod tests {
                 }),
                 other => panic!("неожиданное состояние {other}"),
             },
-            "Email/get" => json!({
-                "accountId": "a1", "state": "e1",
-                "list": [{
+            "Email/get" => {
+                let email = json!({
                     "id":"email-1", "blobId":"blob-1", "mailboxIds":{"inbox-id":true},
                     "keywords":{"$seen":false,"$flagged":true}, "size":74
-                }],
-                "notFound": []
-            }),
+                });
+                let requested = call[1]["ids"].as_array().into_iter().flatten();
+                let list = requested
+                    .filter(|id| *id == "email-1")
+                    .map(|_| email.clone())
+                    .collect::<Vec<_>>();
+                json!({"accountId": "a1", "state": "e1", "list": list, "notFound": []})
+            }
             "Email/import" => json!({
                 "accountId":"a1", "oldState":"e1", "newState":"e2",
                 "created":{"draft":{"id":"email-sent","blobId":"blob-upload","threadId":"thread-1","size":100}}
@@ -2032,29 +2066,174 @@ mod tests {
         let snapshot = &discovery.server_remote_ids[0].1;
         assert!(snapshot.contains(&"still-unconfirmed".to_owned()));
         assert!(!snapshot.contains(&"moved-copy".to_owned()));
-        let token = discovery
-            .folders
-            .iter()
-            .find(|folder| folder.remote_path == "inbox-id")
-            .unwrap()
-            .sync_token
-            .as_deref()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<JmapCursor>(token)
-                .unwrap()
-                .email_state,
-            "e1"
+        assert!(
+            discovery
+                .folders
+                .iter()
+                .all(|folder| folder.sync_token.is_none())
         );
         server.abort();
     }
 
     #[tokio::test]
-    async fn full_recovery_keeps_an_old_move_until_its_new_projection_is_confirmed() {
+    async fn incomplete_incremental_fetch_preserves_mail_and_replays_the_same_cursor() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let respond = std::sync::Arc::new(AtomicBool::new(true));
+        let complete = std::sync::Arc::new(AtomicBool::new(false));
+        let respond = complete.clone();
+        let app = Router::new()
+            .route("/jmap", get(mock_session))
+            .route(
+                "/api",
+                post(move |Json(request): Json<Value>| {
+                    let respond = respond.clone();
+                    async move {
+                        let call = request["methodCalls"][0].clone();
+                        let name = call[0].as_str().unwrap_or_default();
+                        let tag = &call[2];
+                        let args = match name {
+                            "Email/changes" => {
+                                assert_eq!(call[1]["sinceState"], "e1");
+                                json!({"oldState":"e1","newState":"e2","hasMoreChanges":false,
+                            "created":["new"],"updated":["kept","changed"],"destroyed":["deleted"]})
+                            }
+                            "Email/queryChanges" => {
+                                assert_eq!(call[1]["sinceQueryState"], "q1");
+                                json!({"newQueryState":"q2","added":[],"removed":[]})
+                            }
+                            "Email/get" => {
+                                assert_eq!(
+                                    call[1]["ids"],
+                                    json!(["changed", "deleted", "kept", "new"])
+                                );
+                                let ids = if respond.load(Ordering::SeqCst) {
+                                    vec!["changed", "kept", "new"]
+                                } else {
+                                    vec!["changed"]
+                                };
+                                let list = ids.into_iter().map(|id| json!({
+                            "id": id, "mailboxIds":{"inbox-id":true}, "keywords":{"$seen":true},
+                        })).collect::<Vec<_>>();
+                                json!({"state":"e2","list":list,"notFound":["deleted"]})
+                            }
+                            _ => return mock_api(Json(request)).await,
+                        };
+                        Json(json!({"methodResponses":[[name,args,tag]]}))
+                    }
+                }),
+            )
+            .with_state(base.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = JmapBackend {
+            session_url: format!("{base}/jmap"),
+            username: "user@example.test".into(),
+        };
+        let db = crate::storage::repo::test_storage::open_test_db("jmap-incomplete-delta").await;
+        let account: i64 = sqlx::query_scalar(
+            "INSERT INTO accounts(uuid,email,provider,backend_kind,auth_kind) VALUES('incomplete-delta','test@example.test','generic','jmap','password') RETURNING id",
+        ).fetch_one(&db.write_pool).await.unwrap();
+        let mut folders = backend
+            .discover_folders("user@example.test", "password")
+            .await
+            .unwrap();
+        let original_cursor = serde_json::to_string(&JmapCursor {
+            query_state: "q1".into(),
+            email_state: "e1".into(),
+            retention_days: Some(30),
+            archive_pending: false,
+        })
+        .unwrap();
+        for folder in &mut folders {
+            folder.sync_token = Some(original_cursor.clone());
+        }
+        db.save_discovered_folders(account, &folders).await.unwrap();
+        db.save_folder_sync_tokens(account, &folders).await.unwrap();
+        let originals = ["kept", "changed", "deleted"]
+            .into_iter()
+            .map(|id| DiscoveredMessage {
+                received_at_ms: None,
+                uidvalidity: None,
+                folder_path: "inbox-id".into(),
+                uid: stable_uid(id),
+                remote_id: Some(id.into()),
+                size: None,
+                seen: false,
+                flagged: false,
+                answered: false,
+                draft: false,
+                raw: format!(
+                    "Message-ID: <{id}@example.test>\r\nSubject: {id}\r\n\r\nCached content"
+                )
+                .into_bytes(),
+                body_fetched: true,
+                has_attachments: None,
+            })
+            .collect::<Vec<_>>();
+        db.save_discovered_messages(account, &originals, false)
+            .await
+            .unwrap();
+        let kept: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE remote_id='kept'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        db.set_messages_pinned(&[kept], true).await.unwrap();
+
+        for finished in [false, true] {
+            complete.store(finished, Ordering::SeqCst);
+            let cursors = db.folder_sync_cursors(account).await.unwrap();
+            let result = backend
+                .discover("user@example.test", "password", &cursors, 30)
+                .await
+                .unwrap();
+            assert!(result.remote_snapshot.is_none());
+            assert_eq!(
+                result
+                    .folders
+                    .iter()
+                    .all(|folder| folder.sync_token.is_some()),
+                finished
+            );
+            db.save_discovered_messages(account, &result.messages, false)
+                .await
+                .unwrap();
+            db.reconcile_exact_remote_projections(
+                account,
+                &result.messages,
+                &result.changed_remote_ids,
+                result.remote_snapshot.as_deref(),
+                &result.server_remote_ids,
+            )
+            .await
+            .unwrap();
+            db.save_folder_sync_tokens(account, &result.folders)
+                .await
+                .unwrap();
+            let ids: Vec<String> =
+                sqlx::query_scalar("SELECT remote_id FROM messages ORDER BY remote_id")
+                    .fetch_all(&db.pool)
+                    .await
+                    .unwrap();
+            if finished {
+                assert_eq!(ids, ["changed", "kept", "new"]);
+            } else {
+                assert_eq!(ids, ["changed", "kept"]);
+            }
+            let saved = db.get_message_for_display(kept).await.unwrap();
+            assert_eq!(saved.meta.flags.seen, finished);
+            assert!(saved.meta.pinned_at.is_some());
+            assert!(saved.body_text.unwrap().contains("Cached content"));
+        }
+        db.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn full_recovery_keeps_an_old_move_until_its_new_projection_is_confirmed() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let respond = std::sync::Arc::new(AtomicU8::new(0));
         let toggle = respond.clone();
         let app = Router::new().route("/jmap", get(mock_session)).route("/api", post(move |Json(request): Json<Value>| {
             let toggle = toggle.clone();
@@ -2062,18 +2241,20 @@ mod tests {
                 let call = request["methodCalls"][0].clone();
                 let name = call[0].as_str().unwrap_or_default();
                 let tag = &call[2];
+                let phase = toggle.load(Ordering::SeqCst);
                 let args = match name {
                     "Email/changes" => return Json(json!({"methodResponses":[["error",{"type":"cannotCalculateChanges"},tag]]})),
                     "Email/query" => {
-                        let moved = call[1]["filter"]["inMailbox"] == "archive-id" && call[1]["filter"]["after"].is_null();
+                        let moved = phase < 2 && call[1]["filter"]["inMailbox"] == "archive-id" && call[1]["filter"]["after"].is_null();
                         let ids = if moved { vec!["moved-copy"] } else { Vec::new() };
                         json!({"queryState":"q2","position":0,"total":ids.len(),"ids":ids})
                     }
                     "Email/get" => {
-                        let list = if toggle.load(Ordering::SeqCst) && call[1]["ids"] == json!(["moved-copy"]) {
+                        let list = if matches!(phase, 0 | 2) && call[1]["ids"] == json!(["moved-copy"]) {
                             vec![json!({"id":"moved-copy","mailboxIds":{"archive-id":true},"receivedAt":"2020-01-01T10:00:00Z"})]
                         } else { Vec::new() };
-                        json!({"state":"e-new","list":list})
+                        let not_found = if phase == 4 && call[1]["ids"] == json!(["moved-copy"]) { vec!["moved-copy"] } else { Vec::new() };
+                        json!({"state":"e-new","list":list,"notFound":not_found})
                     }
                     _ => return mock_api(Json(request)).await,
                 };
@@ -2131,7 +2312,7 @@ mod tests {
                 .1
                 .is_empty()
         );
-        respond.store(false, Ordering::SeqCst);
+        respond.store(1, Ordering::SeqCst);
         let retry = backend
             .discover("user@example.test", "password", &cursors, 30)
             .await
@@ -2151,6 +2332,54 @@ mod tests {
                 .iter()
                 .all(|folder| folder.sync_token.is_none())
         );
+        // Архив прочитан перед переносом, входящие после: оба снимка
+        // пропустили письмо, но Email/get подтвердил новое размещение.
+        respond.store(2, Ordering::SeqCst);
+        let moved = backend
+            .discover("user@example.test", "password", &cursors, 30)
+            .await
+            .unwrap();
+        assert!(
+            moved
+                .messages
+                .iter()
+                .any(|message| message.folder_path == "archive-id"
+                    && message.remote_id.as_deref() == Some("moved-copy"))
+        );
+        assert_eq!(moved.remote_snapshot.unwrap(), ["moved-copy"]);
+        // Тот же разрыв между чтениями без полного ответа не является удалением.
+        respond.store(3, Ordering::SeqCst);
+        let incomplete = backend
+            .discover("user@example.test", "password", &cursors, 30)
+            .await
+            .unwrap();
+        assert_eq!(incomplete.remote_snapshot.unwrap(), ["moved-copy"]);
+        assert!(
+            incomplete
+                .server_remote_ids
+                .iter()
+                .any(|(path, ids)| path == "inbox-id" && ids == &["moved-copy"])
+        );
+        assert!(
+            incomplete
+                .folders
+                .iter()
+                .all(|folder| folder.sync_token.is_none())
+        );
+        // Явное notFound не маскируется удержанием прежнего снимка.
+        respond.store(4, Ordering::SeqCst);
+        let deleted = backend
+            .discover("user@example.test", "password", &cursors, 30)
+            .await
+            .unwrap();
+        assert!(deleted.remote_snapshot.unwrap().is_empty());
+        assert!(
+            deleted
+                .server_remote_ids
+                .iter()
+                .all(|(_, ids)| ids.is_empty())
+        );
+        assert_eq!(deleted.changed_remote_ids, ["moved-copy"]);
         server.abort();
     }
 
