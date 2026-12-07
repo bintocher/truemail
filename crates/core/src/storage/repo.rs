@@ -1697,6 +1697,7 @@ impl Db {
                                 .and_then(|value| u64::try_from(value).ok()),
                             sync_token,
                             force_imap_snapshot: false,
+                            refresh_selected: false,
                         },
                     )
                 },
@@ -4264,6 +4265,7 @@ impl Db {
         retention_days: i64,
         max_size_bytes: i64,
         limit: i64,
+        excluded: &[i64],
     ) -> Result<Vec<MessageFetchLocator>> {
         let cutoff = if retention_days > 0 {
             Some(format!("-{retention_days} days"))
@@ -4278,12 +4280,14 @@ impl Db {
                AND (m.size IS NULL OR m.size <= ?)
                AND (? IS NULL OR coalesce(m.received_at_ms, unixepoch(m.date) * 1000)
                     >= unixepoch('now', ?) * 1000)
+               AND m.id NOT IN (SELECT value FROM json_each(?))
              ORDER BY m.date DESC, m.id DESC LIMIT ?",
         )
         .bind(account_id)
         .bind(max_size_bytes)
         .bind(cutoff.as_deref())
         .bind(cutoff.as_deref())
+        .bind(serde_json::to_string(excluded)?)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -4295,9 +4299,10 @@ impl Db {
     pub(crate) async fn store_fetched_raw(
         &self,
         locator: &MessageFetchLocator,
-        raw: &[u8],
+        raw: Vec<u8>,
     ) -> Result<()> {
-        let reference = self.blobs.put(raw)?;
+        let blobs = self.blobs.clone();
+        let reference = self.message_parse_task(move || blobs.put(&raw)).await?;
         let saved = sqlx::query(
             "UPDATE messages SET raw_blob_ref=?, body_fetched=1 WHERE id=? AND account_id=?
                AND folder_id=(SELECT id FROM folders WHERE account_id=? AND remote_path=?)
@@ -10796,7 +10801,7 @@ mod notification_lookup_tests {
         let already_fetched = insert(5, 1, 1024, 1).await;
 
         let picked = db
-            .messages_missing_body(account_id, 30, 5 * 1024 * 1024, 50)
+            .messages_missing_body(account_id, 30, 5 * 1024 * 1024, 50, &[])
             .await
             .expect("select messages without body")
             .into_iter()
@@ -10811,7 +10816,7 @@ mod notification_lookup_tests {
 
         // S-003: без ограничения по времени берём и старые письма.
         let unlimited = db
-            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 50)
+            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 50, &[])
             .await
             .expect("select without retention")
             .into_iter()
@@ -10821,7 +10826,7 @@ mod notification_lookup_tests {
 
         // S-005: предел за проход соблюдается.
         let limited = db
-            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 1)
+            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 1, &[])
             .await
             .expect("select with limit");
         assert_eq!(limited.len(), 1);

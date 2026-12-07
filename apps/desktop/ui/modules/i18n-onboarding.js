@@ -316,7 +316,12 @@ document.getElementById('settingsAddAccount').onclick=showAccountWizard;
 document.querySelector('[data-set="addacct"]')?.addEventListener('click',showAccountWizard);
 document.getElementById('accountWizardCancel').onclick=closeAccountWizard;
 
-window.clearDemoData=function(preserveMessage=false){
+window.clearDemoData=function(preserveMessage=false,mailOnly=false,preserveList=false){
+  if(mailOnly){
+    document.querySelectorAll('.acc-h,.acc-sub').forEach(el=>el.remove());
+    if(!preserveList&&!window.messageListRenderHeld?.())document.getElementById('msgs').innerHTML='';
+    return;
+  }
   document.querySelectorAll('.acc-h,.acc-sub,.acct-row').forEach(el=>el.remove());
   document.querySelectorAll('.nav .count').forEach(el=>{el.textContent='';});
   // Пока кнопка указателя прижата к списку, разметку не сносим: замена узлов

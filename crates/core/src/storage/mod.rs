@@ -1785,7 +1785,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            b"Subject: Large\r\n\r\nfull body",
+            b"Subject: Large\r\n\r\nfull body".to_vec(),
         )
         .await
         .expect("store lazy full raw");

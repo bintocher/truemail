@@ -678,8 +678,9 @@ mod sync_registry_tests {
             registry
                 .exclusive(7, SyncKind::Auxiliary, async { Ok::<_, crate::Error>(()) })
                 .await
-                .is_err()
+                .is_ok()
         );
+        assert!(registry.account(7).await.lifecycle.try_write().is_err());
 
         release.notify_one();
         first.await.expect("join first sync").expect("first sync");
@@ -812,31 +813,61 @@ mod sync_registry_tests {
 
 #[derive(Default)]
 struct SyncRegistry {
-    locks: tokio::sync::Mutex<std::collections::HashMap<i64, Arc<tokio::sync::Semaphore>>>,
+    accounts: tokio::sync::Mutex<std::collections::HashMap<i64, Arc<AccountWork>>>,
+}
+
+struct AccountWork {
+    lifecycle: tokio::sync::RwLock<()>,
+    mail: tokio::sync::Semaphore,
+    auxiliary: tokio::sync::Semaphore,
+    token_refresh: tokio::sync::Mutex<()>,
+    password_change: tokio::sync::Mutex<()>,
+    prefetch: tokio::sync::Mutex<()>,
+    prefetch_failures: tokio::sync::Mutex<std::collections::HashMap<i64, tokio::time::Instant>>,
+}
+
+impl Default for AccountWork {
+    fn default() -> Self {
+        Self {
+            lifecycle: tokio::sync::RwLock::new(()),
+            mail: tokio::sync::Semaphore::new(1),
+            auxiliary: tokio::sync::Semaphore::new(1),
+            token_refresh: tokio::sync::Mutex::new(()),
+            password_change: tokio::sync::Mutex::new(()),
+            prefetch: tokio::sync::Mutex::new(()),
+            prefetch_failures: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
 }
 
 impl SyncRegistry {
-    async fn semaphore(&self, account_id: i64) -> Arc<tokio::sync::Semaphore> {
-        self.locks
+    async fn account(&self, account_id: i64) -> Arc<AccountWork> {
+        self.accounts
             .lock()
             .await
             .entry(account_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .or_default()
             .clone()
     }
 
     async fn exclusive<T>(
         &self,
         account_id: i64,
-        _kind: SyncKind,
+        kind: SyncKind,
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let semaphore = self.semaphore(account_id).await;
-        let _permit = semaphore.try_acquire_owned().map_err(|_| {
+        let account = self.account(account_id).await;
+        let busy = || {
             crate::Error::Other(format!(
                 "синхронизация аккаунта {account_id} уже выполняется"
             ))
-        })?;
+        };
+        let _lifecycle = account.lifecycle.try_read().map_err(|_| busy())?;
+        let lane = match kind {
+            SyncKind::Mail => &account.mail,
+            SyncKind::Auxiliary => &account.auxiliary,
+        };
+        let _permit = lane.try_acquire().map_err(|_| busy())?;
         operation.await
     }
 }
@@ -977,33 +1008,44 @@ fn connection_config_matches(before: &Account, after: &Account) -> bool {
         && server_matches(&before.smtp, &after.smtp)
 }
 
-/// Блокировка на аккаунт для смены пароля (S-017 accounts-accordion-password.md).
-/// Отдельный набор, а не `AppState.syncing` из Tauri-слоя: иначе смена пароля
-/// во время фоновой синхронизации ошибочно отклонялась бы (S-016).
-#[derive(Default)]
-struct PasswordChangeLocks {
-    active: tokio::sync::Mutex<std::collections::HashSet<i64>>,
+type MessageReservations = std::collections::HashMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+struct BodyDownloads {
+    reservations: tokio::sync::Mutex<MessageReservations>,
+    interactive: tokio::sync::Semaphore,
+    background: tokio::sync::Semaphore,
 }
 
-impl PasswordChangeLocks {
-    async fn try_lock(&self, account_id: i64) -> bool {
-        self.active.lock().await.insert(account_id)
+impl Default for BodyDownloads {
+    fn default() -> Self {
+        Self {
+            reservations: tokio::sync::Mutex::new(MessageReservations::new()),
+            interactive: tokio::sync::Semaphore::new(4),
+            background: tokio::sync::Semaphore::new(2),
+        }
     }
+}
 
-    async fn unlock(&self, account_id: i64) {
-        self.active.lock().await.remove(&account_id);
+impl BodyDownloads {
+    async fn reserve(&self, id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut reservations = self.reservations.lock().await;
+        reservations.retain(|_, slot| slot.strong_count() > 0);
+        let reservation = reservations.entry(id).or_default();
+        if let Some(active) = reservation.upgrade() {
+            return active;
+        }
+        let active = Arc::new(tokio::sync::Mutex::new(()));
+        *reservation = Arc::downgrade(&active);
+        active
     }
 }
 
 pub struct AccountManager {
     db: Db,
-    // Сериализует обновление OAuth-токена: параллельные mail/aux-sync иначе
-    // одновременно видят "истёк" и рефрешат по нескольку раз за минуту.
-    refresh_lock: tokio::sync::Mutex<()>,
     sync_registry: SyncRegistry,
+    body_downloads: BodyDownloads,
     gmail_older_cursors: tokio::sync::Mutex<std::collections::HashMap<i64, (i64, i64)>>,
     exchange_outbox_repaired: tokio::sync::Mutex<std::collections::HashSet<i64>>,
-    password_change_locks: PasswordChangeLocks,
 }
 
 #[derive(Debug)]
@@ -1096,11 +1138,10 @@ impl AccountManager {
     pub fn new(db: Db) -> Self {
         Self {
             db,
-            refresh_lock: tokio::sync::Mutex::new(()),
             sync_registry: SyncRegistry::default(),
+            body_downloads: BodyDownloads::default(),
             gmail_older_cursors: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             exchange_outbox_repaired: tokio::sync::Mutex::new(std::collections::HashSet::new()),
-            password_change_locks: PasswordChangeLocks::default(),
         }
     }
 
@@ -1425,7 +1466,8 @@ impl AccountManager {
         {
             // Под мьютексом перечитываем токен: пока ждали блокировку, другой
             // поток мог уже обновить его - тогда повторный refresh не нужен.
-            let _guard = self.refresh_lock.lock().await;
+            let work = self.sync_registry.account(account.id).await;
+            let _guard = work.token_refresh.lock().await;
             if let Ok(serialized) = entry.get_password() {
                 let serialized = Zeroizing::new(serialized);
                 if let Ok(fresh) = serde_json::from_str::<StoredOAuthCredential>(&serialized) {
@@ -1662,11 +1704,11 @@ impl AccountManager {
         self.sync_mail_inbox_delta(account).await
     }
 
-    /// Гарантировать наличие сырого MIME письма локально. Если кэш был вычищен
-    /// по глубине хранения, письмо докачивается с сервера и сохраняется, чтобы
-    /// открыться мгновенно в этой сессии (prune действует только на старте).
-    pub async fn ensure_message_raw(&self, message_id: i64) -> Result<()> {
-        let Some(locator) = self.db.message_fetch_locator(message_id).await? else {
+    /// Докачка для открытого письма; уже начатая догрузка того же id общая.
+    pub async fn ensure_message_raw(&self, id: i64) -> Result<()> {
+        let reservation = self.body_downloads.reserve(id).await;
+        let _reservation = reservation.lock().await;
+        let Some(locator) = self.db.message_fetch_locator(id).await? else {
             return Ok(());
         };
         if locator.body_fetched
@@ -1677,65 +1719,27 @@ impl AccountManager {
         {
             return Ok(());
         }
-        let Some(account) = self
-            .db
-            .list_accounts()
-            .await?
-            .into_iter()
-            .find(|item| item.id == locator.account_id)
-        else {
-            return Ok(());
-        };
-        let access_token = self.mail_credential(&account).await?;
-        let backend = Self::mail_backend(&account)?;
-        let result = backend
-            .fetch_message_raw(
-                &account.email,
-                &access_token,
-                &locator.path,
-                locator.imap_uid(),
-                locator.remote_id.as_deref(),
-            )
-            .await;
-        if matches!(result, Err(crate::Error::ImapMessageIdentityChanged)) {
-            self.db
-                .invalidate_imap_folder(account.id, &locator.path)
-                .await?;
-            let _ = self.sync_mail_account(&account).await;
-        }
-        self.db.store_fetched_raw(&locator, &result?).await?;
-        tracing::info!(message_id, account = %crate::logging::mask_email(&account.email), "письмо докачано с сервера (вне кэша)");
-        Ok(())
+        let _slot = self
+            .body_downloads
+            .interactive
+            .acquire()
+            .await
+            .expect("interactive download slots stay open");
+        let account = self.account_by_id(locator.account_id).await?;
+        let work = self.sync_registry.account(account.id).await;
+        let _lifecycle = work.lifecycle.read().await;
+        self.download_body(&account, &locator).await
     }
 
-    /// Фоновая догрузка тел писем аккаунта (gmail-local-body-prefetch.md).
-    /// Письма Gmail приходят при синхронизации без тела, поэтому без этой
-    /// догрузки первое открытие каждого письма упирается в сеть.
-    /// Возвращает, сколько тел скачано, сколько писем не удалось скачать и
-    /// сколько писем без тела осталось в этом окне отбора.
-    pub async fn prefetch_missing_bodies(&self, account: &Account) -> Result<BodyPrefetch> {
-        let pending = self
-            .db
-            .messages_missing_body(
-                account.id,
-                account.retention_days,
-                self.db.limit(crate::model::LIMIT_BODY_PREFETCH_SIZE_MB) * BYTES_IN_MEGABYTE,
-                self.db.limit(crate::model::LIMIT_BODY_PREFETCH_MESSAGES),
-            )
-            .await?;
-        if pending.is_empty() {
-            return Ok(BodyPrefetch::default());
-        }
-        let access_token = self.mail_credential(account).await?;
+    async fn download_body(
+        &self,
+        account: &Account,
+        locator: &crate::storage::repo::MessageFetchLocator,
+    ) -> Result<()> {
         let backend = Self::mail_backend(account)?;
-        let mut result = BodyPrefetch {
-            remaining: pending.len(),
-            ..BodyPrefetch::default()
-        };
-        // Запросы идут по одному (S-007): фоновая догрузка не должна вытеснять
-        // обычную синхронизацию из квоты почтового сервиса.
-        for locator in pending {
-            match backend
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let access_token = self.mail_credential(account).await?;
+            backend
                 .fetch_message_raw(
                     &account.email,
                     &access_token,
@@ -1744,42 +1748,108 @@ impl AccountManager {
                     locator.remote_id.as_deref(),
                 )
                 .await
-            {
-                Ok(raw) => {
-                    self.db.store_fetched_raw(&locator, &raw).await?;
+        })
+        .await
+        .map_err(|_| {
+            crate::Error::classified_backend(
+                "mail-body",
+                ErrorKind::Timeout,
+                "Сервер не успел вернуть содержимое письма",
+            )
+        })?;
+        match result {
+            Ok(raw) => {
+                self.db.store_fetched_raw(locator, raw).await?;
+                tracing::debug!(
+                    message_id = locator.id,
+                    account_id = account.id,
+                    "тело письма сохранено"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, crate::Error::ImapMessageIdentityChanged) {
+                    self.db
+                        .invalidate_imap_folder(account.id, &locator.path)
+                        .await?;
+                }
+                self.remember_gmail_rate_limit(account, &error).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Ограниченный фоновый проход. Интерактивные загрузки имеют свой запас
+    /// соединений; фон пропускает письма, которые уже запрошены с экрана.
+    pub async fn prefetch_missing_bodies(&self, account: &Account) -> Result<BodyPrefetch> {
+        let work = self.sync_registry.account(account.id).await;
+        let Ok(_prefetch) = work.prefetch.try_lock() else {
+            return Ok(BodyPrefetch::default());
+        };
+        let excluded = {
+            let mut failed = work.prefetch_failures.lock().await;
+            let now = tokio::time::Instant::now();
+            failed.retain(|_, until| *until > now);
+            failed.keys().copied().collect::<Vec<_>>()
+        };
+        let pending = self
+            .db
+            .messages_missing_body(
+                account.id,
+                account.retention_days,
+                self.db.limit(crate::model::LIMIT_BODY_PREFETCH_SIZE_MB) * BYTES_IN_MEGABYTE,
+                self.db.limit(crate::model::LIMIT_BODY_PREFETCH_MESSAGES),
+                &excluded,
+            )
+            .await?;
+        let mut result = BodyPrefetch {
+            remaining: pending.len(),
+            ..BodyPrefetch::default()
+        };
+        for candidate in pending {
+            let _slot = self
+                .body_downloads
+                .background
+                .acquire()
+                .await
+                .expect("background download slots stay open");
+            let reservation = self.body_downloads.reserve(candidate.id).await;
+            let Ok(_reservation) = reservation.try_lock() else {
+                continue;
+            };
+            let _lifecycle = work.lifecycle.read().await;
+            let Some(locator) = self.db.message_fetch_locator(candidate.id).await? else {
+                continue;
+            };
+            if locator.body_fetched {
+                result.remaining -= 1;
+                continue;
+            }
+            match self.download_body(account, &locator).await {
+                Ok(()) => {
                     result.fetched += 1;
                     result.remaining -= 1;
                 }
                 Err(error) => {
-                    if matches!(error, crate::Error::ImapMessageIdentityChanged) {
-                        self.db
-                            .invalidate_imap_folder(account.id, &locator.path)
-                            .await?;
+                    result.failed += 1;
+                    if matches!(error, crate::Error::RateLimited { .. })
+                        || error.code() == "network_unavailable"
+                    {
+                        return Err(error);
                     }
-                    // Ограничение частоты обращений: прекращаем до следующего
-                    // прохода, иначе квота уйдёт на повторные отказы (S-009).
-                    let rate_limited = matches!(error, crate::Error::RateLimited { .. });
-                    self.remember_gmail_rate_limit(account, &error).await;
+                    work.prefetch_failures.lock().await.insert(
+                        locator.id,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(300),
+                    );
                     tracing::warn!(
                         message_id = locator.id,
-                        account = %crate::logging::mask_email(&account.email),
-                        %error,
-                        "фоновая догрузка тела письма не удалась"
+                        account_id = account.id,
+                        error_kind = error.code(),
+                        "фоновая догрузка тела письма отложена"
                     );
-                    result.failed += 1;
-                    if rate_limited {
-                        break;
-                    }
                 }
             }
         }
-        tracing::info!(
-            account = %crate::logging::mask_email(&account.email),
-            fetched = result.fetched,
-            failed = result.failed,
-            remaining = result.remaining,
-            "фоновая догрузка тел писем завершена"
-        );
         Ok(result)
     }
 
@@ -2914,14 +2984,11 @@ impl AccountManager {
     }
 
     async fn reconcile_outbox_imap(&self, account: &Account) -> Result<ConnectedAccountSync> {
-        let semaphore = self.sync_registry.semaphore(account.id).await;
-        let _permit =
-            tokio::time::timeout(std::time::Duration::from_secs(5), semaphore.acquire_owned())
-                .await
-                .map_err(|_| {
-                    crate::Error::Other("Предыдущая синхронизация ещё выполняется".into())
-                })?
-                .map_err(|error| crate::Error::Other(error.to_string()))?;
+        let work = self.sync_registry.account(account.id).await;
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(5), work.mail.acquire())
+            .await
+            .map_err(|_| crate::Error::Other("Предыдущая синхронизация ещё выполняется".into()))?
+            .map_err(|error| crate::Error::Other(error.to_string()))?;
         self.sync_mail_account_inner(account, MailSyncMode::Regular)
             .await
     }
@@ -3533,17 +3600,14 @@ impl AccountManager {
         new_password: Zeroizing<String>,
         store: &dyn SecretStore,
     ) -> std::result::Result<(), ChangePasswordError> {
-        if !self.password_change_locks.try_lock(account_id).await {
-            return Err(ChangePasswordError::ChangeInProgress);
-        }
-        let result = self
-            .change_account_password_inner(account_id, &new_password, store)
-            .await;
-        // Блокировка снимается при любом исходе: иначе после первой же смены
-        // аккаунт остался бы занятым навсегда и следующая попытка отвечала бы
-        // "смена уже идёт" до перезапуска программы (S-017).
-        self.password_change_locks.unlock(account_id).await;
-        result
+        let work = self.sync_registry.account(account_id).await;
+        let _change = work
+            .password_change
+            .try_lock()
+            .map_err(|_| ChangePasswordError::ChangeInProgress)?;
+        let _lifecycle = work.lifecycle.write().await;
+        self.change_account_password_inner(account_id, &new_password, store)
+            .await
     }
 
     async fn change_account_password_inner(
@@ -3683,18 +3747,13 @@ impl AccountManager {
         account: &Account,
         folder_path: Option<&str>,
     ) -> Result<ConnectedAccountSync> {
-        let semaphore = self.sync_registry.semaphore(account.id).await;
-        let _permit =
-            tokio::time::timeout(std::time::Duration::from_secs(120), semaphore.acquire())
-                .await
-                .map_err(|_| {
-                    crate::Error::classified_backend(
-                        "mail-sync",
-                        ErrorKind::Timeout,
-                        "Предыдущая проверка почтового ящика ещё выполняется",
-                    )
-                })?
-                .map_err(|_| crate::Error::Other("Не удалось начать проверку почты".into()))?;
+        let work = self.sync_registry.account(account.id).await;
+        let _lifecycle = work.lifecycle.read().await;
+        let _permit = work
+            .mail
+            .acquire()
+            .await
+            .map_err(|_| crate::Error::Other("Не удалось начать проверку почты".into()))?;
         self.sync_mail_account_inner(account, MailSyncMode::Manual { folder_path })
             .await
     }
@@ -3713,11 +3772,21 @@ impl AccountManager {
             for (path, cursor) in &mut cursors {
                 cursor.force_imap_snapshot = folder_path.is_none_or(|selected| selected == path);
             }
+            if let Some(path) = folder_path {
+                let selected = cursors.entry(path.to_owned()).or_default();
+                selected.force_imap_snapshot = true;
+                selected.refresh_selected = true;
+            }
         }
         let mut warnings = Vec::new();
         // Имена и счётчики папок появляются в UI сразу, пока тела писем и DAV
         // коллекции загружаются параллельно.
-        if let Ok(folders) = backend
+        if !matches!(
+            mode,
+            MailSyncMode::Manual {
+                folder_path: Some(_)
+            }
+        ) && let Ok(folders) = backend
             .discover_folders(&account.email, &access_token)
             .await
             && let Err(error) = self.db.save_discovered_folders(account.id, &folders).await

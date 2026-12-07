@@ -1527,7 +1527,7 @@ async fn a_metadata_projection_does_not_erase_a_downloaded_body() {
     );
     db.store_fetched_raw(
         &db.message_fetch_locator(projection).await.unwrap().unwrap(),
-        "Subject: Large\r\n\r\nполное тело".as_bytes(),
+        "Subject: Large\r\n\r\nполное тело".as_bytes().to_vec(),
     )
     .await
     .expect("догрузить тело");

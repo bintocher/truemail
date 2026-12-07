@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     str::FromStr,
     sync::Arc,
@@ -38,17 +38,21 @@ use truemail_core::storage::repo::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+type ManualRefreshQueues = HashMap<(u64, i64), VecDeque<Option<i64>>>;
+
 /// Общее состояние приложения — ядро.
 pub struct AppState {
     pub log_dir: std::path::PathBuf,
     pub core: tokio::sync::RwLock<Option<Arc<Core>>>,
     pub oauth: tokio::sync::Mutex<HashMap<String, PendingOAuth>>,
     pub syncing: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+    pub manual_mail_refresh: tokio::sync::Mutex<ManualRefreshQueues>,
     // Отдельный флаг занятости для aux-синхронизации (календарь/контакты/задачи),
     // чтобы тяжёлый почтовый sync Gmail не блокировал обновление календаря и наоборот.
     pub syncing_aux: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     pub watching: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     pub generation: Arc<std::sync::atomic::AtomicU64>,
+    pub storage_work: Arc<tokio::sync::RwLock<()>>,
     pub outbox_work: Arc<tokio::sync::RwLock<()>>,
     pub api_server: Arc<tokio::sync::Mutex<Option<truemail_core::api::RunningApiServer>>>,
     pub shortcut_actions: Arc<std::sync::RwLock<HashMap<String, String>>>,
@@ -914,7 +918,7 @@ pub struct SendMessageRequest {
     attachments: Vec<SendAttachmentRequest>,
 }
 
-pub(crate) async fn core(state: &State<'_, AppState>) -> CmdResult<Arc<Core>> {
+pub(crate) async fn core(state: &AppState) -> CmdResult<Arc<Core>> {
     state.core.read().await.clone().ok_or_else(|| ApiError {
         message: "Хранилище ещё не создано. Завершите первоначальную настройку.".into(),
     })
@@ -1590,7 +1594,7 @@ async fn gmail_realtime_loop(
                         serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "mail_finished_at": mail_finished_at}),
                     );
                     syncing.lock().await.remove(&account.id);
-                    let _ = app.emit("truemail-data-changed", account.id);
+                    emit_account_data(&app, account.id, "mail");
                     notify_new_mail(
                         &app,
                         &core,
@@ -4396,6 +4400,7 @@ struct StorageMaintenance<'a> {
     _mail: tokio::sync::MutexGuard<'a, HashSet<i64>>,
     _aux: tokio::sync::MutexGuard<'a, HashSet<i64>>,
     _outbox: tokio::sync::RwLockWriteGuard<'a, ()>,
+    _storage: tokio::sync::RwLockWriteGuard<'a, ()>,
 }
 
 async fn lock_storage_maintenance(state: &AppState) -> CmdResult<StorageMaintenance<'_>> {
@@ -4409,70 +4414,133 @@ async fn lock_storage_maintenance(state: &AppState) -> CmdResult<StorageMaintena
         return Err(busy());
     }
     let outbox = state.outbox_work.try_write().map_err(|_| busy())?;
+    let storage = state.storage_work.try_write().map_err(|_| busy())?;
     Ok(StorageMaintenance {
         _mail: mail,
         _aux: aux,
         _outbox: outbox,
+        _storage: storage,
     })
 }
 
-struct MailRefreshReservation {
-    account_id: i64,
-    mail: Arc<tokio::sync::Mutex<HashSet<i64>>>,
-    auxiliary: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+fn emit_account_data(app: &AppHandle, account_id: i64, scope: &str) {
+    let _ = app.emit(
+        "truemail-data-changed",
+        serde_json::json!({"account_id": account_id, "scope": scope}),
+    );
 }
 
-impl Drop for MailRefreshReservation {
-    fn drop(&mut self) {
-        let account_id = self.account_id;
-        let mail = self.mail.clone();
-        let auxiliary = self.auxiliary.clone();
-        tokio::spawn(async move {
-            let mut mail = mail.lock().await;
-            let mut auxiliary = auxiliary.lock().await;
-            mail.remove(&account_id);
-            auxiliary.remove(&account_id);
-        });
-    }
+fn schedule_body_prefetch(app: &AppHandle, core: Arc<Core>, account: Account) {
+    let state: State<'_, AppState> = app.state();
+    let Ok(storage) = state.storage_work.clone().try_read_owned() else {
+        return;
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        let _storage = storage;
+        let state: State<'_, AppState> = app.state();
+        if !state
+            .core
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &core))
+        {
+            return;
+        }
+        if let Err(error) = core.accounts.prefetch_missing_bodies(&account).await {
+            tracing::debug!(
+                account_id = account.id,
+                error_kind = error.code(),
+                "фоновая догрузка тел писем отложена"
+            );
+        }
+    });
 }
 
 #[tauri::command]
 pub async fn refresh_mail_account(
+    app: AppHandle,
     state: State<'_, AppState>,
     account_id: i64,
     folder_id: Option<i64>,
-) -> CmdResult<Vec<truemail_core::account::SyncWarning>> {
-    // Почта и календарь используют общий доступ к аккаунту в ядре. Бронируем
-    // оба прохода, чтобы фоновая работа не начала проверку занятого аккаунта.
-    tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        loop {
-            {
-                let mut mail = state.syncing.lock().await;
-                let mut aux = state.syncing_aux.lock().await;
-                if !mail.contains(&account_id) && !aux.contains(&account_id) {
-                    mail.insert(account_id);
-                    aux.insert(account_id);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+) -> CmdResult<bool> {
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let start = {
+        let mut pending = state.manual_mail_refresh.lock().await;
+        let folders = pending.entry((generation, account_id)).or_default();
+        let start = folders.is_empty();
+        if !folders.contains(&folder_id) {
+            folders.push_back(folder_id);
         }
-    })
-    .await
-    .map_err(|_| {
-        ApiError::from_parts(
-            "Предыдущая проверка почтового ящика ещё выполняется",
-            "timeout",
-            Some(account_id),
-            None,
-        )
-    })?;
-    let _reservation = MailRefreshReservation {
-        account_id,
-        mail: state.syncing.clone(),
-        auxiliary: state.syncing_aux.clone(),
+        start
     };
-    let core = core(&state).await?;
+    if start {
+        tokio::spawn(run_mail_refresh(app, account_id, generation));
+    }
+    Ok(true)
+}
+
+async fn run_mail_refresh(app: AppHandle, account_id: i64, generation: u64) {
+    let state: State<'_, AppState> = app.state();
+    let key = (generation, account_id);
+    loop {
+        let _storage = state.storage_work.read().await;
+        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            state.manual_mail_refresh.lock().await.remove(&key);
+            return;
+        }
+        let Some(folder_id) = state
+            .manual_mail_refresh
+            .lock()
+            .await
+            .get(&key)
+            .and_then(VecDeque::front)
+            .copied()
+        else {
+            return;
+        };
+        let result = refresh_mail_folder(&state, account_id, folder_id).await;
+        let mut pending = state.manual_mail_refresh.lock().await;
+        let folders = pending
+            .get_mut(&key)
+            .expect("mail refresh worker owns the queue");
+        folders.pop_front();
+        let done = folders.is_empty();
+        if done {
+            pending.remove(&key);
+        }
+        // Отправить итог прежде, чем команда примет новый запрос этой пары.
+        match result {
+            Ok(warnings) => {
+                let _ = app.emit(
+                    "truemail-mail-refresh-finished",
+                    serde_json::json!({
+                        "account_id": account_id, "folder_id": folder_id, "warnings": warnings
+                    }),
+                );
+            }
+            Err(error) => {
+                let _ = app.emit(
+                    "truemail-mail-refresh-finished",
+                    serde_json::json!({
+                        "account_id": account_id, "folder_id": folder_id, "error": error
+                    }),
+                );
+            }
+        }
+        if done {
+            return;
+        }
+    }
+}
+
+async fn refresh_mail_folder(
+    state: &AppState,
+    account_id: i64,
+    folder_id: Option<i64>,
+) -> CmdResult<Vec<truemail_core::account::SyncWarning>> {
+    let core = core(state).await?;
     let account = core
         .db
         .list_accounts()
@@ -4526,11 +4594,10 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
         let sync_set = state.syncing.clone();
         let sync_app = app.clone();
         let sync_notified = state.notified_messages.clone();
-        let sync_calendar_notified = state.notified_calendar_changes.clone();
         let sync_mail_failures = state.mail_failures.clone();
         let _ = app.emit(
             "truemail-sync-state",
-            serde_json::json!({"account_id": account.id, "scope": "all", "status": "syncing"}),
+            serde_json::json!({"account_id": account.id, "scope": "mail", "status": "syncing"}),
         );
         tokio::spawn(async move {
             tracing::info!(account = %truemail_core::logging::mask_email(&account.email), provider = ?account.provider, "mail-sync начат");
@@ -4543,7 +4610,7 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
                             new_messages = result.new_messages,
                             "Exchange: свежие входящие загружены"
                         );
-                        let _ = sync_app.emit("truemail-data-changed", account.id);
+                        emit_account_data(&sync_app, account.id, "mail");
                         notify_new_mail(
                             &sync_app,
                             &sync_core,
@@ -4559,12 +4626,6 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
                     }
                 }
             }
-            let supports_auxiliary = matches!(
-                account.provider,
-                truemail_core::model::Provider::Yandex
-                    | truemail_core::model::Provider::Gmail
-                    | truemail_core::model::Provider::Exchange
-            );
             let mail = sync_core.accounts.sync_mail_account(&account).await;
             let mail_finished_at = chrono::Utc::now().timestamp_millis();
             // Постоянное состояние пишем по фактическому исходу sync_mail_account,
@@ -4578,156 +4639,35 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
             {
                 tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), %error, "не удалось сохранить состояние синхронизации почты");
             }
-            // Ограничение почтового транспорта не должно останавливать
-            // независимые Calendar/Contacts/Tasks API этого же аккаунта.
-            let auxiliary = if supports_auxiliary {
-                sync_core.accounts.sync_auxiliary_account(&account).await
-            } else {
-                Ok(truemail_core::storage::repo::AuxiliarySaveResult::default())
-            };
-            let auxiliary_finished_at = chrono::Utc::now().timestamp_millis();
-            // Тела писем, пришедших без содержимого (Gmail отдаёт при
-            // синхронизации только заголовки), догружаем сразу после успешной
-            // синхронизации - иначе первое открытие каждого письма упирается в
-            // сеть (gmail-local-body-prefetch.md, S-001).
-            if mail.is_ok()
-                && let Err(error) = sync_core.accounts.prefetch_missing_bodies(&account).await
-            {
-                tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), %error, "фоновая догрузка тел писем отложена");
-            }
+            let succeeded = mail.is_ok();
             let attempted_at = chrono::Utc::now().to_rfc3339();
-            let mut state = match (mail, auxiliary) {
-                (Ok(result), Ok(aux)) => {
-                    if !aux.changes.is_empty() {
-                        tracing::debug!(account = %truemail_core::logging::mask_email(&account.email), changes = aux.changes.len(), "обнаружены изменения календаря");
-                        notify_calendar_changes(
-                            &sync_app,
-                            &sync_core,
-                            &account,
-                            &aux.changes,
-                            "mail-sync",
-                            &sync_calendar_notified,
-                        )
-                        .await;
-                    }
-                    tracing::info!(account = %truemail_core::logging::mask_email(&account.email), calendars = aux.calendars, events = aux.events, contacts = aux.contacts, "инкрементальный sync завершён");
-                    // Почта прошла успешно - счёт сбоев подряд обнуляется
-                    // (G1, error-kinds-and-messages.md, S-022).
+            let mut state = match mail {
+                Ok(result) => {
                     reset_mail_failures(&sync_mail_failures, account.id).await;
                     let warnings =
-                        sync_warning_values(&account, "all", &result.warnings, &attempted_at);
-                    // Предупреждения успешного прохода сбоем почты не считаются:
-                    // retries_exhausted тут всегда false, а не признак исчерпания
-                    // повторов (G1).
-                    serde_json::json!({"account_id": account.id, "scope": "all", "status": "ready", "mail_synced": true, "auxiliary_synced": supports_auxiliary, "warnings": warnings, "retries_exhausted": false, "calendars": aux.calendars, "events": aux.events, "contacts": aux.contacts})
+                        sync_warning_values(&account, "mail", &result.warnings, &attempted_at);
+                    serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "warnings": warnings, "retries_exhausted": false})
                 }
-                (Ok(result), Err(error)) => {
-                    tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), %error, "почта обновлена, вспомогательный sync будет повторён");
-                    // Почта прошла успешно (сбоил только вспомогательный sync) -
-                    // счёт сбоев почты обнуляется (G1).
-                    reset_mail_failures(&sync_mail_failures, account.id).await;
-                    let warning = truemail_core::account::SyncWarning {
-                        kind: error.code().to_owned(),
-                        message: truemail_core::error::sanitize_error_message(&error.to_string()),
-                        backend: error.backend().map(str::to_owned),
-                        response_code: error.response_code(),
-                        sync_phase: None,
-                    };
-                    let mut warnings =
-                        sync_warning_values(&account, "all", &result.warnings, &attempted_at);
-                    warnings.extend(sync_warning_values(
-                        &account,
-                        "auxiliary",
-                        &[warning],
-                        &attempted_at,
-                    ));
-                    serde_json::json!({"account_id": account.id, "scope": "all", "status": "ready", "mail_synced": true, "warnings": warnings, "retries_exhausted": false})
-                }
-                (Err(mail_error), Ok(aux)) if supports_auxiliary => {
-                    let message =
-                        truemail_core::error::sanitize_error_message(&mail_error.to_string());
-                    tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), error_kind = mail_error.code(), error = %message, calendars = aux.calendars, events = aux.events, contacts = aux.contacts, "почта отложена, вспомогательный sync завершён");
-                    if !aux.changes.is_empty() {
-                        notify_calendar_changes(
-                            &sync_app,
-                            &sync_core,
-                            &account,
-                            &aux.changes,
-                            "mail-sync",
-                            &sync_calendar_notified,
-                        )
-                        .await;
-                    }
-                    // Почта не прошла - отмечаем сбой и берём признак
-                    // исчерпания повторов из счётчика, а не литералом (G1).
-                    let retries_exhausted = note_mail_failure(
-                        &sync_mail_failures,
-                        account.id,
-                        mail_failure_threshold(&sync_core),
-                    )
-                    .await;
-                    let warning = truemail_core::account::SyncWarning {
-                        kind: mail_error.code().to_owned(),
-                        message,
-                        backend: mail_error.backend().map(str::to_owned),
-                        response_code: mail_error.response_code(),
-                        sync_phase: Some("regular"),
-                    };
-                    let warnings = sync_warning_values(&account, "all", &[warning], &attempted_at);
-                    serde_json::json!({"account_id": account.id, "scope": "all", "status": "ready", "auxiliary_synced": true, "warnings": warnings, "retries_exhausted": retries_exhausted, "calendars": aux.calendars, "events": aux.events, "contacts": aux.contacts})
-                }
-                (Err(mail_error), Err(auxiliary_error)) => {
-                    let error = truemail_core::error::sanitize_error_message(&format!(
-                        "почта: {mail_error}; календарь/контакты: {auxiliary_error}"
-                    ));
-                    tracing::error!(account = %truemail_core::logging::mask_email(&account.email), error_kind = mail_error.code(), error = %error, "фоновая синхронизация не удалась");
-                    let retries_exhausted = note_mail_failure(
-                        &sync_mail_failures,
-                        account.id,
-                        mail_failure_threshold(&sync_core),
-                    )
-                    .await;
-                    let mut state = account_sync_error_state(
-                        &account,
-                        "all",
-                        "error",
-                        &mail_error,
-                        retries_exhausted,
-                    );
-                    let warning = truemail_core::account::SyncWarning {
-                        kind: auxiliary_error.code().to_owned(),
-                        message: truemail_core::error::sanitize_error_message(
-                            &auxiliary_error.to_string(),
-                        ),
-                        backend: auxiliary_error.backend().map(str::to_owned),
-                        response_code: auxiliary_error.response_code(),
-                        sync_phase: None,
-                    };
-                    state["warnings"] =
-                        sync_warning_values(&account, "auxiliary", &[warning], &attempted_at)
-                            .into();
-                    state
-                }
-                (Err(error), Ok(_)) => {
+                Err(error) => {
                     let safe_error =
                         truemail_core::error::sanitize_error_message(&error.to_string());
-                    tracing::error!(account = %truemail_core::logging::mask_email(&account.email), error_kind = error.code(), error = %safe_error, "фоновая синхронизация не удалась");
+                    tracing::warn!(account_id = account.id, error_kind = error.code(), error = %safe_error, "синхронизация почты отложена");
                     let retries_exhausted = note_mail_failure(
                         &sync_mail_failures,
                         account.id,
                         mail_failure_threshold(&sync_core),
                     )
                     .await;
-                    account_sync_error_state(&account, "all", "error", &error, retries_exhausted)
+                    account_sync_error_state(&account, "mail", "error", &error, retries_exhausted)
                 }
             };
             state["mail_finished_at"] = mail_finished_at.into();
-            if supports_auxiliary {
-                state["auxiliary_finished_at"] = auxiliary_finished_at.into();
-            }
             let _ = sync_app.emit("truemail-sync-state", state);
             sync_set.lock().await.remove(&account.id);
-            let _ = sync_app.emit("truemail-data-changed", account.id);
+            emit_account_data(&sync_app, account.id, "mail");
+            if succeeded {
+                schedule_body_prefetch(&sync_app, sync_core, account);
+            }
         });
     }
     Ok(())
@@ -4791,7 +4731,7 @@ pub async fn sync_auxiliary_accounts(app: AppHandle, state: State<'_, AppState>)
             state["auxiliary_finished_at"] = auxiliary_finished_at.into();
             let _ = sync_app.emit("truemail-sync-state", state);
             sync_set.lock().await.remove(&account.id);
-            let _ = sync_app.emit("truemail-data-changed", account.id);
+            emit_account_data(&sync_app, account.id, "auxiliary");
         });
     }
     Ok(())
@@ -4990,7 +4930,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                             let _ = watch_app.emit("truemail-sync-state", state);
                             watch_syncing.lock().await.remove(&watch_account.id);
                             if mail_changed {
-                                let _ = watch_app.emit("truemail-data-changed", watch_account.id);
+                                emit_account_data(&watch_app, watch_account.id, "mail");
                             }
                         }
                         Err(error) => {
@@ -5093,15 +5033,15 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                     .await
                 {
                     Ok(count) if count > 0 => {
-                        let _ = outbox_app.emit("truemail-data-changed", outbox_account.id);
+                        emit_account_data(&outbox_app, outbox_account.id, "mail");
                     }
                     Ok(_) => {}
                     Err(truemail_core::Error::ImapMessageIdentityChanged) => {
-                        let _ = outbox_app.emit("truemail-data-changed", outbox_account.id);
+                        emit_account_data(&outbox_app, outbox_account.id, "mail");
                     }
                     Err(truemail_core::Error::PermanentDeleteUnavailable) => {
                         let _ = outbox_app.emit("truemail-permanent-delete-unavailable", ());
-                        let _ = outbox_app.emit("truemail-data-changed", outbox_account.id);
+                        emit_account_data(&outbox_app, outbox_account.id, "mail");
                     }
                     Err(error) => tracing::warn!(
                         account = %truemail_core::logging::mask_email(&outbox_account.email),

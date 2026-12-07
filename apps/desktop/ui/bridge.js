@@ -305,55 +305,53 @@ window.corePageSize = null;
     window.openCalendarEventById?.(payload.event_id ?? null, payload.start ?? null);
   }).catch(console.error);
 
-  // Полная перезагрузка данных - дорогая операция: запрос страницы писем по
-  // каждой папке каждого аккаунта плюс контакты, календари и умные папки. При
-  // активной синхронизации событий truemail-data-changed приходят десятки, и без
-  // ограничения снизу перезагрузки шли непрерывно. Держим минимальный интервал и
-  // не трогаем данные, пока окно скрыто: за свёрнутым окном обновлять список
-  // некому, а вернувшись, пользователь получит свежие данные сразу.
   const MIN_RELOAD_INTERVAL = 5000;
   let reloadTimer = null, lastReloadAt = 0, reloadPending = false, reloadRunning = false;
+  const changedMailAccounts = new Set();
+  let auxiliaryPending = false;
+  let dataEpoch = 0;
   async function runReload() {
     reloadTimer = null;
-    // Пока окно скрыто, обновлять список некому - помечаем и вернёмся к этому,
-    // когда окно снова покажут.
-    if (document.hidden) { reloadPending = true; return; }
-    // Перезагрузка идёт - вторую параллельно не пускаем: они завершались бы в
-    // произвольном порядке, и более старый ответ мог затереть свежий список.
-    if (reloadRunning) { reloadPending = true; return; }
+    if (document.hidden || reloadRunning) return;
     reloadRunning = true;
+    const full = reloadPending;
     reloadPending = false;
-    try { await window.reloadCoreData?.(); }
-    catch (e) { console.error(e); }
-    finally {
+    const ids = [...changedMailAccounts];
+    changedMailAccounts.clear();
+    try {
+      if (full) await window.reloadCoreData();
+      else if (ids.length) await window.reloadMailData(ids);
+    } catch (error) {
+      console.error(error);
+    } finally {
       reloadRunning = false;
       lastReloadAt = Date.now();
-      if (reloadPending) scheduleReload(0);
+      if (reloadPending || changedMailAccounts.size) scheduleReload(0);
     }
   }
-  // Именно throttle, а не debounce: уже назначенный запуск не переносим, иначе
-  // непрерывный поток событий синхронизации откладывал бы обновление
-  // бесконечно.
   function scheduleReload(delay = 250) {
-    if (reloadTimer) return;
+    if (reloadTimer || document.hidden) return;
     const wait = Math.max(delay, MIN_RELOAD_INTERVAL - (Date.now() - lastReloadAt));
     reloadTimer = setTimeout(() => { runReload().catch(console.error); }, Math.max(0, wait));
   }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      // Окно скрыто: держать в памяти разметку списка и накопленные страницы
-      // незачем. Освобождаем и помечаем, что при возврате данные надо перечитать.
       window.releaseHiddenMemory?.();
-      reloadPending = true;
       return;
     }
-    // Сначала рисуем из того, что осталось в памяти - список появляется сразу,
-    // а не через паузу троттлинга перезагрузки.
     window.restoreAfterHidden?.();
     window.refreshStorageStatus?.();
-    if (reloadPending) scheduleReload(0);
+    if (reloadPending || changedMailAccounts.size) scheduleReload(0);
+    if (auxiliaryPending) window.reloadAuxiliaryData();
   });
-  tauri.event?.listen("truemail-data-changed", () => {
+  tauri.event?.listen("truemail-data-changed", event => {
+    const data = event.payload;
+    if (data?.scope === "auxiliary") {
+      window.reloadAuxiliaryData();
+      return;
+    }
+    if (data?.scope === "mail") changedMailAccounts.add(data.account_id);
+    else reloadPending = true;
     scheduleReload();
     window.scheduleStorageStatus?.();
   }).catch(console.error);
@@ -363,6 +361,7 @@ window.corePageSize = null;
       "The mail server does not support safe permanent deletion."));
   }).catch(console.error);
   tauri.event?.listen("truemail-sync-state", event => window.handleSyncState?.(event.payload)).catch(console.error);
+  tauri.event?.listen("truemail-mail-refresh-finished", event => window.finishManualMailRefresh?.(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-aux-write-sync-warning", () => {
     showToast(L("Запись сохранена на сервере. Обновить список пока не удалось.", "The record was saved on the server. The list could not be refreshed yet."));
   }).catch(console.error);
@@ -371,6 +370,10 @@ window.corePageSize = null;
   // ожиданию кода OAuth в браузере или к проверке сервера).
   tauri.event?.listen("truemail-connect-stage", event => window.handleConnectStage?.(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-storage-moved", async () => {
+    dataEpoch++;
+    knownFolders.clear();
+    changedMailAccounts.clear();
+    window.resetManualMailRefresh?.();
     await window.reloadCoreData?.();
     await window.tm.startRealtime();
   }).catch(console.error);
@@ -390,67 +393,86 @@ window.corePageSize = null;
     return messages;
   }
 
-  async function loadCoreData(accounts, refreshedAccounts = new Set()) {
-    const loadedDepths = window.folderRefreshLoadedDepths?.(refreshedAccounts);
-    const folders = await Promise.all(accounts.map(account => window.tm.listFolders(account.id)));
-    const allFolders = folders.flat();
-    const unifiedSources = await window.tm.listUnifiedSources();
-    window.coreUnifiedSettings = Object.fromEntries(unifiedSources.map(source=>[source.folder_id,source.included?'1':'0']));
-    const messageGroups = await Promise.all(allFolders.map(folder => reloadFolderPages(folder.id, loadedDepths?.get(folder.id) || 0)));
-    const [contacts, calendarData, smartFolders, pinned, overdueTasks] = await Promise.all([
-      window.tm.listContacts(),
-      window.tm.listCalendarData(),
-      window.tm.listSmartFolders(),
-      window.tm.listPinnedMessages("unified").catch(error => {
-        // Ручное обновление заменяет старые строки. Без свежего списка
-        // закреплений нельзя решать, что письма были удалены.
-        if (refreshedAccounts.size) throw error;
-        showToast(error);
-        return { messages: [], ordinary: [] };
-      }),
-      window.tm.overdueMessageTaskCount().catch(() => 0),
-    ]);
-    const taskCount = document.getElementById("tasksOverdueCount");
-    if (taskCount) taskCount.textContent = overdueTasks > 0 ? String(overdueTasks) : "";
-    window.corePinnedMessages = pinned.messages || [];
-    window.renderCoreAccounts?.(accounts, folders, messageGroups.flat().concat(pinned.ordinary || [], window.corePinnedMessages), contacts, calendarData, smartFolders, refreshedAccounts);
-    // Перечень закреплённых читается заново с видом открытого представления:
-    // объединённый перечень выше нужен только стартовому набору писем.
-    await window.refreshPinnedForView?.(true);
+  const knownFolders = new Map();
+  async function loadMailData(accounts, accountIds, initial = false) {
+    const epoch = dataEpoch;
+    const ids = new Set(accountIds);
+    const changed = accounts.filter(account => !ids.size || ids.has(account.id) || !knownFolders.has(account.id));
+    const groups = await Promise.all(changed.map(account => window.tm.listFolders(account.id)));
+    if (epoch !== dataEpoch) return;
+    changed.forEach((account, index) => knownFolders.set(account.id, groups[index]));
+    const allFolders = accounts.map(account => knownFolders.get(account.id) || []);
+    const changedFolders = groups.flat();
+    const visible = window.mailRefreshFolderIds?.() || new Set();
+    const folders = changedFolders.filter(folder => visible.has(folder.id) || folder.role === "inbox");
+    const folderIds = new Set(folders.map(folder => folder.id));
+    const depths = window.folderRefreshLoadedDepths?.(new Set(changed.map(account => account.id)));
+    const pages = await Promise.all(folders.map(folder => reloadFolderPages(folder.id, depths?.get(folder.id) || 0)));
+    if (epoch !== dataEpoch) return;
+    if (document.hidden && !initial) {
+      if (accountIds.length) accountIds.forEach(id => changedMailAccounts.add(id));
+      else reloadPending = true;
+      return;
+    }
+    window.renderCoreAccounts?.(accounts, allFolders, pages.flat(), null, null, [], ids, {folderIds, initial});
+    if (!initial) await window.refreshPinnedForView?.(true);
   }
   async function loadFirstMailPage(accounts) {
-    const folders = await Promise.all(accounts.map(account => window.tm.listFolders(account.id)));
-    const inboxes = folders.flat().filter(folder => folder.role === "inbox");
-    const pages = await Promise.all(inboxes.map(folder => window.tm.listMessagesPage(folder.id, null, null, window.corePageSize)));
-    window.renderCoreAccounts?.(accounts, folders, pages.flat());
+    await loadMailData(accounts, [], true);
   }
-  // Перезагрузки выстраиваем в очередь: reloadCoreData зовут и обработчик
-  // событий, и модули после действий пользователя. Параллельные проходы
-  // завершались бы в произвольном порядке, и более старый ответ мог перерисовать
-  // список поверх свежего.
+
   let coreReloadChain = null;
-  let pendingMailRefresh = new Set();
-  window.reloadCoreData = (refreshedAccountIds = []) => {
-    refreshedAccountIds.forEach(id => pendingMailRefresh.add(id));
-    // Окно скрыто - данные читать некому: список всё равно очищен ради памяти, а
-    // перезагрузка наполнила бы его заново. Прямые вызовы приходят и из таймеров
-    // первых секунд после запуска, поэтому проверка тут, а не только в runReload.
-    if (document.hidden) { reloadPending = true; return Promise.resolve(); }
+  window.reloadMailData = (accountIds = []) => {
+    if (document.hidden) {
+      if (accountIds.length) accountIds.forEach(id => changedMailAccounts.add(id));
+      else reloadPending = true;
+      return Promise.resolve();
+    }
+    const epoch = dataEpoch;
     const run = async () => {
-      const refreshedAccounts = pendingMailRefresh;
-      pendingMailRefresh = new Set();
-      try {
-        const accounts = await window.tm.listAccounts();
-        if (accounts.length) await loadCoreData(accounts, refreshedAccounts);
-      } catch (error) {
-        refreshedAccounts.forEach(id => pendingMailRefresh.add(id));
-        throw error;
-      }
+      if (epoch !== dataEpoch) return;
+      const accounts = await window.tm.listAccounts();
+      if (epoch !== dataEpoch) return;
+      if (accounts.length) await loadMailData(accounts, accountIds);
+      else window.showEmptyMailbox?.();
     };
     const chained = coreReloadChain ? coreReloadChain.then(run, run) : run();
     coreReloadChain = chained;
     chained.catch(() => {}).then(() => { if (coreReloadChain === chained) coreReloadChain = null; });
     return chained;
+  };
+
+  let auxiliaryVersion = 0;
+  window.reloadAuxiliaryData = () => {
+    auxiliaryPending = document.hidden;
+    if (auxiliaryPending) return Promise.resolve();
+    const version = ++auxiliaryVersion, epoch = dataEpoch;
+    const current = () => version === auxiliaryVersion && epoch === dataEpoch && !document.hidden;
+    return Promise.allSettled([
+      window.tm.listContacts().then(contacts => { if (current()) window.renderCoreContacts?.(contacts); }),
+      window.tm.listCalendarData().then(data => { if (current()) window.renderCoreCalendar?.(data); }),
+    ]);
+  };
+  window.refreshTaskCount = async () => {
+    const epoch = dataEpoch;
+    const value = await window.tm.overdueMessageTaskCount();
+    if (epoch !== dataEpoch) return;
+    const count = document.getElementById("tasksOverdueCount");
+    if (count) count.textContent = value > 0 ? String(value) : "";
+  };
+  async function reloadMailSettings() {
+    const epoch = dataEpoch;
+    const sources = window.tm.listUnifiedSources().then(items => {
+      if (epoch === dataEpoch) window.coreUnifiedSettings = Object.fromEntries(items.map(source => [source.folder_id, source.included ? '1' : '0']));
+    });
+    const smart = window.tm.listSmartFolders().then(items => {
+      if (epoch === dataEpoch) window.renderCoreSmartFolders?.(items);
+    });
+    await Promise.all([sources, smart]);
+  }
+  window.reloadCoreData = async (accountIds = []) => {
+    if (accountIds.length) { await window.reloadMailData(accountIds); return; }
+    await Promise.allSettled([window.reloadMailData(), reloadMailSettings(), window.reloadAuxiliaryData(), window.refreshTaskCount()]);
   };
 
   // Первичная загрузка только реальных данных из ядра.
@@ -469,7 +491,7 @@ window.corePageSize = null;
       // молча не восстановленная настройка (так терялись show_conversations,
       // preview_lines, contacts_view, notify_position).
       const [accounts, settings] = await Promise.all([
-        window.tm.listAccounts(), window.tm.allSettings(), window.reloadLimitSettings?.(),
+        window.tm.listAccounts(), window.tm.allSettings(),
       ]);
       const onboardingCompleted = settings.onboarding_completed;
       // Выставляем до загрузки данных: renderCoreAccounts по этому флагу решает,
@@ -505,7 +527,11 @@ window.corePageSize = null;
         window.reloadSenderSections?.(),
         window.reloadQueueSections?.(),
         window.loadUndoSendSetting?.(),
-        window.reloadCoreData(),
+        window.reloadLimitSettings?.(),
+        reloadMailSettings(),
+        window.reloadAuxiliaryData(),
+        window.refreshTaskCount(),
+        window.refreshPinnedForView?.(),
       ]).then(results => results.forEach(result => {
         if (result.status === "rejected") console.error(result.reason);
       }));
@@ -517,7 +543,10 @@ window.corePageSize = null;
       if (accounts.length) {
         const releaseSnoozed = async () => {
           const released = await window.tm.releaseDueSnoozes();
-          if (released) scheduleReload(0);
+          if (released) {
+            (await window.tm.listAccounts()).forEach(account => changedMailAccounts.add(account.id));
+            scheduleReload(0);
+          }
         };
         releaseSnoozed().catch(console.error);
         // Срок между проверками отложенных писем - настройка ядра, а не число
@@ -531,9 +560,7 @@ window.corePageSize = null;
         );
         window.tm.startRealtime().catch(console.error);
         window.tm.syncAccounts().catch(console.error);
-        // Фоновая синхронизация не блокирует запуск. Обновляем экран по мере
-        // появления данных, не перезагружая весь WebView.
-        [3000, 10000, 30000].forEach(delay => setTimeout(() => window.reloadCoreData().catch(console.error), delay));
+        window.tm.syncAuxiliaryAccounts().catch(console.error);
         // DAV не имеет push-канала: обновляем календарь и контакты отдельно,
         // не перекачивая почту. Письма Yandex приходят через постоянный IMAP IDLE.
         // Gmail проверяет новые ID каждые 25 секунд, а этот проход подхватывает
@@ -542,7 +569,7 @@ window.corePageSize = null;
         // он перед каждым оборотом (configurable-limits.md, S-008, S-014).
         window.limitsModel.startLimitLoop(
           window.limitsModel.KEYS.backgroundSyncMinutes,
-          () => window.tm.syncAccounts(),
+          () => Promise.allSettled([window.tm.syncAccounts(), window.tm.syncAuxiliaryAccounts()]),
           { scale: 60 * 1000, timers: window },
         );
         document.addEventListener("visibilitychange", () => {

@@ -178,7 +178,9 @@ function folderCounterMode(folder){return folderCounterModes[folder?.id]||'u';}
 function folderCountBadge(folder){const mode=folderCounterMode(folder),showU=mode.includes('u'),showT=mode.includes('t');if(!showU&&!showT)return '';const u=folder.unread_count||0,t=folder.total_count||0;if(showU&&showT)return `${u}/${t}`;if(showT)return `${t}`;return u>0?`${u}`:'';}
 function updateFolderBadge(row,folder){if(!row)return;let badge=row.querySelector('.count');const text=folderCountBadge(folder);if(text){if(!badge){badge=document.createElement('span');badge.className='count';row.appendChild(badge);}badge.textContent=text;}else if(badge){badge.remove();}}
 const refreshFolderButton=document.getElementById('refreshFolderBtn');
-let refreshingMailFolder=false;
+const pendingManualMailRefresh=new Map();
+window.resetManualMailRefresh=()=>{pendingManualMailRefresh.clear();updateFolderRefreshButton();};
+const mailRefreshKey=(accountId,folderId)=>`${accountId}:${folderId??''}`;
 function folderRefreshAccounts(){
   const folder=coreFolders.find(item=>item.id===currentFolderId);
   return coreAccounts.filter(account=>account.enabled!==false&&
@@ -195,33 +197,37 @@ window.folderRefreshLoadedDepths=function(accountIds){
 };
 function updateFolderRefreshButton(){
   refreshFolderButton.classList.toggle('hidden',tasksSectionOpen);
-  refreshFolderButton.disabled=refreshingMailFolder||!folderRefreshAccounts().length;
-  refreshFolderButton.setAttribute('aria-busy',String(refreshingMailFolder));
+  const accounts=folderRefreshAccounts();
+  const busy=accounts.some(account=>pendingManualMailRefresh.has(mailRefreshKey(account.id,currentFolderId)));
+  refreshFolderButton.disabled=busy||!accounts.length;
+  refreshFolderButton.setAttribute('aria-busy',String(busy));
 }
+window.finishManualMailRefresh=async function({account_id,folder_id,warnings,error}){
+  const key=mailRefreshKey(account_id,folder_id);
+  const pending=pendingManualMailRefresh.get(key);
+  if(!pending)return;
+  if(error)showToast({...error,message:error?.message||String(error),account_id});
+  for(const warning of warnings||[])showToast({...warning,account_id});
+  try{await window.reloadCoreData([account_id]);}
+  catch(error){showToast(error);}
+  finally{if(pendingManualMailRefresh.get(key)===pending)pendingManualMailRefresh.delete(key);updateFolderRefreshButton();}
+};
 refreshFolderButton.onclick=async()=>{
-  if(refreshingMailFolder||tasksSectionOpen)return;
+  if(tasksSectionOpen)return;
   const folderId=currentFolderId;
   const accountIds=folderRefreshAccounts().map(account=>account.id);
-  if(!accountIds.length)return;
-  refreshingMailFolder=true;
+  if(!accountIds.length||accountIds.some(id=>pendingManualMailRefresh.has(mailRefreshKey(id,folderId))))return;
+  const pending={};
+  accountIds.forEach(id=>pendingManualMailRefresh.set(mailRefreshKey(id,folderId),pending));
   updateFolderRefreshButton();
-  try{
-    const problems=await Promise.all(accountIds.map(async accountId=>{
-      try{
-        const warnings=await window.tm.refreshMailAccount(accountId,folderId);
-        return warnings.map(warning=>({...warning,account_id:accountId}));
-      }catch(error){
-        return [{...error,message:error?.message||String(error),account_id:accountId}];
-      }
-    }));
-    problems.flat().forEach(error=>showToast(error));
-    await window.reloadCoreData(accountIds);
-  }catch(error){
-    showToast(error);
-  }finally{
-    refreshingMailFolder=false;
-    updateFolderRefreshButton();
-  }
+  await Promise.all(accountIds.map(async accountId=>{
+    try{
+      const received=await window.tm.refreshMailAccount(accountId,folderId);
+      if(Array.isArray(received)&&pendingManualMailRefresh.get(mailRefreshKey(accountId,folderId))===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,warnings:received});
+    }catch(error){
+      if(pendingManualMailRefresh.get(mailRefreshKey(accountId,folderId))===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,error});
+    }
+  }));
 };
 // Раздел тегов: список меток в навигации, клик - письма с этим тегом.
 // Счётчик метки берём из базы: по загруженным в память письмам он показывал
@@ -569,6 +575,7 @@ window.setMessagesPinnedFromUi=setMessagesPinnedFromUi;
    отдельного перечня закреплённое письмо пропадает из умной папки, из списка
    метки и из стартового вида (S-009, S-010, S-014, S-038 - S-041). */
 let pinnedViewKey=null;
+let pinnedViewVersion=0;
 window.pinnedViewMessages=[];
 function currentPinnedView(){
   if(currentTagName!=null&&currentFolderId===null&&currentSmartIndex==null)return {kind:'label',value:currentTagName};
@@ -580,10 +587,14 @@ async function refreshPinnedForView(force=false){
   if(!window.tm?.listPinnedMessages)return;
   const view=currentPinnedView(),key=`${view.kind}:${view.value??''}`;
   if(!force&&key===pinnedViewKey)return;
-  pinnedViewKey=key;window.pinnedViewMessages=[];
+  if(pinnedViewKey!==key)window.pinnedViewMessages=[];
+  pinnedViewKey=key;
+  const version=++pinnedViewVersion;
   try{
     const list=await window.tm.listPinnedMessages(view.kind,view.value??null);
-    if(pinnedViewKey!==key)return;
+    if(pinnedViewVersion!==version||tasksSectionOpen)return;
+    const previousIds=new Set(window.pinnedViewMessages.map(message=>message.id));
+    messages=messages.filter(message=>!previousIds.has(message.id));
     window.pinnedViewMessages=list.messages||[];
     window.corePinnedMessages=window.pinnedViewMessages;
     const known=new Set(messages.map(item=>item.id));
@@ -591,7 +602,7 @@ async function refreshPinnedForView(force=false){
     applyListOptions(false,lastListTitle);
   }catch(error){
     // S-069: без закреплённой части список остаётся работоспособным.
-    showToast(error);
+    if(pinnedViewVersion===version)showToast(error);
   }
 }
 window.refreshPinnedForView=refreshPinnedForView;
@@ -1196,7 +1207,30 @@ window.refreshAccountSyncIndicator=function(accountId){
   if(header&&account)renderAccountSyncBadge(header,account);
 };
 
-window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],contacts=[],calendarData={calendars:[],events:[]},savedSmartFolders=[],refreshedAccounts=new Set()){
+window.mailRefreshFolderIds=function(){
+  return new Set((tasksSectionOpen?[]:[currentFolderId,activeMessage?.folder_id]).filter(id=>id!=null));
+};
+window.renderCoreContacts=function(contacts){
+  coreContacts=contacts;
+  contactsSearchCache.invalidate();window.invalidateComposerContactCache?.();window.invalidatePaletteContactCache?.();
+  renderContacts(contacts);
+};
+window.renderCoreCalendar=function(data){
+  renderCalendarData(data);
+  renderAccountSettings(coreAccounts,coreAccounts.map(account=>coreFolders.filter(folder=>folder.account_id===account.id)),data.calendars||[]);
+};
+window.renderCoreSmartFolders=function(saved){
+  if(!saved.length)return;
+  const activeId=smartFolders[currentSmartIndex]?.id;
+  smartFolders.splice(0,smartFolders.length,...normalizedSmartFolders(saved.map(smartFolderFromCore)));
+  renderSmartManagement();bindSmartNavigation();updateSmartBadges();
+  if(!tasksSectionOpen&&currentSmartIndex!==null){
+    const restored=smartFolders.findIndex(folder=>folder.id===activeId);
+    filterSmart(restored<0?0:restored,false);
+  }
+};
+
+window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],contacts=[],calendarData={calendars:[],events:[]},savedSmartFolders=[],refreshedAccounts=new Set(),scope=null){
   const previousFolder=currentFolderId,previousTag=currentTagName,previousMessageId=activeMessage?.id,navScroll=document.querySelector('.nav')?.scrollTop||0,messageScroll=msgsEl.scrollTop;let previousSmart=currentSmartIndex;
   // Якорь списка снимаем здесь, до clearDemoData: сразу за ним прокрутка
   // обнуляется, и якорь всегда указывал бы на первое письмо. Между
@@ -1204,12 +1238,9 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
   // строке: разметку списка clearDemoData сносит целиком (S-006).
   const listAnchor=messageView.listAnchorAt(currentMessageRows,messageScroll,messageRowHeight);
   rememberListFocus();
-  window.clearDemoData(true);
-  coreAccounts=accounts;setCoreFolders(foldersByAccount.flat());coreContacts=contacts;coreCalendarData=calendarData;
-  // coreContacts обновился - кэши ключей транслитерации по всем поверхностям
-  // устарели (person-search-translit.md, S-012): раздел контактов (эта же
-  // область видимости), подсказка адресата и палитра команд (другие модули).
-  contactsSearchCache.invalidate();window.invalidateComposerContactCache?.();window.invalidatePaletteContactCache?.();
+  window.clearDemoData(true,Boolean(scope),tasksSectionOpen);
+  coreAccounts=accounts;setCoreFolders(foldersByAccount.flat());
+  if(!scope){window.renderCoreContacts(contacts);coreCalendarData=calendarData;}
   // Готовность композера для файлов из меню "Отправить": аккаунт может
   // появиться и вне мастера настройки (добавили второй ящик, закрыли мастер
   // навигацией) - тогда очередь забирается сразу, а не после перезапуска.
@@ -1228,14 +1259,15 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
      уцелевшему набору. */
   // По ручной проверке берём страницы проверенных ящиков заново: среди
   // догруженных страниц могло остаться письмо, уже удалённое на сервере.
-  if(refreshedAccounts.size){
+  if(refreshedAccounts.size||scope?.folderIds.size){
     mailPagingRefreshEpoch++;
     smartServerExhausted.clear();smartCircleFetched.clear();smartBackfillVisited.clear();smartBackfillCursor.clear();
     paginationFailed=false;autoFillStreak=0;
-    messages=messages.filter(message=>!refreshedAccounts.has(message.account_id));
+    messages=messages.filter(message=>scope?!scope.folderIds.has(message.folder_id)||message.pinned_at:!refreshedAccounts.has(message.account_id));
+    scope?.folderIds.forEach(id=>ordinaryPageCursors.delete(id));
   }
   {const fresh=loadedMessages.map(applyPendingSeen).filter(message=>!message.pinned_at||refreshedAccounts.has(message.account_id)),merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh,pageSize:messageInitialPageSize()});messages=trimMessages(merged.pinned.concat(merged.normal),fresh.map(message=>message.id));window.seedOrdinaryPageCursors?.(messages);}
-  coreSmartRows.clear();smartHasMore.clear();if(savedSmartFolders.length){const activeId=smartFolders[previousSmart]?.id;smartFolders.splice(0,smartFolders.length,...normalizedSmartFolders(savedSmartFolders.map(smartFolderFromCore)));if(activeId){const restored=smartFolders.findIndex(folder=>folder.id===activeId);if(restored>=0)previousSmart=restored;}renderSmartManagement();bindSmartNavigation();}
+  if(!tasksSectionOpen){coreSmartRows.clear();smartHasMore.clear();}if(savedSmartFolders.length){const activeId=smartFolders[previousSmart]?.id;smartFolders.splice(0,smartFolders.length,...normalizedSmartFolders(savedSmartFolders.map(smartFolderFromCore)));if(activeId){const restored=smartFolders.findIndex(folder=>folder.id===activeId);if(restored>=0)previousSmart=restored;}renderSmartManagement();bindSmartNavigation();}
   // Счётчики умных папок пересчитываем после каждой перезагрузки данных: письма
   // могли прийти, уйти или стать прочитанными. Прежние числа возвращаем на
   // место сразу - clearDemoData стирает подписи счётчиков, а ответ ядра придёт
@@ -1280,11 +1312,12 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
       const icon=folderIcon(folder);row.style.paddingLeft=`${14+depth*14}px`;
       row.innerHTML=`<i data-i="${icon}"></i><span class="folder-name"></span>`;
       row.querySelector('.folder-name').textContent=folderTitle(folder);updateFolderBadge(row,folder);
-      const openFolder=()=>{window.setListLoading?.(false);tasksSectionOpen=false;goMail();document.querySelectorAll('.navitem').forEach(item=>item.classList.remove('active'));row.classList.add('active');currentFolderId=folder.id;currentSmartIndex=null;currentTagName=null;applyListOptions(true,mailFolderPathLabel(folder));window.ensureListFilled?.();};row.onclick=openFolder;row.oncontextmenu=event=>{event.preventDefault();event.stopPropagation();openPopupMenu('folder',`folder:${folder.id}`);contextFolder=folder;contextFolderOpen=openFolder;ctxfolder.dataset.system=folder.role?'true':'false';ctxfolder.querySelectorAll('[data-folder-action="rename"],[data-folder-action="delete"]').forEach(item=>item.classList.toggle('disabled',Boolean(folder.role)));const mode=folderCounterMode(folder);ctxfolder.querySelector('[data-folder-action="count-unread"]')?.classList.toggle('on',mode.includes('u'));ctxfolder.querySelector('[data-folder-action="count-total"]')?.classList.toggle('on',mode.includes('t'));posMenu(ctxfolder,event);};row.ondragover=event=>{event.preventDefault();event.dataTransfer.dropEffect='move';row.classList.add('drop-hi');};row.ondragleave=event=>{if(!row.contains(event.relatedTarget))row.classList.remove('drop-hi');};row.ondrop=event=>{event.preventDefault();row.classList.remove('drop-hi');try{moveMessagesByDrop(JSON.parse(event.dataTransfer.getData('application/x-truemail-messages')),folder);}catch(_){}};sub.appendChild(row);});
+      const openFolder=()=>{window.setListLoading?.(false);tasksSectionOpen=false;goMail();document.querySelectorAll('.navitem').forEach(item=>item.classList.remove('active'));row.classList.add('active');currentFolderId=folder.id;currentSmartIndex=null;currentTagName=null;applyListOptions(true,mailFolderPathLabel(folder));if(scope)window.loadLocalFolderPage?.(folder.id);else window.ensureListFilled?.();};row.onclick=openFolder;row.oncontextmenu=event=>{event.preventDefault();event.stopPropagation();openPopupMenu('folder',`folder:${folder.id}`);contextFolder=folder;contextFolderOpen=openFolder;ctxfolder.dataset.system=folder.role?'true':'false';ctxfolder.querySelectorAll('[data-folder-action="rename"],[data-folder-action="delete"]').forEach(item=>item.classList.toggle('disabled',Boolean(folder.role)));const mode=folderCounterMode(folder);ctxfolder.querySelector('[data-folder-action="count-unread"]')?.classList.toggle('on',mode.includes('u'));ctxfolder.querySelector('[data-folder-action="count-total"]')?.classList.toggle('on',mode.includes('t'));posMenu(ctxfolder,event);};row.ondragover=event=>{event.preventDefault();event.dataTransfer.dropEffect='move';row.classList.add('drop-hi');};row.ondragleave=event=>{if(!row.contains(event.relatedTarget))row.classList.remove('drop-hi');};row.ondrop=event=>{event.preventDefault();row.classList.remove('drop-hi');try{moveMessagesByDrop(JSON.parse(event.dataTransfer.getData('application/x-truemail-messages')),folder);}catch(_){}};sub.appendChild(row);});
     anchor.after(sub);anchor=sub;
   });
   renderIcons(document.querySelector('.nav'));
-  if(previousFolder!==null&&coreFolders.some(folder=>folder.id===previousFolder)){
+  if(tasksSectionOpen){updateFolderRefreshButton();}
+  else if(previousFolder!==null&&coreFolders.some(folder=>folder.id===previousFolder)){
     currentFolderId=previousFolder;currentSmartIndex=null;const folder=coreFolders.find(item=>item.id===previousFolder);document.querySelector(`.folder-row[data-folder-id="${previousFolder}"]`)?.classList.add('active');applyListOptions(false,mailFolderPathLabel(folder));
   // Просмотр метки переживает перезагрузку данных: раньше любая фоновая
   // синхронизация выбрасывала из метки в первую умную папку.
@@ -1294,16 +1327,17 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
     // прокрутки.
     currentTagName=previousTag;currentFolderId=null;currentSmartIndex=null;renderTagsNav();window.resetTagPaging?.(previousTag);applyListOptions(false,previousTag);window.loadNextTagPage?.();
   }else filterSmart(previousSmart??0,false);
-  if(previousMessageId&&messages.some(message=>message.id===previousMessageId)){activeMessage=messages.find(message=>message.id===previousMessageId);window.refreshToolbarForMessage?.();document.querySelector(`.msg[data-message-id="${previousMessageId}"]`)?.classList.add('active');}else if(previousMessageId){activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();window.refreshToolbarForMessage?.();document.getElementById('tSubject').textContent='';document.getElementById('tbody').innerHTML=`<div class="mail-empty"><h2>${wizardLocale==='en'?'Select a message':'Выберите письмо'}</h2></div>`;}
+  if(tasksSectionOpen){updateFolderRefreshButton();}
+  else if(previousMessageId&&messages.some(message=>message.id===previousMessageId)){activeMessage=messages.find(message=>message.id===previousMessageId);window.refreshToolbarForMessage?.();document.querySelector(`.msg[data-message-id="${previousMessageId}"]`)?.classList.add('active');}else if(previousMessageId){activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();window.refreshToolbarForMessage?.();document.getElementById('tSubject').textContent='';document.getElementById('tbody').innerHTML=`<div class="mail-empty"><h2>${wizardLocale==='en'?'Select a message':'Выберите письмо'}</h2></div>`;}
   if(messages.length)document.querySelector('.thread .actions')?.classList.remove('hidden');
-  renderContacts(contacts);
-  renderCalendarData(calendarData);
-  renderAccountSettings(accounts,foldersByAccount,calendarData.calendars||[]);
+  if(!scope)renderCalendarData(calendarData);
+  if(!scope||scope.initial||document.querySelector('#settingsView.active'))renderAccountSettings(accounts,foldersByAccount,coreCalendarData.calendars||[]);
   if(Object.keys(uiCatalog).length)applyUiCatalog(uiCatalog);
   requestAnimationFrame(()=>{const nav=document.querySelector('.nav');if(nav)nav.scrollTop=navScroll;
     // Положение списка держим по верхнему видимому письму: вставленные сверху
     // письма сдвигают строки, и прежняя пиксельная позиция подводила курсор к
     // соседнему письму. Якоря в новом списке нет - остаются прежние пиксели.
+    if(tasksSectionOpen)return;
     setMessageScrollTop(messageView.listAnchorOffset(currentMessageRows,listAnchor.id,messageScroll,messageRowHeight));
     // Если окно было скрыто, позицию задаёт запомненное письмо, а не пиксели:
     // список пришёл из базы заново и его высота изменилась.

@@ -437,6 +437,28 @@ window.resetTagPaging=tag=>{tagPagingEpoch++;tagHasMore.delete(tag);tagCursor.de
 function isGmailFolder(folder){
   return coreAccounts.some(account=>account.id===folder?.account_id&&account.provider==='gmail');
 }
+const pendingLocalFolderPages=new Map();
+window.loadLocalFolderPage=function(folderId){
+  if(pendingLocalFolderPages.has(folderId))return pendingLocalFolderPages.get(folderId);
+  const pending=readLocalFolderPage(folderId).finally(()=>pendingLocalFolderPages.delete(folderId));
+  pendingLocalFolderPages.set(folderId,pending);
+  return pending;
+};
+async function readLocalFolderPage(folderId){
+  const epoch=mailPagingRefreshEpoch;
+  const folder=coreFolders.find(item=>item.id===folderId);
+  try{
+    const page=await window.tm.listMessagesPage(folderId,null,null,messageInitialPageSize());
+    if(epoch!==mailPagingRefreshEpoch||currentFolderId!==folderId||tasksSectionOpen)return;
+    const merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh:page.map(applyPendingSeen),pageSize:messageInitialPageSize()});
+    messages=trimMessages(merged.pinned.concat(merged.normal),page.map(message=>message.id));
+    ordinaryPageCursors.delete(folderId);
+    seedOrdinaryPageCursors(messages.filter(message=>message.folder_id===folderId));
+    folderHasMore.set(folderId,isGmailFolder(folder)||page.length>=messageInitialPageSize()||(folder?.total_count||0)>page.length);
+    applyListOptions(false);
+    ensureListFilled();
+  }catch(error){showToast(error);}
+}
 // serverBackfill разрешает догрузку старых писем с сервера. Его ставят только
 // пути, идущие от действия пользователя (прокрутка до конца, автодобор короткого
 // списка под счётчиком AUTO_FILL_LIMIT). Фоновая перезагрузка данных на сервер
@@ -449,7 +471,12 @@ async function loadNextMessagePage(serverBackfill=false){
   // добор запустится заново.
   if(document.hidden){if(autoFillStreak>0)autoFillStreak--;if(serverBackfill)autoFillUserInitiated=true;return;}
   if(currentTagName!=null){await loadNextTagPage();return;}
-  if(currentFolderId===null){if(currentSmartIndex!==null)loadSmartCoveragePage(currentSmartIndex,false,serverBackfill);return;}if(loadingMoreMessages)return;const folderIds=folderHasMore.get(currentFolderId)===false?[]:[currentFolderId];if(!folderIds.length)return;
+  if(currentFolderId===null){if(currentSmartIndex!==null)loadSmartCoveragePage(currentSmartIndex,false,serverBackfill);return;}
+  const selectedFolder=currentFolderId;
+  const initialPage=pendingLocalFolderPages.get(selectedFolder);
+  if(initialPage)await initialPage;
+  if(loadingMoreMessages||currentFolderId!==selectedFolder)return;
+  const folderIds=folderHasMore.get(currentFolderId)===false?[]:[currentFolderId];if(!folderIds.length)return;
   loadingMoreMessages=true;const currentFolder=coreFolders.find(item=>item.id===currentFolderId);setListLoading(true,currentFolder?folderTitle(currentFolder):'письма');
   const refreshEpoch=mailPagingRefreshEpoch;
   try{

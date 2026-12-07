@@ -39,6 +39,7 @@ pub struct FolderSyncCursor {
     pub highestmodseq: Option<u64>,
     pub sync_token: Option<String>,
     pub force_imap_snapshot: bool,
+    pub refresh_selected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2127,8 +2128,14 @@ async fn discover_with_auth(
     let mut flag_updates = Vec::new();
     let mut deleted_uids = Vec::new();
     let mut skipped_folders = Vec::new();
+    let selected = cursors
+        .iter()
+        .find_map(|(path, cursor)| cursor.refresh_selected.then_some(path.as_str()));
     for folder in &mut folders {
         let path = folder.remote_path.clone();
+        if selected.is_some_and(|selected| selected != path) {
+            continue;
+        }
         let folder_started = std::time::Instant::now();
         // Чтение папки помечает её курсор (uidvalidity, uidnext, highestmodseq,
         // sync_token) сразу после выбора папки. Если папку дочитать не удалось,

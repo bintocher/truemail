@@ -77,6 +77,33 @@ test('кнопка ждёт почтовый сервер, затем обнов
   assert.equal(ui.query('.msg[data-message-id="21"]'), null);
 });
 
+test('подтверждение очереди приходит сразу, разные папки можно проверить независимо', async () => {
+  const {ui, savedFolders, pages, button} = await openMail();
+  ui.bridge.answer('refresh_mail_account', true);
+  openFolder(ui, 11);
+  await button.onclick();
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+
+  openFolder(ui, 12);
+  assert.equal(button.disabled, false);
+  await button.onclick();
+  assert.deepEqual(ui.callsOf('refresh_mail_account').map(call => call.args[0].folderId), [11, 12]);
+
+  savedFolders[0] = {...savedFolders[0], unread_count: 1, total_count: 1};
+  pages.set(11, [draft]);
+  const contacts = ui.callsOf('list_contacts').length;
+  const calendars = ui.callsOf('list_calendar_data').length;
+  const otherFolders = ui.callsOf('list_folders').filter(call => call.args[0].accountId === 2).length;
+  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 11, warnings: []});
+  assert.equal(ui.query('[data-folder-id="11"] .count').textContent, '1');
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  assert.equal(ui.callsOf('list_contacts').length, contacts);
+  assert.equal(ui.callsOf('list_calendar_data').length, calendars);
+  assert.equal(ui.callsOf('list_folders').filter(call => call.args[0].accountId === 2).length, otherFolders);
+  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 12, warnings: []});
+  assert.equal(button.disabled, false);
+});
+
 test('подпапка обновляет свой ящик, а умная папка проверяет все включённые ящики', async () => {
   const {ui, button} = await openMail();
   ui.bridge.answer('refresh_mail_account', ({accountId}) => {
