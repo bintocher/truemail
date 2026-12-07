@@ -220,6 +220,35 @@ async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
     db.close().await;
 }
 
+const CACHED_JMAP_MIME: &[u8] = b"Message-ID: <shared-header@example.test>\r\n\
+Subject: Original\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=part\r\n\r\n\
+--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nCached content\r\n\
+--part\r\nContent-Type: text/plain; name=notes.txt\r\n\
+Content-Disposition: attachment; filename=notes.txt\r\n\r\nAttachment content\r\n--part--\r\n";
+
+async fn cache_jmap_test_attachment(db: &Db, message_id: i64) -> (i64, String) {
+    let reference = db.blobs.put(b"Attachment content").unwrap();
+    let id = sqlx::query_scalar(
+        "UPDATE attachments SET blob_ref=?, fetched=1 WHERE message_id=? AND filename='notes.txt' RETURNING id",
+    ).bind(&reference).bind(message_id).fetch_one(&db.write_pool).await.unwrap();
+    (id, reference)
+}
+
+async fn assert_jmap_offline_parts(db: &Db, message_id: i64, saved: &(i64, String)) {
+    let (filename, _, bytes) = db.attachment_bytes(message_id, 0).await.unwrap();
+    assert_eq!(filename, "notes.txt");
+    assert!(String::from_utf8_lossy(&bytes).contains("Attachment content"));
+    let row: (i64, String, bool) = sqlx::query_as(
+        "SELECT id, blob_ref, fetched FROM attachments WHERE message_id=? AND filename='notes.txt'",
+    )
+    .bind(message_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (saved.0, saved.1.clone(), true));
+    assert_eq!(db.blobs.get(&saved.1).unwrap(), b"Attachment content");
+}
+
 #[tokio::test]
 async fn jmap_traits_follow_the_oldest_confirmed_projection() {
     for (reconcile_folder, delete_folder) in [(false, false), (true, false), (false, true)] {
@@ -246,8 +275,12 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
             answered: false,
             draft: false,
             has_attachments: None,
-            body_fetched: true,
-            raw: b"Message-ID: <shared-header@example.test>\r\nSubject: Test\r\n\r\nBody".to_vec(),
+            body_fetched: folder == "Source",
+            raw: if folder == "Source" {
+                CACHED_JMAP_MIME.to_vec()
+            } else {
+                b"Message-ID: <shared-header@example.test>\r\nSubject: Test\r\n\r\nPreview".to_vec()
+            },
         };
         db.save_discovered_messages(
             account,
@@ -268,6 +301,7 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
         let source = id(source_folder).await.unwrap();
         let existing = id(existing_folder).await.unwrap();
         let other = id(other_folder).await.unwrap();
+        let saved_attachment = cache_jmap_test_attachment(&db, source).await;
         db.set_messages_pinned(&[source], true).await.unwrap();
         let label = db.create_label("Перенос", "#224488").await.unwrap();
         db.toggle_message_label(source, label, true).await.unwrap();
@@ -283,6 +317,11 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
 
         let desired = [mail("Existing", "same"), mail("New", "same")];
         db.save_discovered_messages(account, &desired, false)
+            .await
+            .unwrap();
+        let old_raw: String = sqlx::query_scalar("SELECT raw_blob_ref FROM messages WHERE id=?")
+            .bind(existing)
+            .fetch_one(&db.pool)
             .await
             .unwrap();
         if delete_folder {
@@ -312,14 +351,13 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
         }
         let new = id(new_folder).await.unwrap();
         assert!(db.get_message_for_display(source).await.is_err());
-        assert!(
-            db.get_message_for_display(existing)
-                .await
-                .unwrap()
-                .meta
-                .pinned_at
-                .is_some()
-        );
+        let restored = db.get_message_for_display(existing).await.unwrap();
+        assert!(restored.meta.pinned_at.is_some());
+        assert!(restored.body_fetched);
+        assert!(restored.body_text.unwrap().contains("Cached content"));
+        assert!(restored.meta.has_attachments);
+        assert_jmap_offline_parts(&db, existing, &saved_attachment).await;
+        assert!(!db.blobs.exists(&old_raw));
         assert_eq!(db.message_label_ids(existing).await.unwrap(), [label]);
         assert_eq!(
             db.get_message_task(existing).await.unwrap().unwrap().due_at,
@@ -457,12 +495,19 @@ async fn deleted_jmap_messages_do_not_transfer_traits_by_rfc_message_id() {
 
 #[tokio::test]
 async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
+    #[derive(Clone, Copy)]
     enum Target {
         Unloaded,
-        AlreadyLoaded,
+        MetadataOnly,
+        Full,
         Missing,
     }
-    for mode in [Target::Unloaded, Target::AlreadyLoaded, Target::Missing] {
+    for mode in [
+        Target::Unloaded,
+        Target::MetadataOnly,
+        Target::Full,
+        Target::Missing,
+    ] {
         let db = open_test_db("acknowledged-jmap-move").await;
         let account = seed_account(&db, "move-ack@example.test").await;
         sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
@@ -472,8 +517,6 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
             .unwrap();
         let source_folder = seed_folder(&db, account, "Source", None).await;
         let target_folder = seed_folder(&db, account, "Target", None).await;
-        let raw =
-            b"Message-ID: <same-header@example.test>\r\nSubject: Original\r\n\r\nCached content";
         let mail = |folder: &str, remote: &str, uid, raw: &[u8]| DiscoveredMessage {
             received_at_ms: None,
             folder_path: folder.into(),
@@ -490,15 +533,16 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
             raw: raw.to_vec(),
         };
         db.save_discovered_messages(account, &[
-            mail("Source", "our-email", 7, raw),
+            mail("Source", "our-email", 7, CACHED_JMAP_MIME),
             mail("Target", "unrelated-email", 7,
-                b"Message-ID: <same-header@example.test>\r\nSubject: Unrelated\r\n\r\nDifferent body"),
+                b"Message-ID: <shared-header@example.test>\r\nSubject: Unrelated\r\n\r\nDifferent body"),
         ], false).await.unwrap();
         let source: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
             .bind(source_folder)
             .fetch_one(&db.pool)
             .await
             .unwrap();
+        let saved_attachment = cache_jmap_test_attachment(&db, source).await;
         let unrelated: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
             .bind(target_folder)
             .fetch_one(&db.pool)
@@ -534,24 +578,33 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
             .find(|operation| operation.id == id)
             .unwrap();
 
-        let (expected_id, expected_folder) = match mode {
-            Target::Unloaded => (source, target_folder),
-            Target::AlreadyLoaded => {
-                db.save_discovered_messages(account, &[mail("Target", "our-email", 8, raw)], false)
+        let (expected_id, expected_folder, old_target_raw) = match mode {
+            Target::Unloaded => (source, target_folder, None),
+            Target::MetadataOnly | Target::Full => {
+                let full = matches!(mode, Target::Full);
+                let raw: &[u8] = if full {
+                    b"Message-ID: <shared-header@example.test>\r\nSubject: Original\r\n\r\nExisting full content"
+                } else {
+                    b"Message-ID: <shared-header@example.test>\r\nSubject: Original\r\n\r\nMetadata preview"
+                };
+                let mut target = mail("Target", "our-email", 8, raw);
+                target.body_fetched = full;
+                target.seen = false;
+                db.save_discovered_messages(account, &[target], false)
                     .await
                     .unwrap();
-                let destination = sqlx::query_scalar(
-                    "SELECT id FROM messages WHERE folder_id=? AND remote_id='our-email'",
+                let (destination, reference): (i64, String) = sqlx::query_as(
+                    "SELECT id, raw_blob_ref FROM messages WHERE folder_id=? AND remote_id='our-email'",
                 )
                 .bind(target_folder)
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
-                (destination, target_folder)
+                (destination, target_folder, Some(reference))
             }
             Target::Missing => {
                 db.delete_folder_local(target_folder).await.unwrap();
-                (source, source_folder)
+                (source, source_folder, None)
             }
         };
         db.complete_outbox_operation(&operation).await.unwrap();
@@ -566,7 +619,25 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
         let moved = db.get_message_for_display(expected_id).await.unwrap();
         assert_eq!(moved.meta.folder_id, expected_folder);
         assert!(moved.meta.pinned_at.is_some());
-        assert!(moved.body_text.unwrap().contains("Cached content"));
+        assert!(moved.body_fetched);
+        assert_eq!(moved.meta.flags.seen, old_target_raw.is_none());
+        let raw: String = sqlx::query_scalar("SELECT raw_blob_ref FROM messages WHERE id=?")
+            .bind(expected_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        if matches!(mode, Target::Full) {
+            assert!(moved.body_text.unwrap().contains("Existing full content"));
+            assert!(moved.attachments.is_empty());
+            assert_eq!(Some(raw), old_target_raw);
+        } else {
+            assert!(moved.body_text.unwrap().contains("Cached content"));
+            assert_jmap_offline_parts(&db, expected_id, &saved_attachment).await;
+            if let Some(old_target_raw) = old_target_raw {
+                assert_ne!(raw, old_target_raw);
+                assert!(!db.blobs.exists(&old_target_raw));
+            }
+        }
         assert_eq!(db.message_label_ids(expected_id).await.unwrap(), [label]);
         assert_eq!(
             db.get_message_task(expected_id)

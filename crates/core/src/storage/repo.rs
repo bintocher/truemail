@@ -2013,7 +2013,8 @@ impl Db {
                 } else {
                     TraitDestination::RfcMessageId(None)
                 };
-                preserve_message_traits_to(&mut tx, id, &limits, destination).await?;
+                blob_refs
+                    .extend(preserve_message_traits_to(&mut tx, id, &limits, destination).await?);
                 sqlx::query("DELETE FROM messages WHERE id=?")
                     .bind(id)
                     .execute(&mut *tx)
@@ -5921,6 +5922,7 @@ impl Db {
         } else {
             Vec::new()
         };
+        let mut replaced = Vec::new();
         let mut tx = self.begin_write().await?;
         if matches!(operation.op_kind.as_str(), "move" | "delete")
             && let Some(message_id) = operation.message_id
@@ -5935,7 +5937,7 @@ impl Db {
                 .await?;
             if jmap_move {
                 if let Some(payload) = &payload {
-                    complete_jmap_move(
+                    replaced = complete_jmap_move(
                         &mut tx,
                         operation.account_id,
                         message_id,
@@ -5981,6 +5983,7 @@ impl Db {
         for reference in released {
             let _ = self.blobs.remove(&reference);
         }
+        self.release_mail_blobs(replaced).await;
         Ok(())
     }
 
@@ -9102,6 +9105,7 @@ async fn preserve_message_traits(
         TraitDestination::RfcMessageId(target_folder),
     )
     .await
+    .map(|_| ())
 }
 
 /// У проекций JMAP один серверный ID. Берём самую раннюю из тех, что
@@ -9136,13 +9140,13 @@ async fn complete_jmap_move(
     message_id: i64,
     payload: &serde_json::Value,
     limits: &LimitSet,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let (Some(remote_id), Some(source_path), Some(target_path)) = (
         payload["remote_id"].as_str(),
         payload["folder_path"].as_str(),
         payload["target_folder_path"].as_str(),
     ) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let current: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT m.folder_id, target.id, m.uid FROM messages m
@@ -9158,17 +9162,17 @@ async fn complete_jmap_move(
     .fetch_optional(&mut **tx)
     .await?;
     let Some((source_folder, target_folder, uid)) = current else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if source_folder == target_folder {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let exact: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM messages WHERE account_id=? AND folder_id=? AND remote_id=? ORDER BY id LIMIT 1",
     )
     .bind(account_id).bind(target_folder).bind(remote_id).fetch_optional(&mut **tx).await?;
     if let Some(target_id) = exact {
-        preserve_message_traits_to(
+        let replaced = preserve_message_traits_to(
             tx,
             message_id,
             limits,
@@ -9179,6 +9183,7 @@ async fn complete_jmap_move(
             .bind(message_id)
             .execute(&mut **tx)
             .await?;
+        return Ok(replaced);
     } else {
         let occupied: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id=? AND uid=?)")
@@ -9198,7 +9203,7 @@ async fn complete_jmap_move(
             .execute(&mut **tx)
             .await?;
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 async fn preserve_message_traits_to(
@@ -9206,13 +9211,13 @@ async fn preserve_message_traits_to(
     message_id: i64,
     limits: &LimitSet,
     destination: TraitDestination,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let (target_folder, confirmed_target) = match destination {
         TraitDestination::RfcMessageId(folder) => (folder, None),
         TraitDestination::JmapProjection(Some(id)) => (None, Some(id)),
         // JMAP различает письма по серверному ID. При подтверждённом
         // удалении чужое письмо с таким же Message-ID не получает приметы.
-        TraitDestination::JmapProjection(None) => return Ok(()),
+        TraitDestination::JmapProjection(None) => return Ok(Vec::new()),
     };
     #[derive(sqlx::FromRow)]
     struct Source {
@@ -9233,7 +9238,9 @@ async fn preserve_message_traits_to(
     .bind(confirmed_target.is_some())
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(source) = source else { return Ok(()) };
+    let Some(source) = source else {
+        return Ok(Vec::new());
+    };
     let target = match confirmed_target {
         Some(target) => Some(target),
         None => {
@@ -9252,7 +9259,7 @@ async fn preserve_message_traits_to(
             match candidates.as_slice() {
                 [target] => Some(*target),
                 [] => None,
-                _ => return Ok(()),
+                _ => return Ok(Vec::new()),
             }
         }
     };
@@ -9277,7 +9284,11 @@ async fn preserve_message_traits_to(
         .await?,
         saved_at: None,
     };
+    let mut replaced = Vec::new();
     if let Some(target_id) = target {
+        if confirmed_target.is_some() {
+            replaced = transfer_cached_jmap_body(tx, message_id, target_id).await?;
+        }
         if traits.pinned_at.is_some() {
             // Строку источника удалит вызывающая операция. Освобождаем её место в лимите.
             sqlx::query("UPDATE messages SET pinned_at=NULL WHERE id=?")
@@ -9289,7 +9300,47 @@ async fn preserve_message_traits_to(
     } else if let Some(message_id) = source.rfc822_message_id.as_deref() {
         store_transferred_message_traits(tx, source.account_id, message_id, traits).await?;
     }
-    Ok(())
+    Ok(replaced)
+}
+
+/// Подтверждённая проекция JMAP может содержать только заголовки. Исходная
+/// строка будет удалена этой транзакцией: передаём ссылки раньше удаления.
+async fn transfer_cached_jmap_body(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source_id: i64,
+    target_id: i64,
+) -> Result<Vec<String>> {
+    let refs: Option<(String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT source.raw_blob_ref, source.has_attachments, target.raw_blob_ref
+         FROM messages source JOIN messages target ON target.account_id=source.account_id
+             AND target.remote_id=source.remote_id
+         WHERE source.id=? AND target.id=? AND source.body_fetched=1
+           AND source.raw_blob_ref IS NOT NULL AND target.body_fetched=0",
+    )
+    .bind(source_id)
+    .bind(target_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((raw, has_attachments, old_raw)) = refs else {
+        return Ok(Vec::new());
+    };
+    sqlx::query("UPDATE messages SET raw_blob_ref=?, body_fetched=1, has_attachments=? WHERE id=?")
+        .bind(raw)
+        .bind(has_attachments)
+        .bind(target_id)
+        .execute(&mut **tx)
+        .await?;
+    let old_parts: Vec<Option<String>> =
+        sqlx::query_scalar("DELETE FROM attachments WHERE message_id=? RETURNING blob_ref")
+            .bind(target_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    sqlx::query("UPDATE attachments SET message_id=? WHERE message_id=?")
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(old_parts.into_iter().flatten().chain(old_raw).collect())
 }
 
 /// Вернуть закрепление письму, не выходя за предел закреплений ящика: перенос
@@ -10282,7 +10333,7 @@ async fn remove_discovered_folder(
     limits: &LimitSet,
     active_jmap_paths: Option<&std::collections::HashSet<&str>>,
 ) -> Result<Vec<String>> {
-    let references = sqlx::query_scalar(
+    let mut references = sqlx::query_scalar(
         "SELECT raw_blob_ref FROM messages WHERE folder_id=? AND raw_blob_ref IS NOT NULL
          UNION SELECT a.blob_ref FROM attachments a JOIN messages m ON m.id=a.message_id
             WHERE m.folder_id=? AND a.blob_ref IS NOT NULL",
@@ -10307,7 +10358,7 @@ async fn remove_discovered_folder(
         } else {
             TraitDestination::RfcMessageId(None)
         };
-        preserve_message_traits_to(tx, message_id, limits, destination).await?;
+        references.extend(preserve_message_traits_to(tx, message_id, limits, destination).await?);
     }
     sqlx::query("DELETE FROM folders WHERE id=?")
         .bind(folder_id)
