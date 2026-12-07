@@ -221,6 +221,8 @@ async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
 }
 
 const CACHED_JMAP_MIME: &[u8] = b"Message-ID: <shared-header@example.test>\r\n\
+Auto-Submitted: auto-replied\r\nPrecedence: bulk\r\nReturn-Path: <>\r\n\
+X-Auto-Response-Suppress: All\r\nReply-To: saved@example.test\r\n\
 Subject: Original\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=part\r\n\r\n\
 --part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nCached content\r\n\
 --part\r\nContent-Type: text/plain; name=notes.txt\r\n\
@@ -247,6 +249,25 @@ async fn assert_jmap_offline_parts(db: &Db, message_id: i64, saved: &(i64, Strin
     .unwrap();
     assert_eq!(row, (saved.0, saved.1.clone(), true));
     assert_eq!(db.blobs.get(&saved.1).unwrap(), b"Attachment content");
+    let indexed: String = sqlx::query_scalar("SELECT body FROM messages_fts WHERE rowid=?")
+        .bind(message_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(indexed.contains("Cached content"));
+    let headers: (bool, String, String, bool, String, String) = sqlx::query_as(
+        "SELECT silence_headers_known,auto_submitted,precedence,return_path_empty,
+                auto_response_suppress,reply_to_addrs FROM messages WHERE id=?",
+    )
+    .bind(message_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(headers.0 && headers.3);
+    assert_eq!(headers.1, "auto-replied");
+    assert_eq!(headers.2, "bulk");
+    assert!(headers.4.eq_ignore_ascii_case("all"));
+    assert!(headers.5.contains("saved@example.test"));
 }
 
 #[tokio::test]
@@ -570,13 +591,15 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
             .execute(&db.write_pool)
             .await
             .unwrap();
-        let operation = db
-            .claim_outbox_operations(account, 10)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|operation| operation.id == id)
-            .unwrap();
+        let mut operation = None;
+        for claimed in db.claim_outbox_operations(account, 10).await.unwrap() {
+            if claimed.id == id {
+                operation = Some(claimed);
+            } else {
+                db.complete_outbox_operation(&claimed).await.unwrap();
+            }
+        }
+        let operation = operation.unwrap();
 
         let (expected_id, expected_folder, old_target_raw) = match mode {
             Target::Unloaded => (source, target_folder, None),
@@ -672,6 +695,208 @@ async fn acknowledged_jmap_move_keeps_mime_and_traits_on_the_exact_email() {
         assert!(!pending);
         db.close().await;
     }
+}
+
+#[tokio::test]
+async fn acknowledged_jmap_move_rebinds_retrying_flags_and_preserves_local_state() {
+    let db = open_test_db("acknowledged-jmap-move-flags").await;
+    let account = seed_account(&db, "move-flags@example.test").await;
+    sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+        .bind(account)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let source_folder = seed_folder(&db, account, "Source", None).await;
+    let target_folder = seed_folder(&db, account, "Target", None).await;
+    let mail = |folder: &str, uid| DiscoveredMessage {
+        received_at_ms: None,
+        folder_path: folder.into(),
+        uid,
+        uidvalidity: None,
+        remote_id: Some("immutable-id".into()),
+        size: None,
+        seen: false,
+        flagged: false,
+        answered: false,
+        draft: false,
+        raw: CACHED_JMAP_MIME.to_vec(),
+        body_fetched: true,
+        has_attachments: None,
+    };
+    db.save_discovered_messages(account, &[mail("Source", 7), mail("Target", 8)], false)
+        .await
+        .unwrap();
+    let id = |folder| {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
+            .bind(folder)
+            .fetch_one(&db.pool)
+    };
+    let source = id(source_folder).await.unwrap();
+    let target = id(target_folder).await.unwrap();
+    let queued = db
+        .queue_message_move(&[source], target_folder)
+        .await
+        .unwrap();
+    let move_id = queued.operation_ids[0];
+    sqlx::query("UPDATE outbox_ops SET next_attempt_at=datetime('now') WHERE id=?")
+        .bind(move_id)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let operation = db
+        .claim_outbox_operations(account, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    db.mark_seen(source, true).await.unwrap();
+    db.mark_flagged(source, true).await.unwrap();
+    let flag: i64 =
+        sqlx::query_scalar("SELECT id FROM outbox_ops WHERE message_id=? AND op_kind='flag'")
+            .bind(source)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    db.fail_outbox_operation(flag, "Временный отказ")
+        .await
+        .unwrap();
+    db.complete_outbox_operation(&operation).await.unwrap();
+    let pending: (i64, i64, String, i64, String) = sqlx::query_as(
+        "SELECT id,message_id,status,attempts,payload FROM outbox_ops WHERE account_id=?",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (pending.0, pending.1, pending.2.as_str(), pending.3),
+        (flag, target, "retry", 1)
+    );
+    let payload: serde_json::Value = serde_json::from_str(&pending.4).unwrap();
+    assert_eq!(payload["message_id"], target);
+    assert_eq!(payload["folder_path"], "Target");
+    assert_eq!(payload["remote_id"], "immutable-id");
+    assert_eq!(payload["uid"], 8);
+    assert_eq!(payload["seen"], true);
+    assert_eq!(payload["flagged"], true);
+    let pending_move: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE id=?)")
+            .bind(move_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!pending_move);
+    assert!(db.get_message_for_display(source).await.is_err());
+    let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
+    assert!(flags.seen && flags.flagged);
+
+    // Устаревший ответ сервера приходит раньше повтора пользовательских пометок.
+    db.save_discovered_messages(account, &[mail("Target", 8)], false)
+        .await
+        .unwrap();
+    let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
+    assert!(flags.seen && flags.flagged);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_account() {
+    let db = open_test_db("deleted-jmap-folder-deferred-traits").await;
+    let account = seed_account(&db, "folder-delete@example.test").await;
+    let other_account = seed_account(&db, "other-folder-delete@example.test").await;
+    sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id IN (?, ?)")
+        .bind(account)
+        .bind(other_account)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let source_folder = seed_folder(&db, account, "Source", None).await;
+    let existing_folder = seed_folder(&db, account, "Existing", None).await;
+    let other_folder = seed_folder(&db, other_account, "Other", None).await;
+    let mail = |folder: &str, remote: &str, uid| DiscoveredMessage {
+        received_at_ms: None,
+        folder_path: folder.into(),
+        uid,
+        uidvalidity: None,
+        remote_id: Some(remote.into()),
+        size: None,
+        seen: false,
+        flagged: false,
+        answered: false,
+        draft: false,
+        raw: CACHED_JMAP_MIME.to_vec(),
+        body_fetched: true,
+        has_attachments: None,
+    };
+    db.save_discovered_messages(
+        account,
+        &[mail("Source", "exact", 7), mail("Existing", "other-id", 7)],
+        false,
+    )
+    .await
+    .unwrap();
+    let id = |folder| {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
+            .bind(folder)
+            .fetch_one(&db.pool)
+    };
+    let source = id(source_folder).await.unwrap();
+    let unrelated = id(existing_folder).await.unwrap();
+    let label = db.create_label("Важно", "#224488").await.unwrap();
+    db.set_messages_pinned(&[source], true).await.unwrap();
+    db.toggle_message_label(source, label, true).await.unwrap();
+    let task = db
+        .save_message_task(&MessageTaskInput {
+            message_id: source,
+            start_at: None,
+            due_at: Some("2030-01-01T10:00:00Z".into()),
+            reminder_at: None,
+        })
+        .await
+        .unwrap();
+    db.delete_folder_local(source_folder).await.unwrap();
+    assert!(db.get_message_for_display(source).await.is_err());
+
+    db.save_discovered_messages(other_account, &[mail("Other", "exact", 7)], false)
+        .await
+        .unwrap();
+    let foreign = id(other_folder).await.unwrap();
+    let target_folder = seed_folder(&db, account, "Target", None).await;
+    db.save_discovered_messages(account, &[mail("Target", "exact", 7)], false)
+        .await
+        .unwrap();
+    let target = id(target_folder).await.unwrap();
+    assert!(
+        db.get_message_for_display(target)
+            .await
+            .unwrap()
+            .meta
+            .pinned_at
+            .is_some()
+    );
+    assert_eq!(db.message_label_ids(target).await.unwrap(), [label]);
+    assert_eq!(
+        db.get_message_task(target).await.unwrap().unwrap().due_at,
+        task.due_at
+    );
+
+    let another_folder = seed_folder(&db, account, "Another", None).await;
+    db.save_discovered_messages(account, &[mail("Another", "exact", 7)], false)
+        .await
+        .unwrap();
+    let another = id(another_folder).await.unwrap();
+    for id in [unrelated, foreign, another] {
+        assert!(
+            db.get_message_for_display(id)
+                .await
+                .unwrap()
+                .meta
+                .pinned_at
+                .is_none()
+        );
+        assert!(db.message_label_ids(id).await.unwrap().is_empty());
+        assert!(db.get_message_task(id).await.unwrap().is_none());
+    }
+    db.close().await;
 }
 
 #[tokio::test]

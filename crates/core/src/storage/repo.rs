@@ -1329,6 +1329,7 @@ impl Db {
             folder_id,
             &self.limit_set(),
             jmap_account.map(|_| &paths),
+            jmap_account.is_some(),
         )
         .await?;
         tx.commit().await?;
@@ -1732,7 +1733,8 @@ impl Db {
         let mut references = Vec::new();
         for id in &stale_ids {
             references.extend(
-                remove_discovered_folder(&mut tx, *id, &limits, is_jmap.then_some(&active)).await?,
+                remove_discovered_folder(&mut tx, *id, &limits, is_jmap.then_some(&active), false)
+                    .await?,
             );
         }
         tx.commit().await?;
@@ -2911,6 +2913,12 @@ impl Db {
         // Снимок пределов берётся до цикла: клонировать его на каждое
         // письмо незачем, значение за один проход не меняется.
         let limits = self.limit_set();
+        let is_jmap: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND backend_kind='jmap')",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
         use mail_parser::{MessageParser, MimeHeaders};
         use std::collections::HashSet;
         let mut rows = Vec::new();
@@ -3216,7 +3224,10 @@ impl Db {
                         from_addr=excluded.from_addr, to_addrs=excluded.to_addrs, cc_addrs=excluded.cc_addrs,
                         subject=excluded.subject, preview=excluded.preview, date=excluded.date, size=excluded.size,
                         received_at_ms=coalesce(excluded.received_at_ms,messages.received_at_ms),
-                        seen=excluded.seen,
+                        seen=CASE WHEN ? AND EXISTS(
+                            SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
+                             AND o.op_kind='flag' AND o.status IN ", unfinished_flag_op_sql!(),
+                        ") THEN messages.seen ELSE excluded.seen END,
                         flagged=CASE WHEN EXISTS(
                             SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
                              AND o.op_kind='flag' AND o.status IN ",
@@ -3259,6 +3270,7 @@ impl Db {
                 .bind(uidvalidity)
                 .bind(local_id)
                 .bind(source.received_at_ms)
+                .bind(is_jmap)
                 .execute(&mut *tx).await?;
                 active_refs.insert(effective_ref.clone());
                 if preserve_full_body {
@@ -3271,11 +3283,17 @@ impl Db {
                     stale_refs.push(reference);
                 }
                 let message_row_id = local_id;
-                if let Some(fixed_id) = message_id.as_deref() {
+                let mut restored_exact = false;
+                if is_jmap && let Some(remote_id) = source.remote_id.as_deref() {
+                    restored_exact = restore_transferred_message_traits(
+                        &mut tx, account_id, TraitIdentity::JmapRemoteId(remote_id), message_row_id, &limits,
+                    ).await?;
+                }
+                if !restored_exact && let Some(fixed_id) = message_id.as_deref() {
                     restore_transferred_message_traits(
                         &mut tx,
                         account_id,
-                        fixed_id,
+                        TraitIdentity::RfcMessageId(fixed_id),
                         message_row_id,
                         &limits,
                     )
@@ -4306,7 +4324,7 @@ impl Db {
         // запись без срока годности лежала бы вечно и однажды досталась бы
         // письму с тем же заголовком.
         sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM storage_meta WHERE key LIKE 'message_traits:%'
+            "DELETE FROM storage_meta WHERE (key LIKE 'message_traits:%' OR key LIKE 'jmap_message_traits:%')
                AND COALESCE(json_extract(value,'$.saved_at'),'9999-12-31 23:59:59')
                    < datetime('now','-{} days')",
             self.limit(LIMIT_MESSAGE_TRAITS_DAYS)
@@ -8961,14 +8979,24 @@ struct TransferredMessageTraits {
 // Сколько отложенные приметы ждут возвращения письма - настройка
 // LIMIT_MESSAGE_TRAITS_DAYS (crates/core/src/model/limits.rs).
 
-fn transferred_traits_key(account_id: i64, fixed_id: &str) -> String {
+#[derive(Clone, Copy)]
+enum TraitIdentity<'a> {
+    RfcMessageId(&'a str),
+    JmapRemoteId(&'a str),
+}
+
+fn transferred_traits_key(account_id: i64, identity: TraitIdentity<'_>) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(fixed_id.as_bytes());
+    let (prefix, id) = match identity {
+        TraitIdentity::RfcMessageId(id) => ("message_traits", id),
+        TraitIdentity::JmapRemoteId(id) => ("jmap_message_traits", id),
+    };
+    let digest = Sha256::digest(id.as_bytes());
     let suffix = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("message_traits:{account_id}:{suffix}")
+    format!("{prefix}:{account_id}:{suffix}")
 }
 
 /// Отложить дело и закрепление письма, чья прежняя строка удалена, а
@@ -8977,10 +9005,10 @@ fn transferred_traits_key(account_id: i64, fixed_id: &str) -> String {
 async fn store_transferred_message_traits(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     account_id: i64,
-    fixed_id: &str,
+    identity: TraitIdentity<'_>,
     mut traits: TransferredMessageTraits,
 ) -> Result<()> {
-    let key = transferred_traits_key(account_id, fixed_id);
+    let key = transferred_traits_key(account_id, identity);
     traits.saved_at = Some(chrono::Utc::now().format(TASK_TIME_FORMAT).to_string());
     let value = serde_json::to_string(&traits)?;
     sqlx::query(
@@ -9130,6 +9158,7 @@ async fn confirmed_jmap_projection(
 enum TraitDestination {
     RfcMessageId(Option<i64>),
     JmapProjection(Option<i64>),
+    DeferredJmapProjection,
 }
 
 /// Сервер подтвердил смену папок для конкретного JMAP Email. Если локальная
@@ -9172,18 +9201,27 @@ async fn complete_jmap_move(
     )
     .bind(account_id).bind(target_folder).bind(remote_id).fetch_optional(&mut **tx).await?;
     if let Some(target_id) = exact {
-        let replaced = preserve_message_traits_to(
-            tx,
-            message_id,
-            limits,
-            TraitDestination::JmapProjection(Some(target_id)),
+        let mut released: Vec<String> = sqlx::query_scalar(
+            "SELECT raw_blob_ref FROM messages WHERE id=?1 AND raw_blob_ref IS NOT NULL
+             UNION SELECT blob_ref FROM attachments WHERE message_id=?1 AND blob_ref IS NOT NULL",
         )
+        .bind(message_id)
+        .fetch_all(&mut **tx)
         .await?;
+        released.extend(
+            preserve_message_traits_to(
+                tx,
+                message_id,
+                limits,
+                TraitDestination::JmapProjection(Some(target_id)),
+            )
+            .await?,
+        );
         sqlx::query("DELETE FROM messages WHERE id=?")
             .bind(message_id)
             .execute(&mut **tx)
             .await?;
-        return Ok(replaced);
+        return Ok(released);
     } else {
         let occupied: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id=? AND uid=?)")
@@ -9212,17 +9250,19 @@ async fn preserve_message_traits_to(
     limits: &LimitSet,
     destination: TraitDestination,
 ) -> Result<Vec<String>> {
-    let (target_folder, confirmed_target) = match destination {
-        TraitDestination::RfcMessageId(folder) => (folder, None),
-        TraitDestination::JmapProjection(Some(id)) => (None, Some(id)),
+    let (target_folder, confirmed_target, defer_jmap) = match destination {
+        TraitDestination::RfcMessageId(folder) => (folder, None, false),
+        TraitDestination::JmapProjection(Some(id)) => (None, Some(id), false),
         // JMAP различает письма по серверному ID. При подтверждённом
         // удалении чужое письмо с таким же Message-ID не получает приметы.
         TraitDestination::JmapProjection(None) => return Ok(Vec::new()),
+        TraitDestination::DeferredJmapProjection => (None, None, true),
     };
     #[derive(sqlx::FromRow)]
     struct Source {
         account_id: i64,
         rfc822_message_id: Option<String>,
+        remote_id: Option<String>,
         pinned_at: Option<String>,
         snoozed_until: Option<String>,
         closed_by_stage: Option<String>,
@@ -9230,12 +9270,12 @@ async fn preserve_message_traits_to(
         backfilled: bool,
     }
     let source: Option<Source> = sqlx::query_as(
-        "SELECT account_id,rfc822_message_id,pinned_at,snoozed_until,closed_by_stage,
+        "SELECT account_id,rfc822_message_id,remote_id,pinned_at,snoozed_until,closed_by_stage,
                 coalesce(processing_origin_id,id) AS processing_origin_id,backfilled
          FROM messages WHERE id=? AND (rfc822_message_id IS NOT NULL OR ?)",
     )
     .bind(message_id)
-    .bind(confirmed_target.is_some())
+    .bind(confirmed_target.is_some() || defer_jmap)
     .fetch_optional(&mut **tx)
     .await?;
     let Some(source) = source else {
@@ -9243,6 +9283,7 @@ async fn preserve_message_traits_to(
     };
     let target = match confirmed_target {
         Some(target) => Some(target),
+        None if defer_jmap => None,
         None => {
             let candidates: Vec<i64> = sqlx::query_scalar(
                 "SELECT id FROM messages WHERE account_id=? AND rfc822_message_id=? AND id<>?
@@ -9288,6 +9329,7 @@ async fn preserve_message_traits_to(
     if let Some(target_id) = target {
         if confirmed_target.is_some() {
             replaced = transfer_cached_jmap_body(tx, message_id, target_id).await?;
+            transfer_pending_jmap_flags(tx, message_id, target_id).await?;
         }
         if traits.pinned_at.is_some() {
             // Строку источника удалит вызывающая операция. Освобождаем её место в лимите.
@@ -9297,10 +9339,63 @@ async fn preserve_message_traits_to(
                 .await?;
         }
         apply_transferred_message_traits(tx, target_id, traits, limits).await?;
-    } else if let Some(message_id) = source.rfc822_message_id.as_deref() {
-        store_transferred_message_traits(tx, source.account_id, message_id, traits).await?;
+    } else {
+        let identity = if defer_jmap {
+            source.remote_id.as_deref().map(TraitIdentity::JmapRemoteId)
+        } else {
+            source
+                .rfc822_message_id
+                .as_deref()
+                .map(TraitIdentity::RfcMessageId)
+        };
+        if let Some(identity) = identity {
+            store_transferred_message_traits(tx, source.account_id, identity, traits).await?;
+        }
     }
     Ok(replaced)
+}
+
+/// Пометки JMAP относятся к серверному Email и сохраняются при смене его
+/// проекции. Перенос или удаление папки остаются операциями над самой папкой.
+async fn transfer_pending_jmap_flags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source_id: i64,
+    target_id: i64,
+) -> Result<()> {
+    let updated = sqlx::query(concat!(
+        "UPDATE outbox_ops AS op SET message_id=target.id,
+            payload=json_set(op.payload,'$.message_id',target.id,'$.remote_id',target.remote_id,
+                             '$.folder_path',folder.remote_path,'$.uid',target.uid)
+         FROM messages target JOIN folders folder ON folder.id=target.folder_id
+         WHERE target.id=? AND op.message_id=? AND op.account_id=target.account_id
+           AND op.op_kind='flag' AND op.status IN ",
+        unfinished_flag_op_sql!(),
+        " AND coalesce(json_extract(op.payload,'$.remote_id'),target.remote_id)=target.remote_id",
+    ))
+    .bind(target_id)
+    .bind(source_id)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 0 {
+        let flags: (Option<bool>, Option<bool>) = sqlx::query_as(concat!(
+            "SELECT json_extract(payload,'$.seen'),json_extract(payload,'$.flagged')
+             FROM outbox_ops WHERE message_id=? AND op_kind='flag' AND status IN ",
+            unfinished_flag_op_sql!(),
+            " ORDER BY id DESC LIMIT 1",
+        ))
+        .bind(target_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE messages SET seen=coalesce(?,seen), flagged=coalesce(?,flagged) WHERE id=?",
+        )
+        .bind(flags.0)
+        .bind(flags.1)
+        .bind(target_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Подтверждённая проекция JMAP может содержать только заголовки. Исходная
@@ -9310,8 +9405,8 @@ async fn transfer_cached_jmap_body(
     source_id: i64,
     target_id: i64,
 ) -> Result<Vec<String>> {
-    let refs: Option<(String, bool, Option<String>)> = sqlx::query_as(
-        "SELECT source.raw_blob_ref, source.has_attachments, target.raw_blob_ref
+    let replaced: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT target.raw_blob_ref
          FROM messages source JOIN messages target ON target.account_id=source.account_id
              AND target.remote_id=source.remote_id
          WHERE source.id=? AND target.id=? AND source.body_fetched=1
@@ -9321,15 +9416,24 @@ async fn transfer_cached_jmap_body(
     .bind(target_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((raw, has_attachments, old_raw)) = refs else {
+    let Some(old_raw) = replaced else {
         return Ok(Vec::new());
     };
-    sqlx::query("UPDATE messages SET raw_blob_ref=?, body_fetched=1, has_attachments=? WHERE id=?")
-        .bind(raw)
-        .bind(has_attachments)
+    sqlx::query(
+        "UPDATE messages SET (raw_blob_ref, body_fetched, has_attachments,
+              is_newsletter, auto_submitted, precedence, return_path_empty, auto_response_suppress,
+              reply_to_addrs, silence_headers_known) =
+            (SELECT raw_blob_ref, body_fetched, has_attachments,
+                    is_newsletter, auto_submitted, precedence, return_path_empty, auto_response_suppress,
+                    reply_to_addrs, silence_headers_known FROM messages WHERE id=?)
+         WHERE id=?",
+    )
+        .bind(source_id)
         .bind(target_id)
         .execute(&mut **tx)
         .await?;
+    sqlx::query("UPDATE messages_fts SET body=coalesce((SELECT body FROM messages_fts WHERE rowid=?),body) WHERE rowid=?")
+        .bind(source_id).bind(target_id).execute(&mut **tx).await?;
     let old_parts: Vec<Option<String>> =
         sqlx::query_scalar("DELETE FROM attachments WHERE message_id=? RETURNING blob_ref")
             .bind(target_id)
@@ -9376,17 +9480,17 @@ async fn set_pinned_within_limit(
 async fn restore_transferred_message_traits(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     account_id: i64,
-    fixed_id: &str,
+    identity: TraitIdentity<'_>,
     message_id: i64,
     limits: &LimitSet,
-) -> Result<()> {
-    let key = transferred_traits_key(account_id, fixed_id);
+) -> Result<bool> {
+    let key = transferred_traits_key(account_id, identity);
     let value: Option<(String,)> = sqlx::query_as("SELECT value FROM storage_meta WHERE key=?")
         .bind(&key)
         .fetch_optional(&mut **tx)
         .await?;
     let Some((value,)) = value else {
-        return Ok(());
+        return Ok(false);
     };
     let traits: TransferredMessageTraits = serde_json::from_str(&value)?;
     // Письмо, не вернувшееся за месяц, скорее всего не вернётся вовсе, а
@@ -9401,18 +9505,20 @@ async fn restore_transferred_message_traits(
                 > chrono::Duration::days(limits.get(LIMIT_MESSAGE_TRAITS_DAYS))
         });
     if !expired {
-        let copies: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM messages WHERE account_id=? AND rfc822_message_id=?
-             AND (? IS NULL OR folder_id=?) LIMIT 2",
-        )
-        .bind(account_id)
-        .bind(fixed_id)
-        .bind(traits.target_folder)
-        .bind(traits.target_folder)
-        .fetch_all(&mut **tx)
-        .await?;
-        if copies.as_slice() != [message_id] {
-            return Ok(());
+        if let TraitIdentity::RfcMessageId(fixed_id) = identity {
+            let copies: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM messages WHERE account_id=? AND rfc822_message_id=?
+                 AND (? IS NULL OR folder_id=?) LIMIT 2",
+            )
+            .bind(account_id)
+            .bind(fixed_id)
+            .bind(traits.target_folder)
+            .bind(traits.target_folder)
+            .fetch_all(&mut **tx)
+            .await?;
+            if copies.as_slice() != [message_id] {
+                return Ok(false);
+            }
         }
         apply_transferred_message_traits(tx, message_id, traits, limits).await?;
     }
@@ -9420,7 +9526,7 @@ async fn restore_transferred_message_traits(
         .bind(key)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn apply_transferred_message_traits(
@@ -10332,6 +10438,7 @@ async fn remove_discovered_folder(
     folder_id: i64,
     limits: &LimitSet,
     active_jmap_paths: Option<&std::collections::HashSet<&str>>,
+    defer_missing_jmap: bool,
 ) -> Result<Vec<String>> {
     let mut references = sqlx::query_scalar(
         "SELECT raw_blob_ref FROM messages WHERE folder_id=? AND raw_blob_ref IS NOT NULL
@@ -10352,9 +10459,13 @@ async fn remove_discovered_folder(
         .await?;
     for message_id in messages {
         let destination = if let Some(active) = active_jmap_paths {
-            TraitDestination::JmapProjection(
-                confirmed_jmap_projection(tx, message_id, |path| active.contains(path)).await?,
-            )
+            let target =
+                confirmed_jmap_projection(tx, message_id, |path| active.contains(path)).await?;
+            if target.is_none() && defer_missing_jmap {
+                TraitDestination::DeferredJmapProjection
+            } else {
+                TraitDestination::JmapProjection(target)
+            }
         } else {
             TraitDestination::RfcMessageId(None)
         };
