@@ -380,8 +380,10 @@ impl Db {
         let result = sqlx::query(
             "UPDATE outbox_ops
                 SET status='uncertain', next_attempt_at=NULL,
-                    last_error='программа завершилась во время передачи письма, итог неизвестен'
-              WHERE op_kind='send' AND status='processing'",
+                    last_error=CASE WHEN op_kind='append_sent'
+                        THEN 'программа завершилась во время сохранения копии в Отправленных, итог неизвестен'
+                        ELSE 'программа завершилась во время передачи письма, итог неизвестен' END
+              WHERE op_kind IN ('send','append_sent') AND status='processing'",
         )
         .execute(&self.write_pool)
         .await?;
@@ -635,7 +637,7 @@ impl Db {
         sqlx::query(
             "UPDATE outbox_ops
                 SET status='uncertain', next_attempt_at=NULL, last_error=?
-              WHERE id=? AND op_kind='send'",
+              WHERE id=? AND op_kind IN ('send','append_sent')",
         )
         .bind(reason.chars().take(1000).collect::<String>())
         .bind(operation_id)
@@ -661,10 +663,10 @@ impl Db {
         let serialized = serde_json::to_string(&payload)?;
         let updated = sqlx::query(
             "UPDATE outbox_ops
-                SET op_kind='append_sent', payload=?, status='retry', attempts=0,
-                    next_attempt_at=datetime('now','+5 seconds'), cancel_until=NULL,
+                SET op_kind='append_sent', payload=?, status='processing', attempts=0,
+                    next_attempt_at=NULL, cancel_until=NULL,
                     last_error=NULL
-              WHERE id=?",
+              WHERE id=? AND op_kind='send' AND status='processing'",
         )
         .bind(&serialized)
         .bind(operation_id)
@@ -672,6 +674,9 @@ impl Db {
         .await?;
         if updated.rows_affected() != 1 {
             let _ = self.blobs.remove(&raw_ref);
+            return Err(crate::Error::Other(
+                "Передача больше не владеет этой операцией".into(),
+            ));
         }
         Ok(())
     }
@@ -792,12 +797,12 @@ impl Db {
         // отмены не получают, и в этом числе им не место.
         let (expired, uncertain): (i64, i64) = sqlx::query_as(
             "SELECT
-               sum(CASE WHEN status IN ('pending','retry')
+               sum(CASE WHEN op_kind='send' AND status IN ('pending','retry')
                          AND send_origin='ordinary'
                          AND coalesce(cancel_until, created_at) <= datetime('now')
                         THEN 1 ELSE 0 END),
                sum(CASE WHEN status='uncertain' THEN 1 ELSE 0 END)
-             FROM outbox_ops WHERE op_kind='send'",
+             FROM outbox_ops WHERE op_kind IN ('send','append_sent')",
         )
         .fetch_optional(&self.pool)
         .await?

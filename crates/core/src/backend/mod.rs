@@ -8,6 +8,9 @@ mod mail_image;
 mod smtp;
 
 pub(crate) use ews::legacy_calendar_description;
+
+// An empty remote path is reserved for the policy of newly discovered folders.
+pub(crate) const UNLISTED_FOLDER_CURSOR: &str = "";
 pub use ews::{EwsBackend, EwsTimeouts, OofState, discover_ews_url};
 pub use imap::{
     DiscoveredFlagUpdate, DiscoveredFolder, DiscoveredMessage, FolderSyncCursor, ImapDiscovery,

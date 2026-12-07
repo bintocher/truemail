@@ -1757,7 +1757,10 @@ impl Db {
                             sync_token,
                             force_imap_snapshot: false,
                             refresh_selected: false,
+                            bounded_pass: false,
                             metadata_only: false,
+                            cache_body_bytes: None,
+                            retention_days: None,
                         },
                     )
                 },
@@ -1840,61 +1843,104 @@ impl Db {
             return Ok(0);
         }
 
-        let mut tx = self.begin_write().await?;
-        let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT m.id, m.remote_id, f.remote_path, m.raw_blob_ref
-             FROM messages m JOIN folders f ON f.id=m.folder_id
-             WHERE m.account_id=? AND m.remote_id IS NOT NULL",
-        )
-        .bind(account_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut delete_rows = Vec::new();
-        for (id, remote_id, folder_path, raw_ref) in rows {
-            let folder_snapshot = exact_folders.get(folder_path.as_str());
-            let should_check = snapshot.is_some()
-                || folder_snapshot.is_some()
-                || changed.contains(remote_id.as_str());
-            if !should_check {
-                continue;
+        let should_delete = |remote_id: &str, folder_path: &str| {
+            let folder_snapshot = exact_folders.get(folder_path);
+            if snapshot.is_none() && folder_snapshot.is_none() && !changed.contains(remote_id) {
+                return false;
             }
             let absent_from_server = snapshot
                 .as_ref()
-                .is_some_and(|ids| !ids.contains(remote_id.as_str()))
-                || folder_snapshot.is_some_and(|ids| !ids.contains(remote_id.as_str()));
+                .is_some_and(|ids| !ids.contains(remote_id))
+                || folder_snapshot.is_some_and(|ids| !ids.contains(remote_id));
             let stale_projection = desired
-                .get(remote_id.as_str())
-                .is_some_and(|paths| !paths.contains(folder_path.as_str()));
+                .get(remote_id)
+                .is_some_and(|paths| !paths.contains(folder_path));
             let confirmed_deleted = snapshot.is_none()
-                && changed.contains(remote_id.as_str())
-                && !desired.contains_key(remote_id.as_str());
-            if absent_from_server || stale_projection || confirmed_deleted {
-                delete_rows.push((id, raw_ref));
+                && changed.contains(remote_id)
+                && !desired.contains_key(remote_id);
+            absent_from_server || stale_projection || confirmed_deleted
+        };
+        let high_water: Option<i64> = sqlx::query_scalar(
+            "SELECT max(id) FROM messages WHERE account_id=? AND remote_id IS NOT NULL",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let Some(high_water) = high_water else {
+            return Ok(0);
+        };
+        let batch = limits.get(LIMIT_PURGE_BATCH).clamp(1, 128);
+        let id_filter = if snapshot.is_none() && exact_folders.is_empty() {
+            Some(serde_json::to_string(changed_remote_ids)?)
+        } else {
+            None
+        };
+        let mut deleted = 0;
+        let mut last_id = i64::MIN;
+        loop {
+            let rows: Vec<(i64, String, String)> = if let Some(ids) = &id_filter {
+                sqlx::query_as(
+                    "SELECT m.id,m.remote_id,f.remote_path FROM messages m JOIN folders f ON f.id=m.folder_id
+                     WHERE m.account_id=? AND m.id>? AND m.id<=?
+                       AND m.remote_id IN (SELECT value FROM json_each(?))
+                     ORDER BY m.id LIMIT ?",
+                ).bind(account_id).bind(last_id).bind(high_water).bind(ids).bind(batch).fetch_all(&self.pool).await?
+            } else {
+                sqlx::query_as(
+                    "SELECT m.id,m.remote_id,f.remote_path FROM messages m JOIN folders f ON f.id=m.folder_id
+                     WHERE m.account_id=? AND m.id>? AND m.id<=? AND m.remote_id IS NOT NULL
+                     ORDER BY m.id LIMIT ?",
+                ).bind(account_id).bind(last_id).bind(high_water).bind(batch).fetch_all(&self.pool).await?
+            };
+            let Some((edge, _, _)) = rows.last() else {
+                break;
+            };
+            last_id = *edge;
+            let delete_rows: Vec<_> = rows
+                .into_iter()
+                .filter(|(_, remote_id, folder)| should_delete(remote_id, folder))
+                .collect();
+            if delete_rows.is_empty() {
+                continue;
             }
-        }
-
-        let mut blob_refs = Vec::new();
-        for (id, raw_ref) in &delete_rows {
-            let attachment_refs: Vec<(Option<String>,)> =
-                sqlx::query_as("SELECT blob_ref FROM attachments WHERE message_id=?")
-                    .bind(id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-            blob_refs.extend(attachment_refs.into_iter().filter_map(|row| row.0));
-            if let Some(reference) = raw_ref {
-                blob_refs.push(reference.clone());
-            }
-            // Проекция письма убрана провайдером - строка уходит, а сроки дела
-            // и закрепление остаются: письмо то же самое.
-            preserve_message_traits(&mut tx, *id, &limits, None).await?;
-            sqlx::query("DELETE FROM messages WHERE id=?")
+            let mut tx = self.begin_write().await?;
+            let mut blob_refs = Vec::new();
+            for (id, remote_id, folder_path) in delete_rows {
+                // Проверяем ту же проекцию и читаем актуальные ссылки уже под
+                // писателем. Изменения флагов и дел между пачками сохраняются
+                // в той же транзакции, что удаляет строку.
+                let current: Option<(Option<String>,)> = sqlx::query_as(
+                    "SELECT m.raw_blob_ref FROM messages m JOIN folders f ON f.id=m.folder_id
+                     WHERE m.id=? AND m.account_id=? AND m.remote_id=? AND f.remote_path=?",
+                )
                 .bind(id)
-                .execute(&mut *tx)
+                .bind(account_id)
+                .bind(&remote_id)
+                .bind(&folder_path)
+                .fetch_optional(&mut *tx)
                 .await?;
+                let Some((raw_ref,)) = current else {
+                    continue;
+                };
+                let attachments: Vec<String> = sqlx::query_scalar(
+                    "SELECT blob_ref FROM attachments WHERE message_id=? AND blob_ref IS NOT NULL",
+                )
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+                blob_refs.extend(attachments);
+                blob_refs.extend(raw_ref);
+                preserve_message_traits(&mut tx, id, &limits, None).await?;
+                sqlx::query("DELETE FROM messages WHERE id=?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                deleted += 1;
+            }
+            tx.commit().await?;
+            self.release_mail_blobs(blob_refs).await;
         }
-        tx.commit().await?;
-        self.release_mail_blobs(blob_refs).await;
-        Ok(delete_rows.len())
+        Ok(deleted)
     }
 
     /// Удалить локальные письма, которых больше нет на сервере, и полностью
@@ -4370,45 +4416,56 @@ impl Db {
     ) -> Result<()> {
         let raw_size = raw.len() as i64;
         let blobs = self.blobs.clone();
-        let reference = self.message_file_task(move || blobs.put(&raw)).await?;
+        let (reference, has_attachments) = self
+            .message_file_task(move || {
+                let has_attachments = mail_parser::MessageParser::default()
+                    .parse(&raw)
+                    .map(|message| message.attachments().next().is_some());
+                Ok((blobs.put(&raw)?, has_attachments))
+            })
+            .await?;
         let result = async {
-        let mut tx = self.begin_write().await?;
-        let saved = sqlx::query(
-            "UPDATE messages SET raw_blob_ref=?, body_fetched=1, size=coalesce(size,?) WHERE id=? AND account_id=?
-               AND folder_id=(SELECT id FROM folders WHERE account_id=? AND remote_path=?)
-               AND uid=? AND remote_id IS ? AND imap_uidvalidity IS ? AND rfc822_message_id IS ?",
-        )
-        .bind(&reference)
-        .bind(raw_size)
-        .bind(locator.id)
-        .bind(locator.account_id)
-        .bind(locator.account_id)
-        .bind(&locator.path)
-        .bind(locator.uid)
-        .bind(&locator.remote_id)
-        .bind(locator.imap_uidvalidity)
-        .bind(&locator.rfc822_message_id)
-        .execute(&mut *tx)
-        .await?;
-        if saved.rows_affected() != 1 {
-            return Err(crate::Error::ImapMessageIdentityChanged);
-        }
-                if let Some(remote_id) = &locator.remote_id {
-                    sqlx::query(
-                        "UPDATE messages SET raw_blob_ref=?, body_fetched=1, size=coalesce(size,?)
-                         WHERE account_id=? AND remote_id=? AND body_fetched=0
-                           AND EXISTS(SELECT 1 FROM accounts WHERE id=? AND provider='gmail')",
-                    )
-                    .bind(&reference)
-                    .bind(raw_size)
-                    .bind(locator.account_id)
-                    .bind(remote_id)
-                    .bind(locator.account_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-        tx.commit().await?;
-        Ok(())
+            let mut tx = self.begin_write().await?;
+            let saved = sqlx::query(
+                "UPDATE messages SET raw_blob_ref=?, body_fetched=1, size=coalesce(size,?),
+                   has_attachments=coalesce(?,has_attachments) WHERE id=? AND account_id=?
+                   AND folder_id=(SELECT id FROM folders WHERE account_id=? AND remote_path=?)
+                   AND uid=? AND remote_id IS ? AND imap_uidvalidity IS ? AND rfc822_message_id IS ?",
+            )
+            .bind(&reference)
+            .bind(raw_size)
+            .bind(has_attachments)
+            .bind(locator.id)
+            .bind(locator.account_id)
+            .bind(locator.account_id)
+            .bind(&locator.path)
+            .bind(locator.uid)
+            .bind(&locator.remote_id)
+            .bind(locator.imap_uidvalidity)
+            .bind(&locator.rfc822_message_id)
+            .execute(&mut *tx)
+            .await?;
+            if saved.rows_affected() != 1 {
+                return Err(crate::Error::ImapMessageIdentityChanged);
+            }
+            if let Some(remote_id) = &locator.remote_id {
+                sqlx::query(
+                    "UPDATE messages SET raw_blob_ref=?, body_fetched=1, size=coalesce(size,?),
+                       has_attachments=coalesce(?,has_attachments)
+                     WHERE account_id=? AND remote_id=? AND body_fetched=0
+                       AND EXISTS(SELECT 1 FROM accounts WHERE id=? AND (provider='gmail' OR backend_kind='jmap'))",
+                )
+                .bind(&reference)
+                .bind(raw_size)
+                .bind(has_attachments)
+                .bind(locator.account_id)
+                .bind(remote_id)
+                .bind(locator.account_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(())
         }.await;
         if result.is_err() {
             self.release_mail_blobs(vec![reference]).await;
@@ -5696,7 +5753,11 @@ impl Db {
                SELECT candidate.id FROM outbox_ops candidate
                 WHERE candidate.account_id=? AND candidate.op_kind<>'send'
                   AND candidate.status IN ('pending','retry','processing')
+                  AND (candidate.op_kind<>'append_sent' OR candidate.status<>'processing')
                   AND coalesce(candidate.next_attempt_at, candidate.created_at) <= datetime('now')
+                  AND NOT EXISTS(SELECT 1 FROM draft_submissions d JOIN outbox_ops send ON send.id=d.operation_id
+                       WHERE d.cleanup_operation_id=candidate.id AND send.op_kind='send'
+                         AND send.status IN ('pending','retry','processing','uncertain','failed'))
                   AND NOT EXISTS(SELECT 1 FROM outbox_ops preceding
                        WHERE preceding.message_id=candidate.message_id AND preceding.id<candidate.id
                          AND preceding.status IN ('pending','retry','processing')

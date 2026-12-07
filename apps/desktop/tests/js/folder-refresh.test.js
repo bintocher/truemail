@@ -169,6 +169,35 @@ test('медленный ответ календаря сохраняет рас
   assert.equal(ui.query('.account-card[data-account-id="1"] .calendar-chip').textContent, 'Проект');
 });
 
+test('перечень ящика убирает письма пропавшей папки и сохраняет строки другого ящика', async () => {
+  const {ui, savedFolders, pages, button} = await openMail();
+  const reading = {...draft, id: 33, folder_id: 13, account_id: 2};
+  pages.set(11, [draft]);
+  pages.set(13, [reading]);
+  await ui.context.reloadCoreData();
+  openFolder(ui, 11);
+  await ui.evaluate('window.loadLocalFolderPage(11)');
+  await ui.evaluate('showMessage(messages.find(message=>message.id===21))');
+  ui.bridge.answer('refresh_mail_account', true);
+  await button.onclick();
+  savedFolders.splice(savedFolders.findIndex(folder => folder.id === 11), 1);
+  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 11, warnings: []});
+  assert.notEqual(ui.byId('tSubject').textContent, draft.subject);
+  assert.equal(ui.evaluate('messages.some(message=>message.id===21)'), false);
+  assert.equal(ui.evaluate('messages.some(message=>message.id===33)'), true);
+});
+
+test('пустая локальная папка IMAP позволяет начать серверную догрузку', async () => {
+  const {ui, savedFolders} = await openMail();
+  savedFolders[0] = {...savedFolders[0], total_count: 21};
+  ui.bridge.answer('fetch_older_messages', {fetched: 1, oldest: draft.date, messages: [draft]});
+  await ui.context.reloadCoreData();
+  openFolder(ui, 11);
+  await ui.evaluate('loadNextMessagePage(true)');
+  assert.equal(ui.callsOf('fetch_older_messages')[0].args[0].folderId, 11);
+  assert.ok(ui.query('.msg[data-message-id="21"]'));
+});
+
 test('ручная проверка перечитывает уже загруженные страницы папки', async () => {
   const {ui, button} = await openMail();
   const deleted = {...draft, id: 20, subject: 'Удалённый черновик', date: '2026-09-19T08:00:00Z'};

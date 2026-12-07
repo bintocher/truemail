@@ -3008,6 +3008,14 @@ mod tests {
             .await
             .expect("queue scheduled send")
             .operation_id;
+        assert_eq!(
+            db.claim_send_operation(account.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            scheduled
+        );
         db.convert_send_to_sent_append(scheduled, b"mime")
             .await
             .expect("convert delivered SMTP operation");
@@ -3016,8 +3024,8 @@ mod tests {
                 .bind(scheduled)
                 .fetch_one(&db.pool)
                 .await
-                .expect("read append-only retry");
-        assert_eq!(converted, ("append_sent".into(), "retry".into(), 0));
+                .expect("read append operation owned by the sender");
+        assert_eq!(converted, ("append_sent".into(), "processing".into(), 0));
 
         db.close().await;
         std::fs::remove_dir_all(root).expect("remove temp data dir");

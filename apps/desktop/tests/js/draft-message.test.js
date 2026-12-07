@@ -870,6 +870,31 @@ test('выход откладывается при ошибке очистки �
   assert.equal(JSON.parse(saves.at(-1)[1]).subject, 'Новое письмо');
 });
 
+test('позднее подтверждение старого письма учитывает неудачную очистку после сброса редактора', async () => {
+  let acknowledge, failWrites = false;
+  const ui = await openMail({
+    sendMessage: () => new Promise(resolve => { acknowledge = resolve; }),
+    setSetting: (key) => {
+      if (key === 'composer_draft' && failWrites) throw new Error('черновик не сохранён');
+    },
+  });
+  ui.evaluate("setRecipients('compTo',['mate@example.test']);document.getElementById('compSubj').value='Первое письмо'");
+  await ui.evaluate('saveDraftNow()');
+  const submitting = ui.byId('compSend').onclick();
+  await settle();
+  failWrites = true;
+  await ui.byId('compDeleteDraft').onclick();
+  acknowledge({operation_id: 501, account_id: 1, cancel_until: null});
+  await submitting;
+  await assert.rejects(ui.context.flushComposerDraft(), /черновик не сохранён/);
+  failWrites = false;
+  ui.evaluate("document.getElementById('compSubj').value='Следующее письмо'");
+  await ui.context.flushComposerDraft();
+  const saves = ui.callsOf('setSetting').map(call => call.args).filter(([key]) => key === 'composer_draft');
+  assert.equal(JSON.parse(saves.at(-1)[1]).subject, 'Следующее письмо');
+  assert.equal(ui.callsOf('sendMessage').length, 1);
+});
+
 test('S-014: a failure to clear the saved copy does not undo the scheduling of a draft', async () => {
   const ui = await openMail({
     scheduleMessage: () => 77,

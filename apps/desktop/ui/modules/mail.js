@@ -567,8 +567,10 @@ async function openMessageTaskEditor(message){
   overlay.querySelectorAll('.x,.task-cancel').forEach(button=>button.onclick=close);overlay.onclick=event=>{if(event.target===overlay)close();};due.focus();
 }
 window.openMessageTaskEditor=openMessageTaskEditor;
+const pendingPinEdits=new Map();
 async function setMessagesPinnedFromUi(ids,pinned){
   const unique=[...new Set(ids.map(Number).filter(Number.isFinite))];
+  unique.forEach(id=>pendingPinEdits.set(id,(pendingPinEdits.get(id)||0)+1));
   const original=new Map(unique.map(id=>[id,messages.find(message=>message.id===id)?.pinned_at||null]));
   if(pinned){unique.forEach(id=>{const message=messages.find(item=>item.id===id);if(message)message.pinned_at=new Date().toISOString();});}
   else{
@@ -584,6 +586,8 @@ async function setMessagesPinnedFromUi(ids,pinned){
   }catch(error){
     unique.forEach(id=>{const message=messages.find(item=>item.id===id);if(message)message.pinned_at=original.get(id);});
     applyListOptions(false);showToast(error);return null;
+  }finally{
+    unique.forEach(id=>{const count=pendingPinEdits.get(id);if(count===1)pendingPinEdits.delete(id);else pendingPinEdits.set(id,count-1);});
   }
 }
 window.setMessagesPinnedFromUi=setMessagesPinnedFromUi;
@@ -594,6 +598,7 @@ window.setMessagesPinnedFromUi=setMessagesPinnedFromUi;
 let pinnedViewKey=null;
 let pendingPinnedViewKey=null;
 let pinnedViewVersion=0;
+const pinnedIdsByView=new Map();
 window.pinnedViewMessages=[];
 function currentPinnedView(){
   if(currentTagName!=null&&currentFolderId===null&&currentSmartIndex==null)return {kind:'label',value:currentTagName};
@@ -612,9 +617,11 @@ async function refreshPinnedForView(force=false){
     const list=await window.tm.listPinnedMessages(view.kind,view.value??null);
     if(pinnedViewVersion!==version||tasksSectionOpen)return;
     pinnedViewKey=key;
-    const previousIds=new Set(window.pinnedViewMessages.map(message=>message.id));
-    messages=messages.filter(message=>!message.pinned_at||!previousIds.has(message.id));
-    window.pinnedViewMessages=list.messages||[];
+    const previousIds=pinnedIdsByView.get(key)||new Set();
+    messages=messages.filter(message=>pendingPinEdits.has(message.id)||!message.pinned_at||!previousIds.has(message.id)&&
+      !(view.kind==='folder'&&String(message.folder_id)===view.value));
+    window.pinnedViewMessages=(list.messages||[]).filter(message=>!pendingPinEdits.has(message.id));
+    pinnedIdsByView.set(key,new Set(window.pinnedViewMessages.map(message=>message.id)));
     window.corePinnedMessages=window.pinnedViewMessages;
     const known=new Set(messages.map(item=>item.id));
     messages=messages.concat(window.pinnedViewMessages.filter(item=>!known.has(item.id)));
@@ -1258,6 +1265,16 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
   // строке: разметку списка clearDemoData сносит целиком (S-006).
   const listAnchor=messageView.listAnchorAt(currentMessageRows,messageScroll,messageRowHeight);
   rememberListFocus();
+  if(scope){
+    const authoritativeIds=new Set(foldersByAccount.flat().map(folder=>folder.id));
+    const removed=new Set(coreFolders.filter(folder=>!authoritativeIds.has(folder.id)).map(folder=>folder.id));
+    if(removed.size){
+      messages=messages.filter(message=>!removed.has(message.folder_id));
+      window.pinnedViewMessages=window.pinnedViewMessages.filter(message=>!removed.has(message.folder_id));
+      for(const folderId of removed){ordinaryPageCursors.delete(folderId);folderHasMore.delete(folderId);pinnedIdsByView.delete(`folder:${folderId}`);}
+      mailPagingRefreshEpoch++;
+    }
+  }
   window.clearDemoData(true,Boolean(scope),tasksSectionOpen);
   coreAccounts=accounts;setCoreFolders(foldersByAccount.flat());
   if(!scope){window.renderCoreContacts(contacts);coreCalendarData=calendarData;}

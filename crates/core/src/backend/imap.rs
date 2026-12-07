@@ -41,7 +41,10 @@ pub struct FolderSyncCursor {
     pub sync_token: Option<String>,
     pub force_imap_snapshot: bool,
     pub refresh_selected: bool,
+    pub bounded_pass: bool,
     pub metadata_only: bool,
+    pub cache_body_bytes: Option<u64>,
+    pub retention_days: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1792,6 +1795,12 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
                 };
                 let mut raw = header.to_vec();
                 if let Some(preview) = fetch.text() {
+                    if !raw.ends_with(b"\r\n\r\n") && !raw.ends_with(b"\n\n") {
+                        if !raw.ends_with(b"\n") {
+                            raw.extend_from_slice(b"\r\n");
+                        }
+                        raw.extend_from_slice(b"\r\n");
+                    }
                     raw.extend_from_slice(preview);
                 }
                 raw
@@ -1910,7 +1919,9 @@ async fn discover_inbox(
             &auth,
             &mut session,
             inbox,
-            cursors.get(&path),
+            cursors
+                .get(&path)
+                .or_else(|| cursors.get(super::UNLISTED_FOLDER_CURSOR)),
             None,
             condstore,
             qresync,
@@ -2218,14 +2229,18 @@ async fn discover_with_auth(
     let selected = cursors
         .iter()
         .find_map(|(path, cursor)| cursor.refresh_selected.then_some(path.as_str()));
+    let bounded = selected.is_some()
+        || cursors
+            .get(super::UNLISTED_FOLDER_CURSOR)
+            .is_some_and(|cursor| cursor.bounded_pass);
     let initial_deadline =
-        selected.map(|_| tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+        bounded.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(15));
     let mut session = manual_imap_read(
         initial_deadline,
         connect_with_reconnect(&auth, &mut reconnects),
     )
     .await?;
-    let mut folders = if selected.is_some() {
+    let mut folders = if bounded {
         manual_imap_read(initial_deadline, list_oauth_folder_names(&mut session)).await?
     } else {
         list_folders_with_reconnect(&auth, &mut session, &mut reconnects).await?
@@ -2249,9 +2264,28 @@ async fn discover_with_auth(
     let mut flag_updates = Vec::new();
     let mut deleted_uids = Vec::new();
     let mut skipped_folders = Vec::new();
+    if bounded && selected.is_none() {
+        folders.sort_by_key(|folder| {
+            let last = cursors
+                .get(&folder.remote_path)
+                .and_then(|cursor| cursor.sync_token.as_deref())
+                .and_then(|token| token.strip_prefix("imap-reconcile:"))
+                .and_then(|stamp| stamp.parse::<i64>().ok())
+                .unwrap_or_default();
+            (last, folder.role != Some(FolderRole::Inbox))
+        });
+    }
+    let deadline =
+        bounded.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+    let mut stopped = None;
+    let mut completed_folders = 0;
     for folder in &mut folders {
         let path = folder.remote_path.clone();
         if selected.is_some_and(|selected| selected != path) {
+            continue;
+        }
+        if stopped.is_some() {
+            skipped_folders.push(path);
             continue;
         }
         let folder_started = std::time::Instant::now();
@@ -2260,15 +2294,15 @@ async fn discover_with_auth(
         // курсор должен остаться прежним: иначе следующий проход счёл бы папку
         // уже сверенной и не прочитал бы её ещё сутки.
         let before_read = folder.clone();
-        let deadline =
-            selected.map(|_| tokio::time::Instant::now() + std::time::Duration::from_secs(60));
         match manual_imap_read(
             deadline,
             fetch_folder_with_reconnect(
                 &auth,
                 &mut session,
                 folder,
-                cursors.get(&path),
+                cursors
+                    .get(&path)
+                    .or_else(|| cursors.get(super::UNLISTED_FOLDER_CURSOR)),
                 Some(retention_days),
                 condstore,
                 qresync,
@@ -2285,6 +2319,7 @@ async fn discover_with_auth(
                 mut folder_flag_updates,
                 vanished,
             )) => {
+                completed_folders += 1;
                 let messages_count = folder_messages.len();
                 let flag_updates_count = folder_flag_updates.len();
                 let snapshot_uids_count = if full_snapshot { uids.len() } else { 0 };
@@ -2330,12 +2365,23 @@ async fn discover_with_auth(
                 // папка должна попасть в следующий проход целиком.
                 *folder = before_read;
                 skipped_folders.push(path);
+                if bounded && (error.kind() == ErrorKind::Timeout || connection_lost(&error)) {
+                    // После тайм-аута это соединение больше не используется.
+                    // Уже прочитанные папки можно сохранить независимо.
+                    stopped = Some(error);
+                }
             }
         }
     }
-    if let Some(selected) = selected {
-        read_counts_after_manual_fetch(&mut session, &mut folders, selected).await;
-    } else {
+    if completed_folders == 0
+        && let Some(error) = stopped.take()
+    {
+        return Err(error);
+    }
+    if bounded && stopped.is_none() {
+        read_counts_after_manual_fetch(&mut session, &mut folders, selected.unwrap_or("INBOX"))
+            .await;
+    } else if !bounded {
         let _ = session.logout().await;
     }
     if !skipped_folders.is_empty() {

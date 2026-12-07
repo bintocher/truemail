@@ -1372,9 +1372,11 @@ async function settleDraftLink(){
 }
 // The saved copy of the letter that went out is cleared. A failure to clear it is
 // written to the log: it does not undo the sending.
-function clearSavedLetter(){
+function noteSubmittedDraft(){
   submittedDraftCleanupVersion++;
   submittedDraftNeedsClearing=true;
+}
+function clearSavedLetter(){
   return writeDraft(null).catch(error=>{window.tm?.uiLog?.(`the saved copy of a sent letter was not cleared: ${error?.message||error}`);});
 }
 // Another letter is in the editor while the queue answers for the old one: the
@@ -1443,6 +1445,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   // S-002: композер очищается только после подтверждённой записи в очередь;
   // очистка снимает и ключ запроса - следующее письмо получит свой. Другое
   // письмо, начатое за время ожидания, остаётся.
+  noteSubmittedDraft();
   let finalized;
   if(generation===composerGeneration){
     handedOverGeneration=generation;
@@ -1471,6 +1474,7 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
       // The draft of this letter is captured before the wait: another letter may take the editor.
       const sentDraft=draftBeingSent;
       const queued=await window.tm.scheduleMessage(composerRequest(),date.toISOString(),sentDraft);
+      noteSubmittedDraft();
       const id=queued?.operation_id??queued;
       // Taken by the queue: its draft leaves the folder at once.
       if(sentDraft!==null)draftQueued(sentDraft,queued?.draft_recorded,queued?.draft_cleanup_failed);

@@ -82,6 +82,13 @@ async fn a_submitted_draft_keeps_its_send_and_cleanup_in_the_same_transaction() 
         actions,
         vec![("send".into(), None), ("move".into(), Some(draft))]
     );
+    assert!(
+        db.claim_outbox_operations(account, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "очередь переноса не может убрать черновик до подтверждения отправки"
+    );
     let (id, payload): (i64, String) =
         sqlx::query_as("SELECT id,payload FROM outbox_ops WHERE op_kind='move'")
             .fetch_one(&db.pool)
@@ -409,6 +416,50 @@ async fn transmit(db: &Db, account_id: i64, email: &str, backend: &FakeBackend) 
         .expect("захват операции")
         .expect("письмо готово к передаче");
     crate::account::transmit_with_backend(db, email, backend, "token", &operation).await
+}
+
+#[tokio::test]
+async fn delayed_sent_copy_keeps_its_owner_past_the_normal_retry_time() {
+    let db = open_test_db("append-owner").await;
+    let email = "sender@example.test";
+    let account = seed_account(&db, email).await;
+    let queued = db
+        .queue_outgoing_send(account, letter(email), SEND_ORIGIN_AUTOMATIC, None, 0)
+        .await
+        .unwrap();
+    let current = db.claim_send_operation(account).await.unwrap().unwrap();
+    assert_eq!(current.id, queued.operation_id);
+    db.convert_send_to_sent_append(current.id, b"MIME-BYTES")
+        .await
+        .unwrap();
+    // Имитируем задержку ответа после SMTP и до завершения APPEND.
+    sqlx::query("UPDATE outbox_ops SET next_attempt_at=datetime('now','-5 minutes') WHERE id=?")
+        .bind(current.id)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    assert!(
+        db.claim_outbox_operations(account, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    assert_eq!(db.recover_sending_operations().await.unwrap(), 1);
+    let status: (String, String) =
+        sqlx::query_as("SELECT op_kind,status FROM outbox_ops WHERE id=?")
+            .bind(current.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, ("append_sent".to_owned(), "uncertain".to_owned()));
+    assert!(
+        db.claim_outbox_operations(account, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.close().await;
 }
 
 #[tokio::test]

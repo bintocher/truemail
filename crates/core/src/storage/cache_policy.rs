@@ -67,8 +67,8 @@ impl Db {
         let (known_messages, downloaded_messages, large_missing_messages, estimated_message_bytes) =
             sqlx::query_as(
                 "WITH eligible AS (
-                    SELECT CASE WHEN a.provider='gmail' AND m.remote_id IS NOT NULL
-                                THEN 'gmail:' || m.remote_id ELSE 'local:' || m.id END AS identity,
+                    SELECT CASE WHEN (a.provider='gmail' OR a.backend_kind='jmap') AND m.remote_id IS NOT NULL
+                                THEN 'remote:' || m.remote_id ELSE 'local:' || m.id END AS identity,
                            (m.body_fetched=1 AND m.raw_blob_ref IS NOT NULL) AS downloaded,
                            coalesce(m.size, 0) AS bytes,
                            m.raw_blob_ref

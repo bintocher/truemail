@@ -832,7 +832,6 @@ async fn run_update_installation(app: &AppHandle) -> CmdResult<()> {
         Some(bytes) => bytes,
         None => {
             let progress_app = app.clone();
-            let finished_app = app.clone();
             let mut downloaded = 0_u64;
             update
                 .download(
@@ -847,16 +846,7 @@ async fn run_update_installation(app: &AppHandle) -> CmdResult<()> {
                             },
                         );
                     },
-                    move || {
-                        let _ = finished_app.emit(
-                            "truemail-update-progress",
-                            UpdateProgress {
-                                event: "finished",
-                                downloaded: 0,
-                                total: None,
-                            },
-                        );
-                    },
+                    || {},
                 )
                 .await
                 .map_err(|error| api_error(format!("загрузка обновления: {error}")))?
@@ -1539,14 +1529,7 @@ fn observe_gmail_message_ids(
     }
 }
 
-async fn gmail_realtime_loop(
-    core: Arc<Core>,
-    app: AppHandle,
-    syncing: Arc<tokio::sync::Mutex<HashSet<i64>>>,
-    notified: Arc<tokio::sync::Mutex<HashSet<i64>>>,
-    mail_failures: MailFailures,
-    generation: u64,
-) {
+async fn gmail_realtime_loop(core: Arc<Core>, app: AppHandle, account_id: i64, generation: u64) {
     let state: State<'_, AppState> = app.state();
     let mut observed: HashMap<i64, HashSet<String>> = HashMap::new();
     let mut pending: HashMap<i64, HashSet<String>> = HashMap::new();
@@ -1561,7 +1544,10 @@ async fn gmail_realtime_loop(
                 continue;
             }
         };
-        for account in accounts {
+        for account in accounts
+            .into_iter()
+            .filter(|account| account.id == account_id)
+        {
             if account.provider != Provider::Gmail || !account.enabled {
                 continue;
             }
@@ -1590,7 +1576,7 @@ async fn gmail_realtime_loop(
             // Если стартовая или ручная синхронизация ещё идёт, сохраняем новые
             // ID в pending и ждём. Показывать последнее старое письмо из БД нельзя.
             let free = {
-                let mut guard = syncing.lock().await;
+                let mut guard = state.syncing.lock().await;
                 guard.insert(account.id)
             };
             if !free {
@@ -1598,7 +1584,7 @@ async fn gmail_realtime_loop(
             }
             let synced = core.accounts.sync_mail_inbox(&account).await;
             if matches!(synced, Err(truemail_core::Error::AccountWorkBusy)) {
-                syncing.lock().await.remove(&account.id);
+                state.syncing.lock().await.remove(&account.id);
                 continue;
             }
             let mail_finished_at = chrono::Utc::now().timestamp_millis();
@@ -1619,12 +1605,12 @@ async fn gmail_realtime_loop(
                 Ok(result) => {
                     pending.remove(&account.id);
                     // Почта прошла успешно - счёт сбоев подряд обнуляется (G1).
-                    reset_mail_failures(&mail_failures, account.id).await;
+                    reset_mail_failures(&state.mail_failures, account.id).await;
                     let _ = app.emit(
                         "truemail-sync-state",
                         serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "mail_finished_at": mail_finished_at}),
                     );
-                    syncing.lock().await.remove(&account.id);
+                    state.syncing.lock().await.remove(&account.id);
                     emit_account_data(&app, account.id, "mail");
                     notify_new_mail(
                         &app,
@@ -1632,7 +1618,7 @@ async fn gmail_realtime_loop(
                         &account,
                         notification_ids(&result),
                         "gmail-realtime",
-                        &notified,
+                        &state.notified_messages,
                     )
                     .await;
                 }
@@ -1640,21 +1626,21 @@ async fn gmail_realtime_loop(
                     // Настоящий сбой почты - признак исчерпания повторов из
                     // счётчика, а не литералом (G1).
                     let retries_exhausted = note_mail_failure(
-                        &mail_failures,
+                        &state.mail_failures,
                         account.id,
                         mail_failure_threshold(&core),
                     )
                     .await;
-                    let mut state = account_sync_error_state(
+                    let mut outcome = account_sync_error_state(
                         &account,
                         "mail",
                         "error",
                         &error,
                         retries_exhausted,
                     );
-                    state["mail_finished_at"] = mail_finished_at.into();
-                    let _ = app.emit("truemail-sync-state", state);
-                    syncing.lock().await.remove(&account.id);
+                    outcome["mail_finished_at"] = mail_finished_at.into();
+                    let _ = app.emit("truemail-sync-state", outcome);
+                    state.syncing.lock().await.remove(&account.id);
                     tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), %error, "Gmail realtime: не удалось загрузить новые письма");
                 }
             }
@@ -4920,63 +4906,68 @@ pub async fn sync_auxiliary_accounts(app: AppHandle, state: State<'_, AppState>)
     let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     for account in core.db.list_accounts().await? {
-        if !matches!(
-            account.provider,
-            truemail_core::model::Provider::Yandex
-                | truemail_core::model::Provider::Gmail
-                | truemail_core::model::Provider::Exchange
-        ) || !account.enabled
-        {
-            continue;
-        }
-        let mut syncing = state.syncing_aux.lock().await;
-        if !syncing.insert(account.id) {
-            continue;
-        }
-        drop(syncing);
-        let sync_core = core.clone();
-        let sync_set = state.syncing_aux.clone();
-        let sync_app = app.clone();
-        let sync_calendar_notified = state.notified_calendar_changes.clone();
-        let _ = app.emit(
-            "truemail-sync-state",
-            serde_json::json!({"account_id": account.id, "scope": "auxiliary", "status": "syncing"}),
-        );
-        tokio::spawn(async move {
-            tracing::info!(account = %truemail_core::logging::mask_email(&account.email), provider = ?account.provider, "aux-sync начат");
-            let sync_result = sync_core.accounts.sync_auxiliary_account(&account).await;
-            let auxiliary_finished_at = chrono::Utc::now().timestamp_millis();
-            let mut state = match sync_result {
-                Ok(aux) => {
-                    if !aux.changes.is_empty() {
-                        tracing::debug!(account = %truemail_core::logging::mask_email(&account.email), changes = aux.changes.len(), "обнаружены изменения календаря");
-                        notify_calendar_changes(
-                            &sync_app,
-                            &sync_core,
-                            &account,
-                            &aux.changes,
-                            "aux-sync",
-                            &sync_calendar_notified,
-                        )
-                        .await;
-                    }
-                    tracing::info!(account = %truemail_core::logging::mask_email(&account.email), calendars = aux.calendars, events = aux.events, contacts = aux.contacts, "календари, задачи и контакты обновлены");
-                    serde_json::json!({"account_id": account.id, "scope": "auxiliary", "status": "ready", "calendars": aux.calendars, "events": aux.events, "contacts": aux.contacts})
-                }
-                Err(error) => {
-                    let safe_error =
-                        truemail_core::error::sanitize_error_message(&error.to_string());
-                    tracing::error!(account = %truemail_core::logging::mask_email(&account.email), error_kind = error.code(), error = %safe_error, "синхронизация календаря, задач и контактов не удалась");
-                    account_sync_error_state(&account, "auxiliary", "error", &error, true)
-                }
-            };
-            state["auxiliary_finished_at"] = auxiliary_finished_at.into();
-            let _ = sync_app.emit("truemail-sync-state", state);
-            sync_set.lock().await.remove(&account.id);
-            emit_account_data(&sync_app, account.id, "auxiliary");
-        });
+        spawn_auxiliary_account(&app, &state, &core, account).await;
     }
     Ok(())
+}
+
+async fn spawn_auxiliary_account(
+    app: &AppHandle,
+    state: &AppState,
+    core: &Arc<Core>,
+    account: Account,
+) {
+    if !account.enabled
+        || !(matches!(account.provider, Provider::Gmail | Provider::Exchange)
+            || is_dav_capable(&account))
+    {
+        return;
+    }
+    let mut syncing = state.syncing_aux.lock().await;
+    if !syncing.insert(account.id) {
+        return;
+    }
+    drop(syncing);
+    let sync_core = core.clone();
+    let sync_set = state.syncing_aux.clone();
+    let sync_app = app.clone();
+    let sync_calendar_notified = state.notified_calendar_changes.clone();
+    let _ = app.emit(
+        "truemail-sync-state",
+        serde_json::json!({"account_id": account.id, "scope": "auxiliary", "status": "syncing"}),
+    );
+    tokio::spawn(async move {
+        tracing::info!(account = %truemail_core::logging::mask_email(&account.email), provider = ?account.provider, "aux-sync начат");
+        let sync_result = sync_core.accounts.sync_auxiliary_account(&account).await;
+        let auxiliary_finished_at = chrono::Utc::now().timestamp_millis();
+        let mut state = match sync_result {
+            Ok(aux) => {
+                if !aux.changes.is_empty() {
+                    tracing::debug!(account = %truemail_core::logging::mask_email(&account.email), changes = aux.changes.len(), "обнаружены изменения календаря");
+                    notify_calendar_changes(
+                        &sync_app,
+                        &sync_core,
+                        &account,
+                        &aux.changes,
+                        "aux-sync",
+                        &sync_calendar_notified,
+                    )
+                    .await;
+                }
+                tracing::info!(account = %truemail_core::logging::mask_email(&account.email), calendars = aux.calendars, events = aux.events, contacts = aux.contacts, "календари, задачи и контакты обновлены");
+                serde_json::json!({"account_id": account.id, "scope": "auxiliary", "status": "ready", "calendars": aux.calendars, "events": aux.events, "contacts": aux.contacts})
+            }
+            Err(error) => {
+                let safe_error = truemail_core::error::sanitize_error_message(&error.to_string());
+                tracing::error!(account = %truemail_core::logging::mask_email(&account.email), error_kind = error.code(), error = %safe_error, "синхронизация календаря, задач и контактов не удалась");
+                account_sync_error_state(&account, "auxiliary", "error", &error, true)
+            }
+        };
+        state["auxiliary_finished_at"] = auxiliary_finished_at.into();
+        let _ = sync_app.emit("truemail-sync-state", state);
+        sync_set.lock().await.remove(&account.id);
+        emit_account_data(&sync_app, account.id, "auxiliary");
+    });
 }
 
 /// Запускает по одному постоянному IMAP IDLE-наблюдателю на аккаунт.
@@ -5033,24 +5024,6 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
             show_missed_task_reminders(&reminder_core, &reminder_app).await;
             reminders_loop(reminder_core, reminder_app, generation).await;
         });
-        // Почти реалтайм-уведомления о новых письмах Gmail без внешнего
-        // Cloud Pub/Sub-сервера: лёгкий polling ID Входящих каждые ~25 секунд.
-        let gmail_core = core.clone();
-        let gmail_app = app.clone();
-        let gmail_syncing = state.syncing.clone();
-        let gmail_notified = state.notified_messages.clone();
-        let gmail_mail_failures = state.mail_failures.clone();
-        tokio::spawn(async move {
-            gmail_realtime_loop(
-                gmail_core,
-                gmail_app,
-                gmail_syncing,
-                gmail_notified,
-                gmail_mail_failures,
-                generation,
-            )
-            .await
-        });
     }
     for account in core.db.list_accounts().await? {
         if !account.enabled {
@@ -5065,7 +5038,14 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         // Gmail работает через отдельный лёгкий REST polling. Для остальных
         // транспорт сам выбирает IDLE, короткий EWS watchdog или иной механизм
         // ожидания. Exchange SyncFolderItems остаётся инкрементальным.
-        if account.provider != truemail_core::model::Provider::Gmail {
+        if account.provider == Provider::Gmail {
+            tokio::spawn(gmail_realtime_loop(
+                core.clone(),
+                app.clone(),
+                account.id,
+                generation,
+            ));
+        } else {
             let watch_core = core.clone();
             let watch_syncing = state.syncing.clone();
             let watch_app = app.clone();
@@ -5359,6 +5339,12 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
             // В этой очереди есть append_sent. Если сервер уже сохранил копию,
             // выход не должен прервать запись подтверждения в локальной базе.
             let sending = state.outbox_work.read().await;
+            if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(sending);
+                drop(work);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
             let result = core
                 .accounts
                 .process_mail_actions(&account, |progress| {
@@ -6793,22 +6779,30 @@ async fn spawn_initial_mail_sync(
     core: Arc<Core>,
     account: Account,
 ) {
+    let Ok(_storage) = state.storage_work.try_read() else {
+        return;
+    };
+    if !state
+        .core
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, &core))
+    {
+        return;
+    }
+    spawn_auxiliary_account(app, state, &core, account.clone()).await;
     let mut syncing = state.syncing.lock().await;
     if !syncing.insert(account.id) {
         return;
     }
     drop(syncing);
     let sync_set = state.syncing.clone();
-    let aux_sync_set = state.syncing_aux.clone();
     let sync_app = app.clone();
     let sync_mail_failures = state.mail_failures.clone();
-    // S-012: первая синхронизация тоже сообщает о начале и об исходе, тем же
-    // событием и той же областью "all", что и цикл sync_accounts - иначе между
-    // "аккаунт подключён" и первым исходом синхронизации в интерфейсе нет
-    // никакого признака.
     let _ = app.emit(
         "truemail-sync-state",
-        serde_json::json!({"account_id": account.id, "scope": "all", "status": "syncing"}),
+        serde_json::json!({"account_id": account.id, "scope": "mail", "status": "syncing"}),
     );
     tokio::spawn(async move {
         let mail_result = core.accounts.sync_initial_mail_account(&account).await;
@@ -6833,13 +6827,13 @@ async fn spawn_initial_mail_sync(
                 reset_mail_failures(&sync_mail_failures, account.id).await;
                 let attempted_at = chrono::Utc::now().to_rfc3339();
                 let warnings =
-                    sync_warning_values(&account, "all", &result.warnings, &attempted_at);
+                    sync_warning_values(&account, "mail", &result.warnings, &attempted_at);
                 // Здесь, в отличие от периодической синхронизации,
                 // retries_exhausted остаётся true всегда: это первая попытка
                 // сразу после подключения, человек ждёт результата на экране,
                 // и предупреждение уместно показать сразу же (G1,
                 // error-kinds-and-messages.md, S-022).
-                serde_json::json!({"account_id": account.id, "scope": "all", "status": "ready", "mail_synced": true, "warnings": warnings, "retries_exhausted": true, "initial_sync": true})
+                serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "mail_synced": true, "warnings": warnings, "retries_exhausted": true, "initial_sync": true})
             }
             Err(error) => {
                 let safe_error = truemail_core::error::sanitize_error_message(&error.to_string());
@@ -6852,52 +6846,15 @@ async fn spawn_initial_mail_sync(
                     mail_failure_threshold(&core),
                 )
                 .await;
-                account_sync_error_state(&account, "all", "error", error, retries_exhausted)
+                account_sync_error_state(&account, "mail", "error", error, retries_exhausted)
             }
         };
         sync_state["mail_finished_at"] = mail_finished_at.into();
         let _ = sync_app.emit("truemail-sync-state", sync_state);
         sync_set.lock().await.remove(&account.id);
-        let _ = sync_app.emit("truemail-data-changed", account.id);
-        if matches!(account.provider, Provider::Gmail | Provider::Exchange)
-            || is_dav_capable(&account)
-        {
-            let mut syncing_aux = aux_sync_set.lock().await;
-            if !syncing_aux.insert(account.id) {
-                return;
-            }
-            drop(syncing_aux);
-            let result = core.accounts.sync_auxiliary_account(&account).await;
-            let auxiliary_finished_at = chrono::Utc::now().timestamp_millis();
-            let mut state = match result {
-                // Первая синхронизация - полный снимок (SyncScope::Full),
-                // changes для него намеренно пуст (см. задачу A в repo.rs).
-                Ok(aux) => {
-                    tracing::info!(
-                        account = %truemail_core::logging::mask_email(&account.email),
-                        calendars = aux.calendars,
-                        events = aux.events,
-                        contacts = aux.contacts,
-                        "первая синхронизация календарей и контактов завершена"
-                    );
-                    serde_json::json!({"account_id": account.id, "scope": "auxiliary", "status": "ready"})
-                }
-                Err(error) => {
-                    let safe_error =
-                        truemail_core::error::sanitize_error_message(&error.to_string());
-                    tracing::error!(
-                        account = %truemail_core::logging::mask_email(&account.email),
-                        error_kind = error.code(),
-                        error = %safe_error,
-                        "первая синхронизация календарей и контактов не удалась"
-                    );
-                    account_sync_error_state(&account, "auxiliary", "error", &error, true)
-                }
-            };
-            state["auxiliary_finished_at"] = auxiliary_finished_at.into();
-            let _ = sync_app.emit("truemail-sync-state", state);
-            aux_sync_set.lock().await.remove(&account.id);
-            let _ = sync_app.emit("truemail-data-changed", account.id);
+        emit_account_data(&sync_app, account.id, "mail");
+        if mail_result.is_ok() {
+            schedule_body_prefetch(&sync_app, core, account.id);
         }
     });
 }

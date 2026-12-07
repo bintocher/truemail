@@ -441,10 +441,12 @@ function isGmailFolder(folder){
   return coreAccounts.some(account=>account.id===folder?.account_id&&account.provider==='gmail');
 }
 const pendingLocalFolderPages=new Map();
+const localFolderPageKey=folderId=>`${folderId}:${mailPagingRefreshEpoch}`;
 window.loadLocalFolderPage=function(folderId){
-  if(pendingLocalFolderPages.has(folderId))return pendingLocalFolderPages.get(folderId);
-  const pending=readLocalFolderPage(folderId).finally(()=>pendingLocalFolderPages.delete(folderId));
-  pendingLocalFolderPages.set(folderId,pending);
+  const key=localFolderPageKey(folderId);
+  if(pendingLocalFolderPages.has(key))return pendingLocalFolderPages.get(key);
+  const pending=readLocalFolderPage(folderId).finally(()=>pendingLocalFolderPages.delete(key));
+  pendingLocalFolderPages.set(key,pending);
   return pending;
 };
 async function readLocalFolderPage(folderId){
@@ -452,7 +454,8 @@ async function readLocalFolderPage(folderId){
   const folder=coreFolders.find(item=>item.id===folderId);
   try{
     const page=await window.tm.listMessagesPage(folderId,null,null,messageInitialPageSize());
-    if(epoch!==mailPagingRefreshEpoch||currentFolderId!==folderId||tasksSectionOpen)return;
+    if(currentFolderId!==folderId||tasksSectionOpen)return;
+    if(epoch!==mailPagingRefreshEpoch)return window.loadLocalFolderPage(folderId);
     const merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh:page.map(applyPendingSeen),pageSize:messageInitialPageSize(),folderIds:[folderId]});
     messages=trimMessages(merged.pinned.concat(merged.normal),page.map(message=>message.id));
     ordinaryPageCursors.delete(folderId);
@@ -476,7 +479,7 @@ async function loadNextMessagePage(serverBackfill=false){
   if(currentTagName!=null){await loadNextTagPage();return;}
   if(currentFolderId===null){if(currentSmartIndex!==null)loadSmartCoveragePage(currentSmartIndex,false,serverBackfill);return;}
   const selectedFolder=currentFolderId;
-  const initialPage=pendingLocalFolderPages.get(selectedFolder);
+  const initialPage=pendingLocalFolderPages.get(localFolderPageKey(selectedFolder));
   if(initialPage)await initialPage;
   if(loadingMoreMessages||currentFolderId!==selectedFolder)return;
   const folderIds=folderHasMore.get(currentFolderId)===false?[]:[currentFolderId];if(!folderIds.length)return;
@@ -492,15 +495,14 @@ async function loadNextMessagePage(serverBackfill=false){
       // стартового курсора.
       const cursor=ordinaryPageCursors.get(folderId)||pinMessageModel.ordinaryCursor(loaded);
       const folder=coreFolders.find(item=>item.id===folderId),gmail=isGmailFolder(folder);
-      if(!cursor&&!gmail){folderHasMore.set(folderId,false);continue;}
-      let page=cursor?(await window.tm?.listMessagesPage(folderId,cursor.date||'',cursor.id,messagePageSize())||[]):[];
+      let page=await window.tm?.listMessagesPage(folderId,cursor?(cursor.date||''):null,cursor?.id??null,messagePageSize())||[];
       if(refreshEpoch!==mailPagingRefreshEpoch)return;
       let fresh=page.filter(message=>!known.has(message.id));
       // Прогресс меряем по НОВЫМ письмам, а не по длине страницы: локальная
       // выборка по курсору может вернуть уже показанные письма (дубли по
       // одинаковой дате). Если новых нет, а на сервере писем больше - догружаем.
       let backfillDone=false,backfillProgress=false;
-      if(!fresh.length&&(cursor?.date||gmail)&&serverBackfill){
+      if(!fresh.length&&serverBackfill&&folder&&(gmail||(folder.total_count||0)>loaded.length)){
         const before=cursor?.date||new Date().toISOString();
         const total=folder?.total_count||0;
         window.tm?.uiLog?.(`догрузка: папка ${folderId} локально=${loaded.length} сервер=${total} before=${before}`);

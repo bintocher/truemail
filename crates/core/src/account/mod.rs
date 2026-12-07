@@ -175,15 +175,24 @@ pub(crate) async fn transmit_with_backend(
         );
         return 1;
     }
-    match backend.append_sent(account_email, token, &raw).await {
+    let appended = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        backend.append_sent(account_email, token, &raw),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(crate::Error::classified_backend(
+            "append-sent",
+            ErrorKind::Timeout,
+            "сервер не подтвердил сохранение копии в Отправленных",
+        ))
+    });
+    match appended {
         Ok(()) => complete_send(db, account_email, operation.id).await,
         Err(error) => {
             // S-052: письмо получателю уже доставлено, поэтому повторяется
             // только добавление копии.
-            if let Err(write) = db
-                .fail_outbox_operation(operation.id, &error.to_string())
-                .await
-            {
+            if let Err(write) = record_sent_append_failure(db, operation.id, &error).await {
                 warn_send(
                     account_email,
                     operation.id,
@@ -197,11 +206,28 @@ pub(crate) async fn transmit_with_backend(
                 account = %crate::logging::mask_email(account_email),
                 operation = operation.id,
                 error_kind = error.code(),
-                "письмо доставлено; повтор продолжит только сохранение копии"
+                "письмо доставлено; сохранение копии в Отправленных не подтверждено"
             );
         }
     }
     1
+}
+
+async fn record_sent_append_failure(
+    db: &Db,
+    operation_id: i64,
+    error: &crate::Error,
+) -> Result<()> {
+    if matches!(
+        error.kind(),
+        ErrorKind::Timeout | ErrorKind::NetworkUnavailable
+    ) {
+        db.mark_send_uncertain(operation_id, &error.to_string())
+            .await
+    } else {
+        db.fail_outbox_operation(operation_id, &error.to_string())
+            .await
+    }
 }
 
 /// Закрыть успешную отправку. Отказ записи письма второй раз не отправляет:
@@ -967,6 +993,8 @@ pub enum ChangePasswordError {
     SecretStoreStateUnknown,
     #[error("смена пароля для этого аккаунта уже выполняется")]
     ChangeInProgress,
+    #[error("почтовый ящик занят. Повторите смену пароля после завершения текущей работы")]
+    AccountBusy,
     #[error("конфигурация аккаунта изменилась во время проверки")]
     AccountChanged,
     #[error("сервер недоступен: {0}")]
@@ -985,6 +1013,7 @@ impl ChangePasswordError {
             Self::SecretStoreWriteFailed => "secret_store_write_failed",
             Self::SecretStoreStateUnknown => "secret_store_state_unknown",
             Self::ChangeInProgress => "change_in_progress",
+            Self::AccountBusy => "account_work_busy",
             Self::AccountChanged => "account_changed",
             Self::BackendUnavailable(_) => "backend_unavailable",
         }
@@ -1000,7 +1029,7 @@ impl ChangePasswordError {
             Self::SecretStoreWriteFailed | Self::SecretStoreStateUnknown => {
                 Some("secret_store_error")
             }
-            Self::ChangeInProgress => None,
+            Self::ChangeInProgress | Self::AccountBusy => None,
             Self::BackendUnavailable(_) => Some("server_unavailable"),
         }
     }
@@ -1631,7 +1660,7 @@ impl AccountManager {
             self.remember_gmail_rate_limit(account, error).await;
         }
         let mut discovery = discovery_result?;
-        self.limit_gmail_history_import(account, &mut discovery)
+        self.limit_retained_remote_history(account, &mut discovery)
             .await?;
         let had_baseline = discovery
             .folders
@@ -2016,12 +2045,12 @@ impl AccountManager {
         })
     }
 
-    async fn limit_gmail_history_import(
+    async fn limit_retained_remote_history(
         &self,
         account: &Account,
         discovery: &mut crate::backend::ImapDiscovery,
     ) -> Result<()> {
-        if account.provider != Provider::Gmail {
+        if account.provider != Provider::Gmail && account.backend_kind != BackendKind::Jmap {
             return Ok(());
         }
         let Some(cutoff) = retention_cutoff_ms(account.retention_days) else {
@@ -2924,8 +2953,15 @@ impl AccountManager {
         let Some(operation) = self.db.claim_send_operation(account.id).await? else {
             return Ok(None);
         };
+        let account = match self.account_by_id(account.id).await {
+            Ok(account) => account,
+            Err(error) => {
+                record_send_rejection(&self.db, operation.id, &error).await;
+                return Ok(Some(0));
+            }
+        };
         Ok(Some(
-            self.transmit_queued_message(account, &operation).await?,
+            self.transmit_queued_message(&account, &operation).await?,
         ))
     }
 
@@ -2959,6 +2995,7 @@ impl AccountManager {
         if operations.is_empty() {
             return Ok(completed);
         }
+        let account = &self.account_by_id(account.id).await?;
         // Не трогаем transport/OAuth/quota gate, когда отправлять нечего.
         let token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
@@ -3017,6 +3054,9 @@ impl AccountManager {
                     self.db
                         .reject_outbox_operation(operation.id, &error.to_string())
                         .await
+                }
+                Err(error) if operation.op_kind == "append_sent" => {
+                    record_sent_append_failure(&self.db, operation.id, &error).await
                 }
                 Err(error) => {
                     // S-084: текст ошибки сервера маскируется и в журнале, и в
@@ -3692,7 +3732,10 @@ impl AccountManager {
             .password_change
             .try_lock()
             .map_err(|_| ChangePasswordError::ChangeInProgress)?;
-        let _lifecycle = work.lifecycle.write().await;
+        let _lifecycle =
+            tokio::time::timeout(std::time::Duration::from_secs(30), work.lifecycle.write())
+                .await
+                .map_err(|_| ChangePasswordError::AccountBusy)?;
         self.change_account_password_inner(account_id, &new_password, store)
             .await
     }
@@ -3891,13 +3934,26 @@ impl AccountManager {
         account: &Account,
     ) -> Result<std::collections::HashMap<String, crate::backend::FolderSyncCursor>> {
         let mut cursors = self.db.folder_sync_cursors(account.id).await?;
-        if account.backend_kind == BackendKind::Imap
-            && let Some(cache_folders) = self.db.account_cache_folders(account.id).await?
+        if account.provider != Provider::Gmail
+            && matches!(account.backend_kind, BackendKind::Imap | BackendKind::Jmap)
         {
-            let selected: std::collections::HashSet<_> = cache_folders.into_iter().collect();
-            for folder in self.db.list_folders(account.id).await? {
-                if let Some(cursor) = cursors.get_mut(&folder.remote_path) {
-                    cursor.metadata_only = !selected.contains(&folder.id);
+            let folders = self.db.account_cache_folders(account.id).await?;
+            let default = crate::backend::FolderSyncCursor {
+                metadata_only: folders.is_some(),
+                cache_body_bytes: Some(
+                    (self.db.limit(crate::model::LIMIT_BODY_PREFETCH_SIZE_MB) * BYTES_IN_MEGABYTE)
+                        as u64,
+                ),
+                retention_days: Some(account.retention_days),
+                ..Default::default()
+            };
+            cursors.insert(crate::backend::UNLISTED_FOLDER_CURSOR.into(), default);
+            if let Some(folders) = folders {
+                let selected: std::collections::HashSet<_> = folders.into_iter().collect();
+                for folder in self.db.list_folders(account.id).await? {
+                    if let Some(cursor) = cursors.get_mut(&folder.remote_path) {
+                        cursor.metadata_only = !selected.contains(&folder.id);
+                    }
                 }
             }
         }
@@ -3912,6 +3968,11 @@ impl AccountManager {
         let access_token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
         let mut cursors = self.mail_cursors(account).await?;
+        if !matches!(mode, MailSyncMode::Regular)
+            && let Some(default) = cursors.get_mut(crate::backend::UNLISTED_FOLDER_CURSOR)
+        {
+            default.bounded_pass = true;
+        }
         if let MailSyncMode::Manual { folder_path } = mode {
             // IMAP без QRESYNC возвращает удаления только при сверке UID.
             // Принудительно сверяем открытую папку или все папки для общего списка.
@@ -3925,14 +3986,9 @@ impl AccountManager {
             }
         }
         let mut warnings = Vec::new();
-        // Имена и счётчики папок появляются в UI сразу, пока тела писем и DAV
-        // коллекции загружаются параллельно.
-        if !matches!(
-            mode,
-            MailSyncMode::Manual {
-                folder_path: Some(_)
-            }
-        ) {
+        // Обзорный фоновый проход может сохранить счётчики раньше тел.
+        // Первая и ручная проверки сразу начинают чтение выбранной области.
+        if matches!(mode, MailSyncMode::Regular) {
             match self
                 .mail_network_read(
                     account.id,
@@ -3969,7 +4025,8 @@ impl AccountManager {
             .await;
         let mail_folders = match imap_result {
             Ok(mut imap) => {
-                self.limit_gmail_history_import(account, &mut imap).await?;
+                self.limit_retained_remote_history(account, &mut imap)
+                    .await?;
                 if matches!(
                     mode,
                     MailSyncMode::Manual {
