@@ -5502,6 +5502,9 @@ impl Db {
         flagged: bool,
         sets_flagged: bool,
     ) -> Result<()> {
+        if let Some(remote_id) = remote_id {
+            supersede_failed_jmap_flag(tx, account_id, remote_id, sets_flagged).await?;
+        }
         // Прежняя незавершённая операция пересобирается целиком, и её обещание
         // об изменении важности наследуется: иначе отметка о прочтении
         // отменила бы придержку значения сервера для ещё не отправленного
@@ -8378,6 +8381,53 @@ impl Db {
         }
         Ok(())
     }
+}
+
+/// Новое действие пользователя заменяет отклонённое намерение по тому же
+/// полю во всех проекциях JMAP Email. Другое поле остаётся на ручной повтор.
+async fn supersede_failed_jmap_flag(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    remote_id: &str,
+    sets_flagged: bool,
+) -> Result<()> {
+    let (flag, other, other_value) = if sets_flagged {
+        ("$.sets_flagged", "$.sets_seen", "$.seen")
+    } else {
+        ("$.sets_seen", "$.sets_flagged", "$.flagged")
+    };
+    let failed: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT op.id, coalesce(json_extract(op.payload,?),1)=1
+                         AND coalesce(json_type(op.payload,?),'') IN ('true','false')
+         FROM outbox_ops op JOIN accounts a ON a.id=op.account_id
+         WHERE op.account_id=? AND a.backend_kind='jmap' AND op.op_kind='flag'
+           AND op.status='failed' AND json_extract(op.payload,'$.remote_id')=?
+           AND coalesce(json_extract(op.payload,?),1)=1",
+    )
+    .bind(other)
+    .bind(other_value)
+    .bind(account_id)
+    .bind(remote_id)
+    .bind(flag)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (id, keep_other) in failed {
+        if keep_other {
+            sqlx::query(
+                "UPDATE outbox_ops SET payload=json_set(payload,?,json('false')) WHERE id=?",
+            )
+            .bind(flag)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM outbox_ops WHERE id=?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn remember_dav_base(

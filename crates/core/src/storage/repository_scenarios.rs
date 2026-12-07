@@ -1216,6 +1216,125 @@ async fn check_expired_jmap_flag_owner(restore_expired: bool, different_account:
 }
 
 #[tokio::test]
+async fn successful_jmap_flag_replaces_only_the_repeated_failed_intent() {
+    for keep_failed_read in [false, true] {
+        let db = open_test_db("superseded-jmap-flag").await;
+        let account = seed_account(&db, "superseded-flag@example.test").await;
+        sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+            .bind(account)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let old_folder = seed_folder(&db, account, "Old", None).await;
+        let new_folder = seed_folder(&db, account, "New", None).await;
+        let decoy_folder = seed_folder(&db, account, "Decoy", None).await;
+        let mail = |folder: &str, remote: &str, flagged| DiscoveredMessage {
+            received_at_ms: None,
+            folder_path: folder.into(),
+            uid: 7,
+            uidvalidity: None,
+            remote_id: Some(remote.into()),
+            size: None,
+            seen: false,
+            flagged,
+            answered: false,
+            draft: false,
+            raw: CACHED_JMAP_MIME.to_vec(),
+            body_fetched: true,
+            has_attachments: None,
+        };
+        let message = |folder| {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE folder_id=?")
+                .bind(folder)
+                .fetch_one(&db.pool)
+        };
+        let flag_id = |message| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM outbox_ops WHERE message_id=? AND op_kind='flag'",
+            )
+            .bind(message)
+            .fetch_one(&db.pool)
+        };
+        db.save_discovered_messages(
+            account,
+            &[
+                mail("Old", "exact", false),
+                mail("New", "exact", true),
+                mail("Decoy", "different", false),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+        let old_message = message(old_folder).await.unwrap();
+        let new_message = message(new_folder).await.unwrap();
+        let decoy_message = message(decoy_folder).await.unwrap();
+        if keep_failed_read {
+            db.mark_seen(old_message, true).await.unwrap();
+        }
+        db.mark_flagged(old_message, true).await.unwrap();
+        let old_flag = flag_id(old_message).await.unwrap();
+        db.reject_outbox_operation(old_flag, "Звёздочка отклонена")
+            .await
+            .unwrap();
+        db.mark_flagged(decoy_message, true).await.unwrap();
+        let decoy_flag = flag_id(decoy_message).await.unwrap();
+        db.reject_outbox_operation(decoy_flag, "Отказ для другого письма")
+            .await
+            .unwrap();
+
+        db.mark_flagged(new_message, false).await.unwrap();
+        let replacement = db
+            .claim_outbox_operations(account, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(replacement.message_id, Some(new_message));
+        db.complete_outbox_operation(&replacement).await.unwrap();
+        let failed_old: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM outbox_ops WHERE id=? AND status='failed'")
+                .bind(old_flag)
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(failed_old.is_some(), keep_failed_read);
+        if let Some(payload) = failed_old {
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["sets_seen"], true);
+            assert_eq!(payload["sets_flagged"], false);
+        }
+        let untouched: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE id=? AND status='failed' AND json_extract(payload,'$.sets_flagged')=1)")
+            .bind(decoy_flag).fetch_one(&db.pool).await.unwrap();
+        assert!(untouched);
+
+        db.delete_folder_local(old_folder).await.unwrap();
+        assert!(
+            !db.get_message_for_display(new_message)
+                .await
+                .unwrap()
+                .meta
+                .flags
+                .flagged
+        );
+        db.delete_folder_local(new_folder).await.unwrap();
+        let returned = seed_folder(&db, account, "Returned", None).await;
+        db.save_discovered_messages(account, &[mail("Returned", "exact", false)], false)
+            .await
+            .unwrap();
+        let returned = message(returned).await.unwrap();
+        let flags = db
+            .get_message_for_display(returned)
+            .await
+            .unwrap()
+            .meta
+            .flags;
+        assert!(!flags.flagged);
+        assert_eq!(flags.seen, keep_failed_read);
+        db.close().await;
+    }
+}
+
+#[tokio::test]
 async fn cache_policy_counts_a_gmail_message_once_and_limits_background_folders() {
     let db = open_test_db("cache-policy-folders").await;
     let account = seed_account(&db, "cache@example.test").await;
