@@ -870,6 +870,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, html);
+        db.close().await;
     }
 
     /// Уже применённая миграция неизменна. Если её текст правят задним числом,
