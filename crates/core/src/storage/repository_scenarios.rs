@@ -340,6 +340,118 @@ async fn jmap_traits_follow_the_oldest_confirmed_projection() {
 }
 
 #[tokio::test]
+async fn deleted_jmap_messages_do_not_transfer_traits_by_rfc_message_id() {
+    for remove_folder in [false, true] {
+        let db = open_test_db("jmap-delete-traits").await;
+        let account = seed_account(&db, "delete@example.test").await;
+        sqlx::query("UPDATE accounts SET backend_kind='jmap' WHERE id=?")
+            .bind(account)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let source_folder = seed_folder(&db, account, "Source", None).await;
+        seed_folder(&db, account, "Remaining", None).await;
+        let mail = |folder: &str, remote: &str, header: &str, uid| DiscoveredMessage {
+            received_at_ms: None,
+            folder_path: folder.into(),
+            uid,
+            uidvalidity: None,
+            remote_id: Some(remote.into()),
+            size: None,
+            seen: true,
+            flagged: false,
+            answered: false,
+            draft: false,
+            has_attachments: None,
+            body_fetched: true,
+            raw: format!("Message-ID: <{header}@example.test>\r\nSubject: Test\r\n\r\nBody")
+                .into_bytes(),
+        };
+        db.save_discovered_messages(
+            account,
+            &[
+                mail("Source", "deleted-with-decoy", "shared-header", 7),
+                mail("Source", "deleted-before-decoy", "reused-header", 8),
+                mail("Remaining", "existing-unrelated", "shared-header", 7),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+        let sources: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
+            .bind(source_folder)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        db.set_messages_pinned(&sources, true).await.unwrap();
+        let label = db.create_label("Пометка", "#224488").await.unwrap();
+        for id in &sources {
+            db.toggle_message_label(*id, label, true).await.unwrap();
+            db.save_message_task(&MessageTaskInput {
+                message_id: *id,
+                start_at: None,
+                due_at: Some("2030-01-01T10:00:00Z".into()),
+                reminder_at: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        if remove_folder {
+            assert_eq!(
+                db.reconcile_discovered_folders(
+                    account,
+                    &[discovered_folder("Remaining", "Remaining", None)]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        } else {
+            assert_eq!(
+                db.reconcile_exact_remote_projections(
+                    account,
+                    &[],
+                    &["deleted-with-decoy".into(), "deleted-before-decoy".into()],
+                    None,
+                    &[],
+                )
+                .await
+                .unwrap(),
+                2
+            );
+        }
+        db.save_discovered_messages(
+            account,
+            &[mail("Remaining", "later-unrelated", "reused-header", 8)],
+            false,
+        )
+        .await
+        .unwrap();
+        let survivors: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE account_id=?")
+            .bind(account)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(survivors.len(), 2);
+        for id in survivors {
+            assert!(!sources.contains(&id));
+            assert!(
+                db.get_message_for_display(id)
+                    .await
+                    .unwrap()
+                    .meta
+                    .pinned_at
+                    .is_none()
+            );
+            assert!(db.message_label_ids(id).await.unwrap().is_empty());
+            assert!(db.get_message_task(id).await.unwrap().is_none());
+        }
+        db.close().await;
+    }
+}
+
+#[tokio::test]
 async fn cache_policy_counts_a_gmail_message_once_and_limits_background_folders() {
     let db = open_test_db("cache-policy-folders").await;
     let account = seed_account(&db, "cache@example.test").await;

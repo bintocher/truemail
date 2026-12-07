@@ -1975,21 +1975,23 @@ impl Db {
                 .await?;
                 blob_refs.extend(attachments);
                 blob_refs.extend(raw_ref);
-                let confirmed_target = if is_jmap {
-                    confirmed_jmap_projection(&mut tx, id, |path| {
-                        !should_delete(&remote_id, path)
-                            && (desired
-                                .get(remote_id.as_str())
-                                .is_some_and(|paths| paths.contains(path))
-                                || exact_folders
-                                    .get(path)
-                                    .is_some_and(|ids| ids.contains(remote_id.as_str())))
-                    })
-                    .await?
+                let destination = if is_jmap {
+                    TraitDestination::JmapProjection(
+                        confirmed_jmap_projection(&mut tx, id, |path| {
+                            !should_delete(&remote_id, path)
+                                && (desired
+                                    .get(remote_id.as_str())
+                                    .is_some_and(|paths| paths.contains(path))
+                                    || exact_folders
+                                        .get(path)
+                                        .is_some_and(|ids| ids.contains(remote_id.as_str())))
+                        })
+                        .await?,
+                    )
                 } else {
-                    None
+                    TraitDestination::RfcMessageId(None)
                 };
-                preserve_message_traits_to(&mut tx, id, &limits, None, confirmed_target).await?;
+                preserve_message_traits_to(&mut tx, id, &limits, destination).await?;
                 sqlx::query("DELETE FROM messages WHERE id=?")
                     .bind(id)
                     .execute(&mut *tx)
@@ -9047,7 +9049,13 @@ async fn preserve_message_traits(
     limits: &LimitSet,
     target_folder: Option<i64>,
 ) -> Result<()> {
-    preserve_message_traits_to(tx, message_id, limits, target_folder, None).await
+    preserve_message_traits_to(
+        tx,
+        message_id,
+        limits,
+        TraitDestination::RfcMessageId(target_folder),
+    )
+    .await
 }
 
 /// У проекций JMAP один серверный ID. Берём самую раннюю из тех, что
@@ -9069,13 +9077,24 @@ async fn confirmed_jmap_projection(
         .map(|(id, _)| id))
 }
 
+enum TraitDestination {
+    RfcMessageId(Option<i64>),
+    JmapProjection(Option<i64>),
+}
+
 async fn preserve_message_traits_to(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     message_id: i64,
     limits: &LimitSet,
-    target_folder: Option<i64>,
-    confirmed_target: Option<i64>,
+    destination: TraitDestination,
 ) -> Result<()> {
+    let (target_folder, confirmed_target) = match destination {
+        TraitDestination::RfcMessageId(folder) => (folder, None),
+        TraitDestination::JmapProjection(Some(id)) => (None, Some(id)),
+        // JMAP различает письма по серверному ID. При подтверждённом
+        // удалении чужое письмо с таким же Message-ID не получает приметы.
+        TraitDestination::JmapProjection(None) => return Ok(()),
+    };
     #[derive(sqlx::FromRow)]
     struct Source {
         account_id: i64,
@@ -10162,12 +10181,14 @@ async fn remove_discovered_folder(
         .fetch_all(&mut **tx)
         .await?;
     for message_id in messages {
-        let confirmed_target = if let Some(active) = active_jmap_paths {
-            confirmed_jmap_projection(tx, message_id, |path| active.contains(path)).await?
+        let destination = if let Some(active) = active_jmap_paths {
+            TraitDestination::JmapProjection(
+                confirmed_jmap_projection(tx, message_id, |path| active.contains(path)).await?,
+            )
         } else {
-            None
+            TraitDestination::RfcMessageId(None)
         };
-        preserve_message_traits_to(tx, message_id, limits, None, confirmed_target).await?;
+        preserve_message_traits_to(tx, message_id, limits, destination).await?;
     }
     sqlx::query("DELETE FROM folders WHERE id=?")
         .bind(folder_id)

@@ -747,15 +747,15 @@ impl JmapBackend {
                 if result.full
                     && let Some(known) = known
                 {
-                    // При утрате дельты проверяем флаги всех известных писем
-                    // в окне. Первый или ручной проход сохраняет старый
-                    // курсор, если фоновой сверке ещё осталось что проверить.
+                    // Дата ограничивает поиск новых писем, но известные
+                    // письма видны и за пределами окна. Ограниченный проход
+                    // сохраняет курсор, пока не проверены все их флаги.
                     let cap = if bounded {
-                        archive.len().min(EMAIL_QUERY_PAGE_SIZE)
+                        result.ids.len().min(EMAIL_QUERY_PAGE_SIZE)
                     } else {
-                        archive.len()
+                        result.ids.len()
                     };
-                    let (current, deferred) = archive.split_at(cap);
+                    let (current, deferred) = result.ids.split_at(cap);
                     changed_ids.extend(
                         current
                             .iter()
@@ -2418,12 +2418,16 @@ mod tests {
                 "Email/queryChanges" => json!({"newQueryState":"q1","added":[],"removed":[]}),
                 "Email/query" => {
                     let position = call[1]["position"].as_u64().unwrap() as usize;
-                    let total = if call[1]["filter"]["inMailbox"] == "inbox-id" {600} else {0};
+                    let total = if call[1]["filter"]["inMailbox"] != "inbox-id" { 0 }
+                        else if !call[1]["filter"]["after"].is_null() { 1 } else { 600 };
                     let ids = (position..(position + EMAIL_QUERY_PAGE_SIZE).min(total)).map(|id| format!("archived-{id}")).collect::<Vec<_>>();
                     json!({"queryState":"q1","position":position,"total":total,"ids":ids})
                 }
                 "Email/get" => {
-                    let list = call[1]["ids"].as_array().into_iter().flatten().map(|id| json!({"id":id,"mailboxIds":{"inbox-id":true},"receivedAt":"2020-01-01T10:00:00Z","keywords":{"$seen":full}})).collect::<Vec<_>>();
+                    let recent = chrono::Utc::now().to_rfc3339();
+                    let list = call[1]["ids"].as_array().into_iter().flatten().map(|id| json!({
+                        "id":id,"mailboxIds":{"inbox-id":true},"receivedAt":if id == "archived-0" {recent.as_str()} else {"2020-01-01T10:00:00Z"},"keywords":{"$seen":full}
+                    })).collect::<Vec<_>>();
                     json!({"state":if full {"e2"} else {"e1"},"list":list})
                 }
                 _ => return mock_api(Json(request)).await,
@@ -2498,6 +2502,8 @@ mod tests {
                     .filter_map(|message| message.remote_id),
             );
         fallback.store(true, Ordering::SeqCst);
+        // С конечным сроком запрос архива содержит только одно свежее письмо.
+        // Прежние 599 остаются в локальном списке и тоже меняются на сервере.
         cursors.insert(
             super::super::UNLISTED_FOLDER_CURSOR.into(),
             FolderSyncCursor {
@@ -2506,7 +2512,7 @@ mod tests {
             },
         );
         let first = backend
-            .discover("user@example.test", "password", &cursors, 0)
+            .discover("user@example.test", "password", &cursors, 30)
             .await
             .unwrap();
         assert_eq!(first.messages.len(), 500);
@@ -2518,7 +2524,7 @@ mod tests {
         );
         cursors.remove(super::super::UNLISTED_FOLDER_CURSOR);
         let background = backend
-            .discover("user@example.test", "password", &cursors, 0)
+            .discover("user@example.test", "password", &cursors, 30)
             .await
             .unwrap();
         assert_eq!(background.messages.len(), 600);
