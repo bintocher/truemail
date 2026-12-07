@@ -53,6 +53,7 @@ pub struct DiscoveredFlagUpdate {
 
 #[derive(Debug)]
 pub struct DiscoveredMessage {
+    pub received_at_ms: Option<i64>,
     pub folder_path: String,
     pub uid: u32,
     pub uidvalidity: Option<u32>,
@@ -1696,6 +1697,7 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
             let Some(raw) = fetch.body() else { continue };
             let flags: Vec<_> = fetch.flags().collect();
             messages.push(DiscoveredMessage {
+                received_at_ms: None,
                 folder_path: folder.remote_path.clone(),
                 uid,
                 uidvalidity: mailbox.uid_validity,
@@ -2568,6 +2570,7 @@ async fn fetch_older_messages(
         let Some(raw) = fetch.body() else { continue };
         let flags: Vec<_> = fetch.flags().collect();
         messages.push(DiscoveredMessage {
+            received_at_ms: None,
             folder_path: folder_path.to_owned(),
             uid,
             uidvalidity: mailbox.uid_validity,

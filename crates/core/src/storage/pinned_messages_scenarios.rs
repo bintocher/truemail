@@ -105,6 +105,7 @@ fn discovered(folder: &str, uid: u32, message_id: &str) -> DiscoveredMessage {
         "From: Начальник <boss@example.test>\r\nTo: me@example.test\r\nSubject: Договор\r\nMessage-ID: {message_id}\r\nDate: Mon, 14 Sep 2026 10:00:00 +0000\r\n\r\nТекст письма\r\n"
     );
     DiscoveredMessage {
+        received_at_ms: None,
         uidvalidity: None,
         folder_path: folder.to_owned(),
         uid,
@@ -297,6 +298,7 @@ async fn cache_pruning_keeps_pinned_messages() {
     let plain = seed_message(&db, account, inbox, 2, "<plain@example.test>", 40).await;
     pin(&db, pinned).await;
 
+    db.set_account_retention(account, 30).await.unwrap();
     db.prune_cached_messages(account, 30)
         .await
         .expect("очистка кэша");

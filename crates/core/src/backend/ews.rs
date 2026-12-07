@@ -1852,6 +1852,7 @@ fn parse_messages(xml: &str, folder_path: &str) -> Result<Vec<DiscoveredMessage>
             }
         };
         messages.push(DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: folder_path.to_owned(),
             uid: stable_uid(id),

@@ -462,6 +462,7 @@ impl JmapBackend {
                     continue;
                 }
                 messages.push(DiscoveredMessage {
+                    received_at_ms: None,
                     uidvalidity: None,
                     folder_path: mailbox_id.to_owned(),
                     uid: stable_uid(&id),

@@ -26,6 +26,7 @@ fn discovered(uid: u32) -> DiscoveredMessage {
          Текст письма\r\n"
     );
     DiscoveredMessage {
+        received_at_ms: None,
         uidvalidity: None,
         folder_path: "INBOX".to_owned(),
         uid,
@@ -108,6 +109,7 @@ async fn changed_uidvalidity_rebinds_failed_action_without_an_automatic_retry() 
         sync_token: Some("imap-reconcile:1".into()),
     };
     let original = crate::backend::DiscoveredMessage {
+        received_at_ms: None,
         uidvalidity: Some(20),
         remote_id: None,
         ..discovered(10)
@@ -171,6 +173,7 @@ async fn changed_uidvalidity_rebinds_failed_action_without_an_automatic_retry() 
         .await
         .unwrap();
     let copy = crate::backend::DiscoveredMessage {
+        received_at_ms: None,
         folder_path: "Archive".into(),
         uid: 3,
         uidvalidity: Some(92),
@@ -183,12 +186,14 @@ async fn changed_uidvalidity_rebinds_failed_action_without_an_automatic_retry() 
     db.rebind_stale_imap_operations(account).await.unwrap();
     assert!(db.retry_failed_operation(operation_id).await.is_err());
     let unrelated = crate::backend::DiscoveredMessage {
+        received_at_ms: None,
         uid: 10,
         uidvalidity: Some(21),
         remote_id: None,
         ..discovered(99)
     };
     let matching = crate::backend::DiscoveredMessage {
+        received_at_ms: None,
         uid: 25,
         uidvalidity: Some(21),
         remote_id: None,

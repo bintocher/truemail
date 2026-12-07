@@ -1012,48 +1012,86 @@ impl Db {
         if days <= 0 {
             return Ok(0);
         }
-        let cutoff = format!("-{days} days");
+        let Some(cutoff) = chrono::TimeDelta::try_days(days)
+            .and_then(|duration| chrono::Utc::now().checked_sub_signed(duration))
+        else {
+            return Ok(0);
+        };
+        let cutoff = cutoff.timestamp_millis();
         let limits = self.limit_set();
-        let mut tx = self.begin_write().await?;
+        // Ограничиваем и число записей в транзакции, и весь объём текущей
+        // очистки. Сообщения, пришедшие во время прохода, остаются до следующего.
+        let batch = limits.get(LIMIT_PURGE_BATCH).clamp(1, 200);
+        let high_water: Option<i64> =
+            sqlx::query_scalar("SELECT max(id) FROM messages WHERE account_id=?")
+                .bind(account_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let Some(high_water) = high_water else {
+            return Ok(0);
+        };
         // Чистим только входящие/архив/спам/корзину и папки без роли. Отправленные,
         // черновики и исходящие - пользовательский контент, их не трогаем никогда.
-        let old: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT m.id, m.raw_blob_ref FROM messages m \
+        let mut after = i64::MIN;
+        let mut removed = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let started = std::time::Instant::now();
+            let old: Vec<(i64, Option<String>)> = sqlx::query_as(
+                "SELECT m.id, m.raw_blob_ref FROM messages m \
              JOIN folders f ON f.id = m.folder_id \
-             WHERE m.account_id = ? AND m.date IS NOT NULL AND m.date < datetime('now', ?) \
+             WHERE m.account_id = ? AND m.id > ? AND m.id <= ? \
+             AND coalesce(m.received_at_ms, unixepoch(m.date) * 1000) < ? \
+             AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=m.account_id AND a.enabled=1 AND a.retention_days=?) \
              AND m.pinned_at IS NULL \
              AND m.draft=0 AND m.snoozed_until IS NULL \
              AND NOT EXISTS(SELECT 1 FROM message_tasks t WHERE t.message_id=m.id \
                             AND t.state IN ('active','detached')) \
              AND NOT EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id=m.id) \
              AND NOT EXISTS(SELECT 1 FROM outbox_ops o WHERE o.message_id=m.id) \
-             AND (f.role IS NULL OR f.role NOT IN ('sent','drafts','outbox'))",
-        )
-        .bind(account_id)
-        .bind(&cutoff)
-        .fetch_all(&mut *tx)
-        .await?;
-        if old.is_empty() {
-            return Ok(0);
-        }
-        let mut refs = Vec::new();
-        for (id, raw_ref) in &old {
-            let atts: Vec<(Option<String>,)> =
-                sqlx::query_as("SELECT blob_ref FROM attachments WHERE message_id = ?")
+             AND (f.role IS NULL OR f.role NOT IN ('sent','drafts','outbox')) \
+             ORDER BY m.id LIMIT ?",
+            )
+            .bind(account_id)
+            .bind(after)
+            .bind(high_water)
+            .bind(cutoff)
+            .bind(days)
+            .bind(batch)
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some((last, _)) = old.last() else {
+                tx.commit().await?;
+                return Ok(removed);
+            };
+            after = *last;
+            let ids = old.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            let mut refs: Vec<String> = sqlx::query_scalar(
+                "SELECT blob_ref FROM attachments
+                 WHERE blob_ref IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(serde_json::to_string(&ids)?)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, raw_ref) in old {
+                refs.extend(raw_ref);
+                preserve_message_traits(&mut tx, id, &limits, None).await?;
+                sqlx::query("DELETE FROM messages WHERE id = ?")
                     .bind(id)
-                    .fetch_all(&mut *tx)
+                    .execute(&mut *tx)
                     .await?;
-            refs.extend(atts.into_iter().filter_map(|(reference,)| reference));
-            refs.extend(raw_ref.iter().cloned());
-            preserve_message_traits(&mut tx, *id, &limits, None).await?;
-            sqlx::query("DELETE FROM messages WHERE id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            }
+            tx.commit().await?;
+            removed += ids.len();
+            tracing::debug!(
+                account_id,
+                deleted = ids.len(),
+                tx_ms = started.elapsed().as_millis() as u64,
+                "порция очистки кэша завершена"
+            );
+            tokio::task::yield_now().await;
+            self.release_mail_blobs(refs).await;
         }
-        tx.commit().await?;
-        self.release_mail_blobs(refs).await;
-        Ok(old.len())
     }
 
     /// Сохранить обнаруженные (или заданные вручную) базовые адреса
@@ -2976,14 +3014,15 @@ impl Db {
                     // backfilled намеренно не входит в DO UPDATE SET: письмо,
                     // уже лежавшее в базе, не должно стать "догруженным" из-за
                     // перекрытия страниц - иначе правила его больше не увидят.
-                    "INSERT INTO messages(account_id, folder_id, uid, remote_id, rfc822_message_id, in_reply_to, references_ids, from_name, from_addr, to_addrs, cc_addrs, subject, preview, date, size, seen, flagged, answered, draft, has_attachments, dkim_pass, spf_pass, dmarc_pass, raw_blob_ref, body_fetched, backfilled, is_newsletter, auto_submitted, precedence, return_path_empty, auto_response_suppress, reply_to_addrs, silence_headers_known, imap_uidvalidity, id)
-                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    "INSERT INTO messages(account_id, folder_id, uid, remote_id, rfc822_message_id, in_reply_to, references_ids, from_name, from_addr, to_addrs, cc_addrs, subject, preview, date, size, seen, flagged, answered, draft, has_attachments, dkim_pass, spf_pass, dmarc_pass, raw_blob_ref, body_fetched, backfilled, is_newsletter, auto_submitted, precedence, return_path_empty, auto_response_suppress, reply_to_addrs, silence_headers_known, imap_uidvalidity, id, received_at_ms)
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                      ON CONFLICT(folder_id, uid) DO UPDATE SET
                         imap_uidvalidity=coalesce(excluded.imap_uidvalidity,messages.imap_uidvalidity),
                         remote_id=coalesce(excluded.remote_id,messages.remote_id), rfc822_message_id=excluded.rfc822_message_id, in_reply_to=excluded.in_reply_to,
                         references_ids=excluded.references_ids, from_name=excluded.from_name,
                         from_addr=excluded.from_addr, to_addrs=excluded.to_addrs, cc_addrs=excluded.cc_addrs,
                         subject=excluded.subject, preview=excluded.preview, date=excluded.date, size=excluded.size,
+                        received_at_ms=coalesce(excluded.received_at_ms,messages.received_at_ms),
                         seen=excluded.seen,
                         flagged=CASE WHEN EXISTS(
                             SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
@@ -3026,6 +3065,7 @@ impl Db {
                 .bind(silence.known as i64)
                 .bind(uidvalidity)
                 .bind(local_id)
+                .bind(source.received_at_ms)
                 .execute(&mut *tx).await?;
                 active_refs.insert(effective_ref.clone());
                 if preserve_full_body {
@@ -4236,7 +4276,8 @@ impl Db {
              FROM messages m JOIN folders f ON f.id = m.folder_id
              WHERE m.account_id = ? AND m.body_fetched = 0
                AND (m.size IS NULL OR m.size <= ?)
-               AND (? IS NULL OR (m.date IS NOT NULL AND m.date >= datetime('now', ?)))
+               AND (? IS NULL OR coalesce(m.received_at_ms, unixepoch(m.date) * 1000)
+                    >= unixepoch('now', ?) * 1000)
              ORDER BY m.date DESC, m.id DESC LIMIT ?",
         )
         .bind(account_id)
@@ -12400,6 +12441,7 @@ mod charset_repair_tests {
         db.save_discovered_messages(
             account_id,
             &[crate::backend::DiscoveredMessage {
+                received_at_ms: None,
                 uidvalidity: None,
                 folder_path: "INBOX".into(),
                 uid: 1,

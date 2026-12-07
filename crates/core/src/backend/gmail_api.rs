@@ -224,6 +224,23 @@ struct GmailSyncCursor {
     backfill_page_token: Option<String>,
     #[serde(default)]
     backfill_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backfill_window: Option<GmailBackfillWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GmailBackfillWindow {
+    days: i64,
+    since_ms: Option<i64>,
+}
+
+impl GmailBackfillWindow {
+    fn query(&self) -> Option<String> {
+        // Запрашиваем с перекрытием секунды, точную границу проверяем по
+        // internalDate. При смене страницы эта строка должна быть прежней.
+        self.since_ms
+            .map(|since| format!("after:{}", since.div_euclid(1000).saturating_sub(1)))
+    }
 }
 
 impl GmailSyncCursor {
@@ -233,7 +250,29 @@ impl GmailSyncCursor {
             history_id,
             backfill_page_token: None,
             backfill_complete: false,
+            backfill_window: None,
         }
+    }
+
+    fn prepare_backfill(&mut self, days: i64, now: chrono::DateTime<chrono::Utc>) {
+        let days = days.max(0);
+        if self
+            .backfill_window
+            .as_ref()
+            .is_some_and(|window| window.days == days)
+        {
+            return;
+        }
+        let since_ms = if days == 0 {
+            None
+        } else {
+            chrono::TimeDelta::try_days(days)
+                .and_then(|duration| now.checked_sub_signed(duration))
+                .map(|since| since.timestamp_millis())
+        };
+        self.backfill_window = Some(GmailBackfillWindow { days, since_ms });
+        self.backfill_page_token = None;
+        self.backfill_complete = false;
     }
 }
 
@@ -254,6 +293,7 @@ fn decode_sync_cursor(value: Option<&str>) -> Option<GmailSyncCursor> {
             history_id: value.to_owned(),
             backfill_page_token: None,
             backfill_complete: true,
+            backfill_window: None,
         }),
     }
 }
@@ -276,6 +316,15 @@ struct RawMessage {
     snippet: String,
     #[serde(default)]
     payload: GmailPayload,
+    #[serde(default)]
+    internal_date: Option<String>,
+}
+
+impl RawMessage {
+    fn received_at_ms(&self) -> Option<i64> {
+        let timestamp = self.internal_date.as_deref()?.parse().ok()?;
+        chrono::DateTime::from_timestamp_millis(timestamp).map(|_| timestamp)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -672,22 +721,44 @@ async fn profile_history_id(client: &Client, access_token: &str) -> Result<Strin
     Ok(profile.history_id)
 }
 
-async fn list_backfill_page(
+struct GmailListScope<'a> {
+    query: Option<&'a str>,
+    label: Option<&'a str>,
+    include_spam_trash: bool,
+}
+
+fn message_list_url(
+    page_token: Option<&str>,
+    page_size: u32,
+    scope: GmailListScope<'_>,
+) -> Result<Url> {
+    let mut list_url = url(&["messages"])?;
+    let mut params = list_url.query_pairs_mut();
+    params.append_pair("maxResults", &page_size.to_string());
+    if scope.include_spam_trash {
+        params.append_pair("includeSpamTrash", "true");
+    }
+    if let Some(query) = scope.query {
+        params.append_pair("q", query);
+    }
+    if let Some(label) = scope.label {
+        params.append_pair("labelIds", label);
+    }
+    if let Some(page_token) = page_token {
+        params.append_pair("pageToken", page_token);
+    }
+    drop(params);
+    Ok(list_url)
+}
+
+async fn list_message_page(
     client: &Client,
     access_token: &str,
     page_token: Option<&str>,
     page_size: u32,
+    scope: GmailListScope<'_>,
 ) -> Result<(Vec<String>, Option<String>)> {
-    let mut list_url = url(&["messages"])?;
-    list_url
-        .query_pairs_mut()
-        .append_pair("maxResults", &page_size.to_string())
-        .append_pair("includeSpamTrash", "true");
-    if let Some(page_token) = page_token {
-        list_url
-            .query_pairs_mut()
-            .append_pair("pageToken", page_token);
-    }
+    let list_url = message_list_url(page_token, page_size, scope)?;
     let listed: MessageList = request(client, Method::GET, list_url, access_token, None)
         .await?
         .json()
@@ -712,7 +783,19 @@ async fn mailbox_snapshot(client: &Client, access_token: &str) -> Result<HashSet
     let mut seen_pages = HashSet::new();
     let mut next = None;
     loop {
-        let (page, token) = list_backfill_page(client, access_token, next.as_deref(), 500).await?;
+        // Снимок нужен для удалений на сервере и включает весь ящик.
+        let (page, token) = list_message_page(
+            client,
+            access_token,
+            next.as_deref(),
+            500,
+            GmailListScope {
+                query: None,
+                label: None,
+                include_spam_trash: true,
+            },
+        )
+        .await?;
         ids.extend(page);
         let Some(token) = token else { return Ok(ids) };
         if !seen_pages.insert(token.clone()) {
@@ -923,6 +1006,7 @@ fn project_messages(
         destinations.dedup();
         for folder_path in destinations {
             messages.push(DiscoveredMessage {
+                received_at_ms: message.received_at_ms(),
                 folder_path,
                 uidvalidity: None,
                 uid: stable_uid(&message.id),
@@ -944,6 +1028,7 @@ fn project_messages(
 pub async fn discover(
     access_token: &str,
     cursors: &HashMap<String, FolderSyncCursor>,
+    retention_days: Option<i64>,
 ) -> Result<ImapDiscovery> {
     let client = client()?;
     let mut folders = discover_folders(access_token).await?;
@@ -998,30 +1083,77 @@ pub async fn discover(
     };
 
     let history_count = ids.len();
+    let history_ids = ids.iter().cloned().collect::<HashSet<_>>();
     let mut backfill_count = 0;
-    if !cursor.backfill_complete {
-        let (backfill_ids, next_page_token) = list_backfill_page(
-            &client,
-            access_token,
-            cursor.backfill_page_token.as_deref(),
-            BACKFILL_PAGE_SIZE,
-        )
-        .await?;
-        backfill_count = backfill_ids.len();
-        ids.extend(backfill_ids);
-        cursor.backfill_page_token = next_page_token;
-        cursor.backfill_complete = cursor.backfill_page_token.is_none();
+    if let Some(days) = retention_days {
+        cursor.prepare_backfill(days, chrono::Utc::now());
+        if !cursor.backfill_complete {
+            let query = cursor
+                .backfill_window
+                .as_ref()
+                .and_then(GmailBackfillWindow::query);
+            let list = |token| {
+                list_message_page(
+                    &client,
+                    access_token,
+                    token,
+                    BACKFILL_PAGE_SIZE,
+                    GmailListScope {
+                        query: query.as_deref(),
+                        label: None,
+                        include_spam_trash: true,
+                    },
+                )
+            };
+            let (backfill_ids, next_page_token) =
+                match list(cursor.backfill_page_token.as_deref()).await {
+                    Err(error)
+                        if cursor.backfill_page_token.is_some()
+                            && error.response_code() == Some(400) =>
+                    {
+                        // Сброс страницы архива не затрагивает историю изменений.
+                        list(None).await?
+                    }
+                    result => result?,
+                };
+            if next_page_token.is_some() && next_page_token == cursor.backfill_page_token {
+                return Err(Error::Other("Gmail повторил страницу архива".into()));
+            }
+            backfill_count = backfill_ids.len();
+            ids.extend(backfill_ids);
+            cursor.backfill_page_token = next_page_token;
+            cursor.backfill_complete = cursor.backfill_page_token.is_none();
+        }
     }
     ids.sort();
     ids.dedup();
 
-    let changed_remote_ids = ids.clone();
-    let (fetched, not_found) = fetch_messages(&client, access_token, ids).await?;
+    let mut changed_remote_ids = ids.clone();
+    let (mut fetched, not_found) = fetch_messages(&client, access_token, ids).await?;
     if let Some(snapshot) = snapshot.as_mut() {
         for deleted in not_found {
             snapshot.remove(&deleted);
         }
         snapshot.extend(fetched.iter().map(|message| message.id.clone()));
+    }
+    if let Some(since) = cursor
+        .backfill_window
+        .as_ref()
+        .and_then(|window| window.since_ms)
+    {
+        let mut outside_window = HashSet::new();
+        fetched.retain(|message| {
+            let keep = history_ids.contains(&message.id)
+                || message
+                    .received_at_ms()
+                    .is_none_or(|received| received >= since);
+            if !keep {
+                outside_window.insert(message.id.clone());
+            }
+            keep
+        });
+        // Письмо вне окна не означает удаление: это только фильтр архива.
+        changed_remote_ids.retain(|id| !outside_window.contains(id));
     }
     let messages = project_messages(fetched, &included)?;
     let sync_token = encode_sync_cursor(&cursor)?;
@@ -1046,6 +1178,67 @@ pub async fn discover(
         deleted_uids: Vec::new(),
         skipped_folders: Vec::new(),
     })
+}
+
+pub async fn fetch_older_messages(
+    access_token: &str,
+    folder_path: &str,
+    before: &str,
+    limit: usize,
+    known_ids: Option<&HashSet<String>>,
+) -> Result<Vec<DiscoveredMessage>> {
+    let before_ms = chrono::DateTime::parse_from_rfc3339(before)
+        .map_err(|_| Error::Other("некорректная дата для догрузки Gmail".into()))?
+        .timestamp_millis();
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let client = client()?;
+    // Включаем текущую секунду. Уже прочитанные ID исключаем, чтобы с одной
+    // отметкой времени можно было догрузить больше одной страницы.
+    let query = format!("before:{}", before_ms.div_euclid(1000).saturating_add(1));
+    let mut page_token = None;
+    let mut seen_tokens = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut result = Vec::new();
+    loop {
+        let (ids, next) = list_message_page(
+            &client,
+            access_token,
+            page_token.as_deref(),
+            limit.clamp(25, 100) as u32,
+            GmailListScope {
+                query: Some(&query),
+                label: (folder_path != "ALL").then_some(folder_path),
+                include_spam_trash: folder_path != "ALL",
+            },
+        )
+        .await?;
+        let ids = ids
+            .into_iter()
+            .filter(|id| {
+                known_ids.is_none_or(|known| !known.contains(id)) && seen_ids.insert(id.clone())
+            })
+            .collect();
+        let (fetched, _) = fetch_messages(&client, access_token, ids).await?;
+        result.extend(fetched.into_iter().filter(|message| {
+            message
+                .received_at_ms()
+                .is_none_or(|date| date <= before_ms)
+                && (folder_path == "ALL"
+                    || message.label_ids.iter().any(|label| label == folder_path))
+        }));
+        if result.len() >= limit {
+            result.truncate(limit);
+            break;
+        }
+        let Some(token) = next else { break };
+        if !seen_tokens.insert(token.clone()) {
+            return Err(Error::Other("Gmail повторил страницу архива".into()));
+        }
+        page_token = Some(token);
+    }
+    project_messages(result, &HashSet::from([folder_path.to_owned()]))
 }
 
 /// Какие метки поставить и снять при переносе письма между папками Gmail.
@@ -1297,6 +1490,7 @@ mod tests {
                 size_estimate: raw.len() as u32,
                 snippet: String::new(),
                 payload: GmailPayload::default(),
+                internal_date: None,
             }],
             &included,
         )
@@ -1328,6 +1522,7 @@ mod tests {
                 size_estimate: 3,
                 snippet: String::new(),
                 payload: GmailPayload::default(),
+                internal_date: None,
             }],
             &HashSet::from(["INBOX".into()]),
         )
@@ -1344,6 +1539,7 @@ mod tests {
                 raw: None,
                 size_estimate: 50_000_000,
                 snippet: "small preview".into(),
+                internal_date: Some("1796673600000".into()),
                 payload: GmailPayload {
                     headers: vec![
                         GmailHeader {
@@ -1362,6 +1558,7 @@ mod tests {
         .expect("project metadata");
         assert_eq!(projected.len(), 1);
         assert!(!projected[0].body_fetched);
+        assert_eq!(projected[0].received_at_ms, Some(1796673600000));
         let raw = String::from_utf8_lossy(&projected[0].raw);
         assert!(raw.contains("Subject: Large attachment"));
         assert!(raw.ends_with("small preview"));
@@ -1436,6 +1633,10 @@ mod tests {
             history_id: "history-42".into(),
             backfill_page_token: Some("page-7".into()),
             backfill_complete: false,
+            backfill_window: Some(GmailBackfillWindow {
+                days: 60,
+                since_ms: Some(1796673600000),
+            }),
         };
         let encoded = encode_sync_cursor(&cursor).expect("encode cursor");
         assert_eq!(decode_sync_cursor(Some(&encoded)), Some(cursor));
@@ -1450,7 +1651,72 @@ mod tests {
                 history_id: "987654321".into(),
                 backfill_page_token: None,
                 backfill_complete: true,
+                backfill_window: None,
             })
+        );
+    }
+
+    #[test]
+    fn archive_page_token_uses_the_same_window_until_policy_changes() {
+        let now = chrono::DateTime::from_timestamp(1796673600, 0).unwrap();
+        let mut cursor = GmailSyncCursor::bootstrap("history".into());
+        cursor.prepare_backfill(60, now);
+        let query = cursor.backfill_window.as_ref().unwrap().query();
+        cursor.backfill_page_token = Some("next-page".into());
+        cursor.prepare_backfill(60, now + chrono::TimeDelta::days(1));
+        assert_eq!(cursor.backfill_page_token.as_deref(), Some("next-page"));
+        assert_eq!(cursor.backfill_window.as_ref().unwrap().query(), query);
+
+        cursor.backfill_complete = true;
+        cursor.prepare_backfill(90, now);
+        assert_ne!(cursor.backfill_window.as_ref().unwrap().query(), query);
+        assert!(!cursor.backfill_complete);
+        assert_eq!(cursor.backfill_page_token, None);
+        cursor.prepare_backfill(0, now);
+        assert_eq!(cursor.backfill_window.as_ref().unwrap().query(), None);
+        assert_eq!(cursor.history_id, "history");
+    }
+
+    #[test]
+    fn archive_filter_is_separate_from_snapshot_and_folder_filters() {
+        let archive = message_list_url(
+            Some("page"),
+            25,
+            GmailListScope {
+                query: Some("after:1796673599"),
+                label: None,
+                include_spam_trash: true,
+            },
+        )
+        .unwrap();
+        let params: HashMap<_, _> = archive.query_pairs().collect();
+        assert_eq!(params["q"], "after:1796673599");
+        assert_eq!(params["pageToken"], "page");
+        let snapshot = message_list_url(
+            None,
+            500,
+            GmailListScope {
+                query: None,
+                label: None,
+                include_spam_trash: true,
+            },
+        )
+        .unwrap();
+        assert!(!snapshot.query_pairs().any(|(key, _)| key == "q"));
+        let folder = message_list_url(
+            None,
+            25,
+            GmailListScope {
+                query: Some("before:1796673600"),
+                label: Some("INBOX"),
+                include_spam_trash: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            folder
+                .query_pairs()
+                .any(|(key, value)| key == "labelIds" && value == "INBOX")
         );
     }
 

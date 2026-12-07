@@ -107,6 +107,7 @@ fn discovered(folder: &str, uid: u32, message_id: &str, flagged: bool) -> Discov
         "From: Начальник <boss@example.test>\r\nTo: me@example.test\r\nSubject: Договор\r\nMessage-ID: {message_id}\r\nDate: Mon, 14 Sep 2026 10:00:00 +0000\r\n\r\nТекст письма\r\n"
     );
     DiscoveredMessage {
+        received_at_ms: None,
         uidvalidity: None,
         folder_path: folder.to_owned(),
         uid,
@@ -421,6 +422,7 @@ async fn cache_pruning_keeps_messages_with_unfinished_tasks() {
     seed_task(&db, detached, Some("2026-09-30 09:00:00"), "detached").await;
     seed_task(&db, done, None, "done").await;
 
+    db.set_account_retention(account, 30).await.unwrap();
     db.prune_cached_messages(account, 30)
         .await
         .expect("очистка кэша");

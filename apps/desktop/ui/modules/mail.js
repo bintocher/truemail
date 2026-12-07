@@ -1217,7 +1217,7 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
   // цикла по папкам давал квадратичный обход (десятки папок на десятки тысяч
   // писем) и заметно грузил процессор на каждой перезагрузке данных.
   {const localCounts=new Map();messages.filter(message=>!message.pinned_at).forEach(message=>localCounts.set(message.folder_id,(localCounts.get(message.folder_id)||0)+1));
-   coreFolders.forEach(folder=>{const localCount=localCounts.get(folder.id)||0;folderHasMore.set(folder.id,localCount>=messageInitialPageSize()||(folder.total_count||0)>localCount);});}
+   coreFolders.forEach(folder=>{const localCount=localCounts.get(folder.id)||0;folderHasMore.set(folder.id,isGmailFolder(folder)||localCount>=messageInitialPageSize()||(folder.total_count||0)>localCount);});}
   const labels=[...document.querySelectorAll('.nav .navlabel')];
   const accountsLabel=document.querySelector('.nav [data-navlabel="accounts"]')||labels.find(el=>el.textContent.includes('Аккаунты'))||labels[1];
   let anchor=accountsLabel;

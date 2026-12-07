@@ -44,11 +44,66 @@ async fn seed_folder(db: &Db, account_id: i64, path: &str, role: Option<&str>) -
 }
 
 #[tokio::test]
+async fn cache_window_uses_received_date_and_preserves_sent_mail() {
+    let db = open_test_db("received-date-prune").await;
+    let account = seed_account(&db, "cache@example.test").await;
+    seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    seed_folder(&db, account, "SENT", Some("sent")).await;
+    db.set_account_retention(account, 60).await.unwrap();
+
+    let now = chrono::Utc::now();
+    let letter = |id: u32, path: &str, header_days, received_days| {
+        let header_time = now - chrono::TimeDelta::days(header_days);
+        let received_time = now - chrono::TimeDelta::days(received_days);
+        DiscoveredMessage {
+            received_at_ms: Some(received_time.timestamp_millis()),
+            folder_path: path.into(),
+            uid: id,
+            uidvalidity: None,
+            remote_id: Some(id.to_string()),
+            size: None,
+            seen: true,
+            flagged: false,
+            answered: false,
+            draft: false,
+            raw: format!(
+                "Date: {}\r\nMessage-ID: <{id}@example.test>\r\nSubject: {id}\r\n\r\nTest",
+                header_time.to_rfc2822()
+            )
+            .into_bytes(),
+            body_fetched: true,
+            has_attachments: None,
+        }
+    };
+    db.save_discovered_messages(
+        account,
+        &[
+            letter(1, "INBOX", 90, 1),
+            letter(2, "INBOX", 1, 90),
+            letter(3, "SENT", 1, 90),
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.prune_cached_messages(account, 60).await.unwrap(), 1);
+    db.set_account_retention(account, 0).await.unwrap();
+    assert_eq!(db.prune_cached_messages(account, 60).await.unwrap(), 0);
+    let left: Vec<String> = sqlx::query_scalar("SELECT subject FROM messages ORDER BY subject")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["1", "3"]);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn remote_ids_with_the_same_uid_keep_separate_cached_bodies() {
     let db = open_test_db("remote-id-collision").await;
     let account = seed_account(&db, "ids@example.test").await;
     let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
     let message = |id: &str, body_fetched| DiscoveredMessage {
+        received_at_ms: None,
         folder_path: "INBOX".into(),
         uid: 37,
         uidvalidity: None,
@@ -800,6 +855,7 @@ async fn remote_projections_are_reduced_to_what_the_server_reports() {
         .reconcile_remote_projections(
             account,
             &[DiscoveredMessage {
+                received_at_ms: None,
                 uidvalidity: None,
                 folder_path: "INBOX".into(),
                 uid: 2,
@@ -942,6 +998,7 @@ async fn a_saved_letter_keeps_its_attachment_body_and_search_entry() {
     db.save_discovered_messages(
         account,
         &[DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 5,
@@ -1025,6 +1082,7 @@ async fn a_draft_keeps_its_hidden_copy_on_every_opening() {
     seed_folder(&db, account, "INBOX", Some("inbox")).await;
     seed_folder(&db, account, "Drafts", Some("drafts")).await;
     let letter = |path: &str, uid: u32, draft: bool| DiscoveredMessage {
+        received_at_ms: None,
         uidvalidity: None,
         folder_path: path.into(),
         uid,
@@ -1133,6 +1191,7 @@ async fn only_a_part_put_into_the_body_is_marked_embedded() {
     db.save_discovered_messages(
         account,
         &[DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 9,
@@ -1263,6 +1322,7 @@ async fn a_letter_with_its_own_text_part_says_so_on_every_opening() {
     db.save_discovered_messages(
         account,
         &[DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 10,
@@ -1314,6 +1374,7 @@ async fn a_metadata_projection_does_not_erase_a_downloaded_body() {
     db.save_discovered_messages(
         account,
         &[DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 5,
@@ -1340,6 +1401,7 @@ async fn a_metadata_projection_does_not_erase_a_downloaded_body() {
     db.save_discovered_messages(
         account,
         &[DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 5,
@@ -1388,6 +1450,7 @@ async fn a_metadata_projection_does_not_erase_a_downloaded_body() {
     db.save_discovered_messages(
         account,
         &[DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 6,

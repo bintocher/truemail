@@ -54,6 +54,7 @@ fn discovered(uid: u32, from: &str) -> DiscoveredMessage {
          Текст письма\r\n"
     );
     DiscoveredMessage {
+        received_at_ms: None,
         uidvalidity: None,
         folder_path: "INBOX".to_owned(),
         uid,

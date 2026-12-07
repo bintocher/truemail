@@ -1001,6 +1001,7 @@ pub struct AccountManager {
     // одновременно видят "истёк" и рефрешат по нескольку раз за минуту.
     refresh_lock: tokio::sync::Mutex<()>,
     sync_registry: SyncRegistry,
+    gmail_older_cursors: tokio::sync::Mutex<std::collections::HashMap<i64, (i64, i64)>>,
     exchange_outbox_repaired: tokio::sync::Mutex<std::collections::HashSet<i64>>,
     password_change_locks: PasswordChangeLocks,
 }
@@ -1066,6 +1067,15 @@ fn mail_sync_phase(initial: bool) -> &'static str {
     if initial { "initial" } else { "regular" }
 }
 
+fn retention_cutoff_ms(days: i64) -> Option<i64> {
+    if days <= 0 {
+        return None;
+    }
+    chrono::TimeDelta::try_days(days)
+        .and_then(|duration| chrono::Utc::now().checked_sub_signed(duration))
+        .map(|date| date.timestamp_millis())
+}
+
 #[cfg(test)]
 mod sync_warning_tests {
     use super::{SyncWarning, mail_sync_phase};
@@ -1088,6 +1098,7 @@ impl AccountManager {
             db,
             refresh_lock: tokio::sync::Mutex::new(()),
             sync_registry: SyncRegistry::default(),
+            gmail_older_cursors: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             exchange_outbox_repaired: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             password_change_locks: PasswordChangeLocks::default(),
         }
@@ -1532,7 +1543,9 @@ impl AccountManager {
         if let Err(error) = &discovery_result {
             self.remember_gmail_rate_limit(account, error).await;
         }
-        let discovery = discovery_result?;
+        let mut discovery = discovery_result?;
+        self.limit_gmail_history_import(account, &mut discovery)
+            .await?;
         let had_baseline = discovery
             .folders
             .iter()
@@ -1793,8 +1806,26 @@ impl AccountManager {
         tracing::info!(folder_id, before, provider = ?account.provider, remote_path = %folder.remote_path, "догрузка: запрос старых писем с сервера");
         let credential = self.mail_credential(&account).await?;
         let backend = Self::mail_backend(&account)?;
-        let known_ids = if account.backend_kind == BackendKind::Jmap {
-            Some(self.db.folder_remote_message_ids(folder.id).await?)
+        let known_ids =
+            if account.backend_kind == BackendKind::Jmap || account.provider == Provider::Gmail {
+                Some(self.db.folder_remote_message_ids(folder.id).await?)
+            } else {
+                None
+            };
+        let received_before = if account.provider == Provider::Gmail {
+            let displayed = chrono::DateTime::parse_from_rfc3339(before)
+                .map_err(|_| crate::Error::Other("некорректная дата для догрузки Gmail".into()))?
+                .timestamp_millis();
+            let first = retention_cutoff_ms(account.retention_days)
+                .map_or(displayed, |cutoff| displayed.max(cutoff));
+            let bound = self
+                .gmail_older_cursors
+                .lock()
+                .await
+                .get(&folder.id)
+                .filter(|(days, _)| *days == account.retention_days)
+                .map_or(first, |(_, received_at)| *received_at);
+            chrono::DateTime::from_timestamp_millis(bound).map(|time| time.to_rfc3339())
         } else {
             None
         };
@@ -1803,7 +1834,7 @@ impl AccountManager {
                 &account.email,
                 &credential,
                 &folder.remote_path,
-                before,
+                received_before.as_deref().unwrap_or(before),
                 limit,
                 known_ids.as_ref(),
             )
@@ -1828,6 +1859,25 @@ impl AccountManager {
         self.db
             .save_discovered_messages(account.id, &messages, true)
             .await?;
+        if account.provider == Provider::Gmail
+            && let Some(oldest) = messages
+                .iter()
+                .filter_map(|message| message.received_at_ms)
+                .min()
+        {
+            // Состояние догрузки живёт в сессии: стартовая очистка может
+            // удалить страницы за пределами окна, поэтому после запуска
+            // начинаем снова с границы окна, а не с последней старой строки.
+            let mut cursors = self.gmail_older_cursors.lock().await;
+            let (days, bound) = cursors
+                .entry(folder.id)
+                .or_insert((account.retention_days, oldest));
+            if *days == account.retention_days {
+                *bound = (*bound).min(oldest);
+            } else {
+                (*days, *bound) = (account.retention_days, oldest);
+            }
+        }
         self.db.process_backfill_stages().await?;
         let visible = if known_ids.is_some() {
             let remote_ids = messages
@@ -1848,6 +1898,43 @@ impl AccountManager {
             oldest: self.db.folder_oldest_message_date(folder_id).await?,
             messages: visible,
         })
+    }
+
+    async fn limit_gmail_history_import(
+        &self,
+        account: &Account,
+        discovery: &mut crate::backend::ImapDiscovery,
+    ) -> Result<()> {
+        if account.provider != Provider::Gmail {
+            return Ok(());
+        }
+        let Some(cutoff) = retention_cutoff_ms(account.retention_days) else {
+            return Ok(());
+        };
+        let mut old = discovery
+            .messages
+            .iter()
+            .filter(|message| message.received_at_ms.is_some_and(|date| date < cutoff))
+            .filter_map(|message| message.remote_id.clone())
+            .collect::<Vec<_>>();
+        old.sort_unstable();
+        old.dedup();
+        let mut outside_window = std::collections::HashSet::new();
+        for batch in old.chunks(500) {
+            outside_window.extend(self.db.unknown_remote_ids(account.id, batch).await?);
+        }
+        // История по-прежнему обновляет метки существующих писем, включая
+        // защищённые. Пропущенная новая проекция не подтверждает удаление.
+        discovery.messages.retain(|message| {
+            message
+                .remote_id
+                .as_ref()
+                .is_none_or(|id| !outside_window.contains(id))
+        });
+        discovery
+            .changed_remote_ids
+            .retain(|id| !outside_window.contains(id));
+        Ok(())
     }
 
     /// Очистить кэш всех аккаунтов по их глубине хранения. Вызывается ОДИН РАЗ
@@ -3650,7 +3737,8 @@ impl AccountManager {
             )
             .await;
         let mail_folders = match imap_result {
-            Ok(imap) => {
+            Ok(mut imap) => {
+                self.limit_gmail_history_import(account, &mut imap).await?;
                 // Обрыв связи посреди обхода папок (imap-reconnect-resilience.md).
                 apply_skipped_folders(&imap.skipped_folders, imap.folders.len(), &mut warnings)?;
                 let saved = match self

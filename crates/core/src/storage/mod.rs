@@ -1538,6 +1538,7 @@ mod tests {
             .expect("insert Gmail projection");
         }
         let desired = DiscoveredMessage {
+            received_at_ms: None,
             uidvalidity: None,
             folder_path: "INBOX".into(),
             uid: 2,
@@ -1630,6 +1631,7 @@ mod tests {
         db.save_discovered_messages(
             account.id,
             &[DiscoveredMessage {
+                received_at_ms: None,
                 uidvalidity: None,
                 folder_path: "INBOX".into(),
                 uid: 5,
@@ -1699,6 +1701,7 @@ mod tests {
         db.save_discovered_messages(
             account.id,
             &[DiscoveredMessage {
+                received_at_ms: None,
                 uidvalidity: None,
                 folder_path: "INBOX".into(),
                 uid: 5,
@@ -1743,6 +1746,7 @@ mod tests {
         db.save_discovered_messages(
             account.id,
             &[DiscoveredMessage {
+                received_at_ms: None,
                 uidvalidity: None,
                 folder_path: "INBOX".into(),
                 uid: 6,

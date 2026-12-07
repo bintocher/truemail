@@ -434,6 +434,9 @@ async function loadNextTagPage(){
 }
 window.loadNextTagPage=loadNextTagPage;
 window.resetTagPaging=tag=>{tagPagingEpoch++;tagHasMore.delete(tag);tagCursor.delete(tag);};
+function isGmailFolder(folder){
+  return coreAccounts.some(account=>account.id===folder?.account_id&&account.provider==='gmail');
+}
 // serverBackfill разрешает догрузку старых писем с сервера. Его ставят только
 // пути, идущие от действия пользователя (прокрутка до конца, автодобор короткого
 // списка под счётчиком AUTO_FILL_LIMIT). Фоновая перезагрузка данных на сервер
@@ -458,20 +461,22 @@ async function loadNextMessagePage(serverBackfill=false){
       // загруженным письмам считает ordinaryCursor - то же правило, что и у
       // стартового курсора.
       const cursor=ordinaryPageCursors.get(folderId)||pinMessageModel.ordinaryCursor(loaded);
-      if(!cursor){folderHasMore.set(folderId,false);continue;}let page=await window.tm?.listMessagesPage(folderId,cursor.date||'',cursor.id,messagePageSize())||[];
+      const folder=coreFolders.find(item=>item.id===folderId),gmail=isGmailFolder(folder);
+      if(!cursor&&!gmail){folderHasMore.set(folderId,false);continue;}
+      let page=cursor?(await window.tm?.listMessagesPage(folderId,cursor.date||'',cursor.id,messagePageSize())||[]):[];
       if(refreshEpoch!==mailPagingRefreshEpoch)return;
       let fresh=page.filter(message=>!known.has(message.id));
       // Прогресс меряем по НОВЫМ письмам, а не по длине страницы: локальная
       // выборка по курсору может вернуть уже показанные письма (дубли по
       // одинаковой дате). Если новых нет, а на сервере писем больше - догружаем.
       let backfillDone=false,backfillProgress=false;
-      if(!fresh.length&&cursor.date&&serverBackfill){
-        const folder=coreFolders.find(item=>item.id===folderId);
+      if(!fresh.length&&(cursor?.date||gmail)&&serverBackfill){
+        const before=cursor?.date||new Date().toISOString();
         const total=folder?.total_count||0;
-        window.tm?.uiLog?.(`догрузка: папка ${folderId} локально=${loaded.length} сервер=${total} before=${cursor.date}`);
-        if(folder&&total>loaded.length){
+        window.tm?.uiLog?.(`догрузка: папка ${folderId} локально=${loaded.length} сервер=${total} before=${before}`);
+        if(folder&&(gmail||total>loaded.length)){
           try{
-            const fetchedPage=await window.tm?.fetchOlderMessages(folderId,cursor.date,backfillPageSize());
+            const fetchedPage=await window.tm?.fetchOlderMessages(folderId,before,backfillPageSize());
             const fetched=fetchedPage?.fetched||0;
             backfillDone=true;
             backfillProgress=fetched>0;
@@ -479,7 +484,7 @@ async function loadNextMessagePage(serverBackfill=false){
             if(backfillProgress){
               // JMAP может вернуть письма той же даты с новыми локальными
               // номерами. Запрос по прежнему курсору их уже не увидит.
-              page=fetchedPage.messages??await window.tm?.listMessagesPage(folderId,cursor.date||'',cursor.id,messagePageSize())??[];
+              page=fetchedPage.messages??await window.tm?.listMessagesPage(folderId,cursor?.date||null,cursor?.id??null,messagePageSize())??[];
               fresh=page.filter(message=>!known.has(message.id));
             }
           }catch(error){
@@ -495,7 +500,7 @@ async function loadNextMessagePage(serverBackfill=false){
       messages.push(...fresh);
       messages=trimMessages(messages,page.map(message=>message.id));
       page.forEach(message=>known.add(message.id));
-      if(page.length)ordinaryPageCursors.set(folderId,pinMessageModel.ordinaryCursor([cursor,...page]));
+      if(page.length)ordinaryPageCursors.set(folderId,pinMessageModel.ordinaryCursor(cursor?[cursor,...page]:page));
       // Концом папки считаем только удавшийся проход: пустая страница без похода
       // на сервер и упавший запрос догрузки его не подтверждают - письма на
       // сервере есть, и прокрутка пользователя должна их достать.

@@ -494,10 +494,10 @@ impl MailBackend for GmailBackend {
         email: &str,
         credential: &str,
         cursors: &HashMap<String, FolderSyncCursor>,
-        _retention_days: i64,
+        retention_days: i64,
     ) -> Result<ImapDiscovery> {
         let _ = email;
-        gmail_api::discover(credential, cursors).await
+        gmail_api::discover(credential, cursors, Some(retention_days)).await
     }
 
     async fn discover_folders(
@@ -516,7 +516,7 @@ impl MailBackend for GmailBackend {
         cursors: &HashMap<String, FolderSyncCursor>,
     ) -> Result<ImapDiscovery> {
         let _ = email;
-        gmail_api::discover(credential, cursors).await
+        gmail_api::discover(credential, cursors, None).await
     }
 
     async fn apply_operation(
@@ -589,6 +589,19 @@ impl MailBackend for GmailBackend {
             message: "нет remote_id для докачки письма".into(),
         })?;
         gmail_api::fetch_message_raw(credential, id).await
+    }
+
+    async fn fetch_older_messages(
+        &self,
+        _email: &str,
+        credential: &str,
+        folder_path: &str,
+        before: &str,
+        limit: usize,
+        known_remote_ids: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<DiscoveredMessage>> {
+        gmail_api::fetch_older_messages(credential, folder_path, before, limit, known_remote_ids)
+            .await
     }
 }
 
