@@ -177,6 +177,52 @@ function folderTreeRows(folders){
 function folderCounterMode(folder){return folderCounterModes[folder?.id]||'u';}
 function folderCountBadge(folder){const mode=folderCounterMode(folder),showU=mode.includes('u'),showT=mode.includes('t');if(!showU&&!showT)return '';const u=folder.unread_count||0,t=folder.total_count||0;if(showU&&showT)return `${u}/${t}`;if(showT)return `${t}`;return u>0?`${u}`:'';}
 function updateFolderBadge(row,folder){if(!row)return;let badge=row.querySelector('.count');const text=folderCountBadge(folder);if(text){if(!badge){badge=document.createElement('span');badge.className='count';row.appendChild(badge);}badge.textContent=text;}else if(badge){badge.remove();}}
+const refreshFolderButton=document.getElementById('refreshFolderBtn');
+let refreshingMailFolder=false;
+function folderRefreshAccounts(){
+  const folder=coreFolders.find(item=>item.id===currentFolderId);
+  return coreAccounts.filter(account=>account.enabled!==false&&
+    (currentFolderId===null||account.id===folder?.account_id));
+}
+window.folderRefreshLoadedDepths=function(accountIds){
+  const depths=new Map();
+  if(!accountIds.size)return depths;
+  for(const message of messages){
+    if(message.pinned_at||message._taskSource||!accountIds.has(message.account_id))continue;
+    depths.set(message.folder_id,(depths.get(message.folder_id)||0)+1);
+  }
+  return depths;
+};
+function updateFolderRefreshButton(){
+  refreshFolderButton.classList.toggle('hidden',tasksSectionOpen);
+  refreshFolderButton.disabled=refreshingMailFolder||!folderRefreshAccounts().length;
+  refreshFolderButton.setAttribute('aria-busy',String(refreshingMailFolder));
+}
+refreshFolderButton.onclick=async()=>{
+  if(refreshingMailFolder||tasksSectionOpen)return;
+  const folderId=currentFolderId;
+  const accountIds=folderRefreshAccounts().map(account=>account.id);
+  if(!accountIds.length)return;
+  refreshingMailFolder=true;
+  updateFolderRefreshButton();
+  try{
+    const problems=await Promise.all(accountIds.map(async accountId=>{
+      try{
+        const warnings=await window.tm.refreshMailAccount(accountId,folderId);
+        return warnings.map(warning=>({...warning,account_id:accountId}));
+      }catch(error){
+        return [{...error,message:error?.message||String(error),account_id:accountId}];
+      }
+    }));
+    problems.flat().forEach(error=>showToast(error));
+    await window.reloadCoreData(accountIds);
+  }catch(error){
+    showToast(error);
+  }finally{
+    refreshingMailFolder=false;
+    updateFolderRefreshButton();
+  }
+};
 // Раздел тегов: список меток в навигации, клик - письма с этим тегом.
 // Счётчик метки берём из базы: по загруженным в память письмам он показывал
 // заниженное число, пока пользователь не прокрутит все папки.
@@ -683,6 +729,7 @@ function renderMessageList(rows,title,resetScroll=false){
   // без пометки словарь автоперевода подменял бы его переводом фразы.
   const heading=document.querySelector('.listhead h2');if(heading){heading.dataset.noI18n='1';heading.textContent=title||messagesTitle();}
   renderHeadTagDot();
+  updateFolderRefreshButton();
   renderListSubtitle(visibleIds.size);
   renderMessageWindow(true);updateSelectionUi();
   // Панель письма очищена - поколение показа растёт вместе с ней: ответ на
@@ -968,12 +1015,14 @@ async function loadSmartCoveragePage(index,reset=false,serverBackfill=false){
   if(!reset&&smartHasMore.get(folder.id)===false)return;
   if(serverBackfill&&smartServerExhausted.get(folder.id)===true)serverBackfill=false;
   loadingSmartCoverage=true;window.setListLoading?.(true,smartFolderTitle(folder));
+  const refreshEpoch=mailPagingRefreshEpoch;
   let circleClosed=false;
   try{const existing=reset?[]:(coreSmartRows.get(folder.id)||[]),known=new Set(existing.map(message=>message.id));
     // Курсор - истинный минимум (старейшая дата, затем наименьший id), иначе при
     // равных датах запрос вернёт уже показанные письма и прокрутка встанет.
     const cursor=existing.reduce((min,message)=>{if(!min)return message;const cmp=String(message.date||'').localeCompare(String(min.date||''));return (cmp<0||(cmp===0&&message.id<min.id))?message:min;},null);
     let rows=await window.tm.listSmartFolderMessages(folder.id,cursor?(cursor.date||''):null,cursor?.id||null,smartMessagePageSize());
+    if(refreshEpoch!==mailPagingRefreshEpoch)return;
     let fresh=rows.filter(message=>!known.has(message.id));
     // Прогресс - по новым письмам, а не по длине страницы (могут прийти дубли).
     // Нет новых, а на сервере больше - догружаем по папкам-источникам и повторяем.
@@ -1022,6 +1071,7 @@ async function loadSmartCoveragePage(index,reset=false,serverBackfill=false){
         const folderCursor=smartBackfillCursor.get(source.id)||folderCursors.get(source.id)?.date||cursor.date;
         try{
           const page=await window.tm?.fetchOlderMessages(source.id,folderCursor,backfillPageSize());
+          if(refreshEpoch!==mailPagingRefreshEpoch)return;
           if(page?.oldest)smartBackfillCursor.set(source.id,page.oldest);
           if((page?.fetched||0)>0){fetchedAny=true;smartCircleFetched.set(folder.id,true);}
         }catch(error){
@@ -1030,7 +1080,7 @@ async function loadSmartCoveragePage(index,reset=false,serverBackfill=false){
           backfillFailed=true;visited.delete(source.id);console.error('truemail smart backfill:',error);
         }
       }
-      if(fetchedAny){rows=await window.tm.listSmartFolderMessages(folder.id,cursor?(cursor.date||''):null,cursor?.id||null,smartMessagePageSize());fresh=rows.filter(message=>!known.has(message.id));}
+      if(fetchedAny){rows=await window.tm.listSmartFolderMessages(folder.id,cursor?(cursor.date||''):null,cursor?.id||null,smartMessagePageSize());if(refreshEpoch!==mailPagingRefreshEpoch)return;fresh=rows.filter(message=>!known.has(message.id));}
       // Круг закрыт - все папки-источники опрошены и ни один запрос не упал.
       circleClosed=!backfillFailed&&candidates.every(source=>visited.has(source.id));
       // Исчерпанной папку считаем, только когда круг закрыт и сервер за весь
@@ -1102,7 +1152,7 @@ window.refreshAccountSyncIndicator=function(accountId){
   if(header&&account)renderAccountSyncBadge(header,account);
 };
 
-window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],contacts=[],calendarData={calendars:[],events:[]},savedSmartFolders=[]){
+window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],contacts=[],calendarData={calendars:[],events:[]},savedSmartFolders=[],refreshedAccounts=new Set()){
   const previousFolder=currentFolderId,previousTag=currentTagName,previousMessageId=activeMessage?.id,navScroll=document.querySelector('.nav')?.scrollTop||0,messageScroll=msgsEl.scrollTop;let previousSmart=currentSmartIndex;
   // Якорь списка снимаем здесь, до clearDemoData: сразу за ним прокрутка
   // обнуляется, и якорь всегда указывал бы на первое письмо. Между
@@ -1132,13 +1182,21 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
      приходят перечнем любой давности, и по ним край уезжал в прошлое, унося
      почти все догруженные страницы (S-021). Курсор пересевается уже по
      уцелевшему набору. */
-  {const fresh=loadedMessages.map(applyPendingSeen).filter(message=>!message.pinned_at),merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh,pageSize:messageInitialPageSize()});messages=trimMessages(merged.pinned.concat(merged.normal),fresh.map(message=>message.id));window.seedOrdinaryPageCursors?.(messages);}
+  // По ручной проверке берём страницы проверенных ящиков заново: среди
+  // догруженных страниц могло остаться письмо, уже удалённое на сервере.
+  if(refreshedAccounts.size){
+    mailPagingRefreshEpoch++;
+    smartServerExhausted.clear();smartCircleFetched.clear();smartBackfillVisited.clear();smartBackfillCursor.clear();
+    paginationFailed=false;autoFillStreak=0;
+    messages=messages.filter(message=>!refreshedAccounts.has(message.account_id));
+  }
+  {const fresh=loadedMessages.map(applyPendingSeen).filter(message=>!message.pinned_at||refreshedAccounts.has(message.account_id)),merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh,pageSize:messageInitialPageSize()});messages=trimMessages(merged.pinned.concat(merged.normal),fresh.map(message=>message.id));window.seedOrdinaryPageCursors?.(messages);}
   coreSmartRows.clear();smartHasMore.clear();if(savedSmartFolders.length){const activeId=smartFolders[previousSmart]?.id;smartFolders.splice(0,smartFolders.length,...normalizedSmartFolders(savedSmartFolders.map(smartFolderFromCore)));if(activeId){const restored=smartFolders.findIndex(folder=>folder.id===activeId);if(restored>=0)previousSmart=restored;}renderSmartManagement();bindSmartNavigation();}
   // Счётчики умных папок пересчитываем после каждой перезагрузки данных: письма
   // могли прийти, уйти или стать прочитанными. Прежние числа возвращаем на
   // место сразу - clearDemoData стирает подписи счётчиков, а ответ ядра придёт
   // не мгновенно, и счётчик успел бы мигнуть пустотой.
-  updateSmartBadges();window.refreshSmartCounts?.();
+  updateSmartBadges();window.refreshSmartCounts?.(refreshedAccounts.size>0);
   // Раз в сотню перезагрузок пишем в журнал, сколько писем держит интерфейс и
   // сколько занято памяти. WebView при исчерпании памяти падает молча, и без
   // этих чисел причину роста потом не восстановить.

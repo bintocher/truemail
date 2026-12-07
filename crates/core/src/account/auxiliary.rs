@@ -37,6 +37,9 @@ const GOOGLE_TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
 pub struct EventInput {
     pub summary: String,
     pub description: Option<String>,
+    /// При редактировании Exchange значение false сохраняет исходное описание.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_description: Option<bool>,
     pub location: Option<String>,
     pub dtstart: String,
     pub dtend: Option<String>,
@@ -862,6 +865,7 @@ pub(crate) fn event_to_input(event: &Event, attendees: Vec<Attendee>) -> EventIn
     EventInput {
         summary: event.summary.clone(),
         description: event.description.clone(),
+        update_description: None,
         location: event.location.clone(),
         dtstart: event.dtstart.clone(),
         dtend: event.dtend.clone(),

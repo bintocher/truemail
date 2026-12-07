@@ -6317,7 +6317,7 @@ dependencies = [
 
 [[package]]
 name = "truemail-core"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6327,6 +6327,7 @@ dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
  "chrono",
+ "dom_query 0.29.0",
  "futures",
  "hickory-resolver",
  "hkdf 0.13.0",
@@ -6360,7 +6361,7 @@ dependencies = [
 
 [[package]]
 name = "truemail-desktop"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

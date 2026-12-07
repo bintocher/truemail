@@ -4400,6 +4400,100 @@ async fn lock_storage_maintenance(state: &AppState) -> CmdResult<StorageMaintena
     })
 }
 
+struct MailRefreshReservation {
+    account_id: i64,
+    mail: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+    auxiliary: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+}
+
+impl Drop for MailRefreshReservation {
+    fn drop(&mut self) {
+        let account_id = self.account_id;
+        let mail = self.mail.clone();
+        let auxiliary = self.auxiliary.clone();
+        tokio::spawn(async move {
+            let mut mail = mail.lock().await;
+            let mut auxiliary = auxiliary.lock().await;
+            mail.remove(&account_id);
+            auxiliary.remove(&account_id);
+        });
+    }
+}
+
+#[tauri::command]
+pub async fn refresh_mail_account(
+    state: State<'_, AppState>,
+    account_id: i64,
+    folder_id: Option<i64>,
+) -> CmdResult<Vec<truemail_core::account::SyncWarning>> {
+    // Почта и календарь используют общий доступ к аккаунту в ядре. Бронируем
+    // оба прохода, чтобы фоновая работа не начала проверку занятого аккаунта.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            {
+                let mut mail = state.syncing.lock().await;
+                let mut aux = state.syncing_aux.lock().await;
+                if !mail.contains(&account_id) && !aux.contains(&account_id) {
+                    mail.insert(account_id);
+                    aux.insert(account_id);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        ApiError::from_parts(
+            "Предыдущая проверка почтового ящика ещё выполняется",
+            "timeout",
+            Some(account_id),
+            None,
+        )
+    })?;
+    let _reservation = MailRefreshReservation {
+        account_id,
+        mail: state.syncing.clone(),
+        auxiliary: state.syncing_aux.clone(),
+    };
+    let core = core(&state).await?;
+    let account = core
+        .db
+        .list_accounts()
+        .await?
+        .into_iter()
+        .find(|account| account.id == account_id && account.enabled)
+        .ok_or_else(|| api_error("Почтовый ящик недоступен"))?;
+    let folder = match folder_id {
+        Some(id) => Some(core.db.folder(id).await?),
+        None => None,
+    };
+    if folder
+        .as_ref()
+        .is_some_and(|folder| folder.account_id != account_id)
+    {
+        return Err(api_error("Папка не принадлежит этому почтовому ящику"));
+    }
+    let result = core
+        .accounts
+        .refresh_mail_account(
+            &account,
+            folder.as_ref().map(|folder| folder.remote_path.as_str()),
+        )
+        .await;
+    if result.is_ok() {
+        reset_mail_failures(&state.mail_failures, account_id).await;
+    }
+    if let Err(error) = core
+        .db
+        .record_mail_sync_outcome(account_id, &MailSyncOutcome::from_result(&result))
+        .await
+    {
+        tracing::warn!(account_id, %error, "не удалось сохранить результат ручной проверки почты");
+    }
+    Ok(result?.warnings)
+}
+
 #[tauri::command]
 pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let core = core(&state).await?;

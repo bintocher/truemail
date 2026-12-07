@@ -522,6 +522,13 @@ enum SyncKind {
     Auxiliary,
 }
 
+#[derive(Clone, Copy)]
+enum MailSyncMode<'a> {
+    Initial,
+    Regular,
+    Manual { folder_path: Option<&'a str> },
+}
+
 #[cfg(test)]
 mod skipped_folders_tests {
     //! imap-reconnect-resilience.md, S-006 - S-008.
@@ -2828,7 +2835,8 @@ impl AccountManager {
                     crate::Error::Other("Предыдущая синхронизация ещё выполняется".into())
                 })?
                 .map_err(|error| crate::Error::Other(error.to_string()))?;
-        self.sync_mail_account_inner(account, false).await
+        self.sync_mail_account_inner(account, MailSyncMode::Regular)
+            .await
     }
 
     /// Передать одно письмо очереди отправки серверу.
@@ -3562,7 +3570,7 @@ impl AccountManager {
             .exclusive(
                 account.id,
                 SyncKind::Mail,
-                self.sync_mail_account_inner(account, false),
+                self.sync_mail_account_inner(account, MailSyncMode::Regular),
             )
             .await
     }
@@ -3577,19 +3585,48 @@ impl AccountManager {
             .exclusive(
                 account.id,
                 SyncKind::Mail,
-                self.sync_mail_account_inner(account, true),
+                self.sync_mail_account_inner(account, MailSyncMode::Initial),
             )
+            .await
+    }
+
+    /// Ручной проход ждёт уже начатую работу с аккаунтом и проверяет сервер заново.
+    pub async fn refresh_mail_account(
+        &self,
+        account: &Account,
+        folder_path: Option<&str>,
+    ) -> Result<ConnectedAccountSync> {
+        let semaphore = self.sync_registry.semaphore(account.id).await;
+        let _permit =
+            tokio::time::timeout(std::time::Duration::from_secs(120), semaphore.acquire())
+                .await
+                .map_err(|_| {
+                    crate::Error::classified_backend(
+                        "mail-sync",
+                        ErrorKind::Timeout,
+                        "Предыдущая проверка почтового ящика ещё выполняется",
+                    )
+                })?
+                .map_err(|_| crate::Error::Other("Не удалось начать проверку почты".into()))?;
+        self.sync_mail_account_inner(account, MailSyncMode::Manual { folder_path })
             .await
     }
 
     async fn sync_mail_account_inner(
         &self,
         account: &Account,
-        initial: bool,
+        mode: MailSyncMode<'_>,
     ) -> Result<ConnectedAccountSync> {
         let access_token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
-        let cursors = self.db.folder_sync_cursors(account.id).await?;
+        let mut cursors = self.db.folder_sync_cursors(account.id).await?;
+        if let MailSyncMode::Manual { folder_path } = mode {
+            // IMAP без QRESYNC возвращает удаления только при сверке UID.
+            // Принудительно сверяем открытую папку или все папки для общего списка.
+            for (path, cursor) in &mut cursors {
+                cursor.force_imap_snapshot = folder_path.is_none_or(|selected| selected == path);
+            }
+        }
         let mut warnings = Vec::new();
         // Имена и счётчики папок появляются в UI сразу, пока тела писем и DAV
         // коллекции загружаются параллельно.
@@ -3735,6 +3772,7 @@ impl AccountManager {
                 };
                 match saved {
                     Ok(()) => imap.folders.len(),
+                    Err(error) if matches!(mode, MailSyncMode::Manual { .. }) => return Err(error),
                     Err(error) => {
                         warnings.push(SyncWarning::from_error(
                             "Почта загружена, но не сохранилась",
@@ -3747,10 +3785,13 @@ impl AccountManager {
             }
             Err(error) => {
                 self.remember_gmail_rate_limit(account, &error).await;
+                if matches!(mode, MailSyncMode::Manual { .. }) {
+                    return Err(error);
+                }
                 warnings.push(SyncWarning::from_error(
                     "",
                     &error,
-                    Some(mail_sync_phase(initial)),
+                    Some(mail_sync_phase(matches!(mode, MailSyncMode::Initial))),
                 ));
                 0
             }

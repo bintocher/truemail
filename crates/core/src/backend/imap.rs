@@ -7,6 +7,7 @@ use futures::TryStreamExt;
 use imap_proto::{AttributeValue, MailboxDatum, Response, ResponseCode, Status};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::{
     TlsConnector,
@@ -37,6 +38,7 @@ pub struct FolderSyncCursor {
     pub known_uids: Vec<u32>,
     pub highestmodseq: Option<u64>,
     pub sync_token: Option<String>,
+    pub force_imap_snapshot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,8 +109,8 @@ fn uid_set(uids: &[u32]) -> String {
     ranges.join(",")
 }
 
-async fn select_qresync(
-    session: &mut OAuthSession,
+async fn select_qresync<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut async_imap::Session<S>,
     mailbox_name: &str,
     uidvalidity: u32,
     highestmodseq: u64,
@@ -1437,8 +1439,8 @@ pub async fn discover_gmail_folders(
     discover_oauth_folders("imap.gmail.com", email, access_token).await
 }
 
-async fn fetch_incremental_messages(
-    session: &mut OAuthSession,
+async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut async_imap::Session<S>,
     folder: &mut DiscoveredFolder,
     cursor: Option<&FolderSyncCursor>,
     limit: usize,
@@ -1453,7 +1455,8 @@ async fn fetch_incremental_messages(
     Vec<DiscoveredFlagUpdate>,
     Vec<u32>,
 )> {
-    let qresync_selection = if qresync {
+    let force_snapshot = cursor.is_some_and(|cursor| cursor.force_imap_snapshot);
+    let qresync_selection = if qresync && !force_snapshot {
         if let Some(cursor) = cursor
             && let (Some(uidvalidity), Some(highestmodseq)) =
                 (cursor.uidvalidity, cursor.highestmodseq)
@@ -1508,7 +1511,8 @@ async fn fetch_incremental_messages(
         .and_then(|value| value.sync_token.as_deref())
         .and_then(|value| value.strip_prefix("imap-reconcile:"))
         .and_then(|value| value.parse::<i64>().ok());
-    let full_snapshot = cursor.is_none()
+    let full_snapshot = force_snapshot
+        || cursor.is_none()
         || uidvalidity_changed
         || (mailbox.exists > 0 && cursor.is_some_and(|value| value.last_uid.is_none()))
         || last_full_reconcile.is_none_or(|last| now.saturating_sub(last) >= 24 * 60 * 60);
@@ -1549,7 +1553,13 @@ async fn fetch_incremental_messages(
     } else {
         folder.sync_token = cursor.and_then(|value| value.sync_token.clone());
     }
-    if condstore
+    let flag_fetch = if force_snapshot
+        && !uidvalidity_changed
+        && !uids.is_empty()
+        && let Some(last_uid) = cursor.and_then(|value| value.last_uid)
+    {
+        Some((format!("1:{last_uid}"), "(UID FLAGS)".to_owned()))
+    } else if condstore
         && !qresync_used
         && !uidvalidity_changed
         && let Some(previous_modseq) = cursor.and_then(|value| value.highestmodseq)
@@ -1557,11 +1567,16 @@ async fn fetch_incremental_messages(
             .highest_modseq
             .is_some_and(|current| current > previous_modseq)
     {
+        Some((
+            "1:*".into(),
+            format!("(UID FLAGS MODSEQ) (CHANGEDSINCE {previous_modseq})"),
+        ))
+    } else {
+        None
+    };
+    if let Some((set, query)) = flag_fetch {
         let fetched = session
-            .uid_fetch(
-                "1:*",
-                format!("(UID FLAGS MODSEQ) (CHANGEDSINCE {previous_modseq})"),
-            )
+            .uid_fetch(set, query)
             .await
             .map_err(|error| Error::Backend {
                 backend: "imap-condstore".into(),
@@ -2778,6 +2793,80 @@ fn encode_modified_utf7(value: &str) -> String {
     }
     flush(&mut output, &mut encoded);
     output
+}
+
+#[cfg(test)]
+mod manual_refresh_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn manual_refresh_reads_current_uids_and_flags_on_basic_imap() {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK Test IMAP\r\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let (tag, command) = line.split_once(' ').unwrap();
+                let response = match command {
+                    command if command.starts_with("LOGIN ") => "",
+                    "SELECT \"Archive\"" => {
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] Valid\r\n* OK [UIDNEXT 4] Next\r\n"
+                    }
+                    "UID SEARCH ALL" => "* SEARCH 2\r\n",
+                    "UID FETCH 1:3 (UID FLAGS)" => "* 1 FETCH (UID 2 FLAGS (\\Seen))\r\n",
+                    _ => panic!("Unexpected IMAP command: {command}"),
+                };
+                let response = format!("{response}{tag} OK Done\r\n");
+                write.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client);
+        client.read_response().await.unwrap();
+        let mut session = client.login("me", "test").await.unwrap();
+        let mut folder = imap_list_folder("Archive".into(), None, None);
+        let mut cursor = FolderSyncCursor {
+            uidvalidity: Some(7),
+            first_uid: Some(2),
+            last_uid: Some(3),
+            known_uids: vec![2, 3],
+            sync_token: Some(format!("imap-reconcile:{}", chrono::Utc::now().timestamp())),
+            ..Default::default()
+        };
+        let (_, uids, _, full, flags, _) = fetch_incremental_messages(
+            &mut session,
+            &mut folder,
+            Some(&cursor),
+            100,
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!full && uids.is_empty() && flags.is_empty());
+
+        cursor.force_imap_snapshot = true;
+        let (_, uids, _, full, flags, _) = fetch_incremental_messages(
+            &mut session,
+            &mut folder,
+            Some(&cursor),
+            100,
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(full);
+        assert_eq!(uids, [2]);
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].uid, 2);
+        assert!(flags[0].seen);
+        drop(session);
+        server.await.unwrap();
+    }
 }
 
 #[cfg(test)]

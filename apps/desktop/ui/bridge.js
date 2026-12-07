@@ -156,6 +156,7 @@ window.corePageSize = null;
     // журналов через JavaScript - интерфейс только запускает сбор и получает путь.
     createDiagnosticsBundle: () => invoke("create_diagnostics_bundle"),
     syncAccounts: () => invoke("sync_accounts"),
+    refreshMailAccount: (accountId, folderId) => invoke("refresh_mail_account", { accountId, folderId }),
     syncAuxiliaryAccounts: () => invoke("sync_auxiliary_accounts"),
     startRealtime: () => invoke("start_realtime"),
     // Ключ запроса отправки: повторное нажатие "Отправить" узнаётся по нему и
@@ -373,19 +374,45 @@ window.corePageSize = null;
     await window.tm.startRealtime();
   }).catch(console.error);
 
-  async function loadCoreData(accounts) {
+  async function reloadFolderPages(folderId, loadedCount) {
+    const pageSize = window.corePageSize;
+    const messages = await window.tm.listMessagesPage(folderId, null, null, pageSize);
+    // Возвращаемся к глубине уже открытого списка. Каждая страница заново
+    // читается из базы, поэтому удалённое на сервере письмо не остаётся в списке.
+    while (messages.length && messages.length < loadedCount) {
+      const last = messages.at(-1);
+      const limit = Math.min(pageSize || loadedCount, loadedCount - messages.length);
+      const page = await window.tm.listMessagesPage(folderId, last.date || "", last.id, limit);
+      if (!page.length) break;
+      messages.push(...page);
+    }
+    return messages;
+  }
+
+  async function loadCoreData(accounts, refreshedAccounts = new Set()) {
+    const loadedDepths = window.folderRefreshLoadedDepths?.(refreshedAccounts);
     const folders = await Promise.all(accounts.map(account => window.tm.listFolders(account.id)));
     const allFolders = folders.flat();
     const unifiedSources = await window.tm.listUnifiedSources();
     window.coreUnifiedSettings = Object.fromEntries(unifiedSources.map(source=>[source.folder_id,source.included?'1':'0']));
-    const messageGroups = await Promise.all(allFolders.map(folder => window.tm.listMessagesPage(folder.id, null, null, window.corePageSize)));
+    const messageGroups = await Promise.all(allFolders.map(folder => reloadFolderPages(folder.id, loadedDepths?.get(folder.id) || 0)));
     const [contacts, calendarData, smartFolders, pinned, overdueTasks] = await Promise.all([
-      window.tm.listContacts(), window.tm.listCalendarData(), window.tm.listSmartFolders(), window.tm.listPinnedMessages("unified").catch(error=>{showToast(error);return {messages:[],ordinary:[]};}), window.tm.overdueMessageTaskCount().catch(() => 0),
+      window.tm.listContacts(),
+      window.tm.listCalendarData(),
+      window.tm.listSmartFolders(),
+      window.tm.listPinnedMessages("unified").catch(error => {
+        // Ручное обновление заменяет старые строки. Без свежего списка
+        // закреплений нельзя решать, что письма были удалены.
+        if (refreshedAccounts.size) throw error;
+        showToast(error);
+        return { messages: [], ordinary: [] };
+      }),
+      window.tm.overdueMessageTaskCount().catch(() => 0),
     ]);
     const taskCount = document.getElementById("tasksOverdueCount");
     if (taskCount) taskCount.textContent = overdueTasks > 0 ? String(overdueTasks) : "";
     window.corePinnedMessages = pinned.messages || [];
-    window.renderCoreAccounts?.(accounts, folders, messageGroups.flat().concat(pinned.ordinary || [], window.corePinnedMessages), contacts, calendarData, smartFolders);
+    window.renderCoreAccounts?.(accounts, folders, messageGroups.flat().concat(pinned.ordinary || [], window.corePinnedMessages), contacts, calendarData, smartFolders, refreshedAccounts);
     // Перечень закреплённых читается заново с видом открытого представления:
     // объединённый перечень выше нужен только стартовому набору писем.
     await window.refreshPinnedForView?.(true);
@@ -395,14 +422,23 @@ window.corePageSize = null;
   // завершались бы в произвольном порядке, и более старый ответ мог перерисовать
   // список поверх свежего.
   let coreReloadChain = null;
-  window.reloadCoreData = () => {
+  let pendingMailRefresh = new Set();
+  window.reloadCoreData = (refreshedAccountIds = []) => {
+    refreshedAccountIds.forEach(id => pendingMailRefresh.add(id));
     // Окно скрыто - данные читать некому: список всё равно очищен ради памяти, а
     // перезагрузка наполнила бы его заново. Прямые вызовы приходят и из таймеров
     // первых секунд после запуска, поэтому проверка тут, а не только в runReload.
     if (document.hidden) { reloadPending = true; return Promise.resolve(); }
     const run = async () => {
-      const accounts = await window.tm.listAccounts();
-      if (accounts.length) await loadCoreData(accounts);
+      const refreshedAccounts = pendingMailRefresh;
+      pendingMailRefresh = new Set();
+      try {
+        const accounts = await window.tm.listAccounts();
+        if (accounts.length) await loadCoreData(accounts, refreshedAccounts);
+      } catch (error) {
+        refreshedAccounts.forEach(id => pendingMailRefresh.add(id));
+        throw error;
+      }
     };
     const chained = coreReloadChain ? coreReloadChain.then(run, run) : run();
     coreReloadChain = chained;

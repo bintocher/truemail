@@ -313,6 +313,62 @@ fn node_text<'a>(node: Node<'a, 'a>, name: &str) -> Option<&'a str> {
         .and_then(|child| child.text())
 }
 
+fn calendar_html_to_text(html: &str) -> String {
+    let document = dom_query::Document::from(html);
+    let body = document.select_single("body");
+    body.select("script, style, template, iframe, object, [hidden]")
+        .remove();
+    for link in body.select("a[href]").nodes() {
+        let Some(address) = link.attr("href") else {
+            continue;
+        };
+        let address = address.trim();
+        if !url::Url::parse(address)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+        {
+            continue;
+        }
+        let label = link.text();
+        if label.trim().is_empty() {
+            link.set_text(address);
+        } else if label.trim() != address {
+            link.append_html(format!(" ({})", escape(address)));
+        }
+    }
+    body.formatted_text().trim().to_owned()
+}
+
+/// Прежние версии сохраняли полный HTML-документ без признака формата.
+/// Обычный текст с угловыми скобками оставляем как есть.
+pub(crate) fn legacy_calendar_description(text: String) -> Option<String> {
+    static HTML_DOCUMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?is)^\s*(?:\x{feff}\s*|<!--.*?-->\s*)*(?:<!doctype\s+html\b|<(?:html|body)(?:\s|>)).*</(?:html|body)\s*>",
+        )
+        .expect("граница HTML-документа")
+    });
+    if HTML_DOCUMENT.is_match(&text) {
+        let text = calendar_html_to_text(&text);
+        return (!text.is_empty()).then_some(text);
+    }
+    Some(text)
+}
+
+fn calendar_item_description(item: Node<'_, '_>) -> Option<String> {
+    let body = item
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name() == "Body")?;
+    let text = body.text()?;
+    match body.attribute("BodyType") {
+        Some(kind) if kind.eq_ignore_ascii_case("HTML") => {
+            let text = calendar_html_to_text(text);
+            (!text.is_empty()).then_some(text)
+        }
+        Some(kind) if kind.eq_ignore_ascii_case("Text") => Some(text.to_owned()),
+        _ => legacy_calendar_description(text.to_owned()),
+    }
+}
+
 /// Ответ участника EWS (ResponseType) -> PARTSTAT iCalendar. Организатора
 /// помечаем ACCEPTED - он не участник в смысле кнопок ответа, а сам инициатор.
 fn ews_response_to_partstat(response: &str) -> &'static str {
@@ -1875,7 +1931,7 @@ fn parse_calendar_items(xml: &str) -> Result<Vec<DavEvent>> {
         let summary = node_text(item, "Subject")
             .unwrap_or("Без названия")
             .to_owned();
-        let description = node_text(item, "Body").map(str::to_owned);
+        let description = calendar_item_description(item);
         let location = node_text(item, "Location").map(str::to_owned);
         let organizer = item
             .descendants()
@@ -2862,6 +2918,9 @@ fn update_calendar_item_body(
         .is_none_or(str::is_empty);
     let mut updates = fields
         .into_iter()
+        // Редактор показывает текст, но сохранение других полей не должно
+        // заменять исходное HTML-описание этой встречи на сервере.
+        .filter(|(field_uri, _)| input.update_description != Some(false) || *field_uri != "item:Body")
         .map(|(field_uri, xml)| {
             format!(
                 r#"<t:SetItemField><t:FieldURI FieldURI="{field_uri}"/><t:CalendarItem>{xml}</t:CalendarItem></t:SetItemField>"#
@@ -3814,6 +3873,44 @@ mod tests {
     }
 
     #[test]
+    fn calendar_html_keeps_readable_text_and_link_addresses() {
+        let xml = r#"<CalendarItem><ItemId Id="event-1"/><Start>2026-12-07T12:00:00Z</Start>
+<Body BodyType="HTML"><![CDATA[<html><head><meta charset="utf-8"><style>.item {color: red}</style></head>
+<body><table><tr><td><p><strong>Первая строка</strong><br>Вторая &amp; третья.</p>
+<p><a href="https://example.test/meeting?x=1&amp;y=2">Войти</a></p>
+<p><a href="mailto:organizer@example.test">Организатор</a></p>
+<script>служебный скрипт</script><img src="cid:test"><a href="javascript:alert(1)">Подпись</a>
+</td></tr></table></body></html>]]></Body></CalendarItem>"#;
+        let events = parse_calendar_items(xml).unwrap();
+        let text = events[0].description.as_deref().unwrap();
+        assert!(text.contains("Первая строка\nВторая & третья."));
+        assert!(text.contains("Войти (https://example.test/meeting?x=1&y=2)"));
+        assert!(text.contains("Организатор (mailto:organizer@example.test)"));
+        assert!(text.contains("Подпись"));
+        for absent in [
+            "<html",
+            "color: red",
+            "служебный скрипт",
+            "cid:test",
+            "javascript:",
+        ] {
+            assert!(!text.contains(absent));
+        }
+    }
+
+    #[test]
+    fn calendar_text_keeps_literal_angle_brackets_and_line_breaks() {
+        let xml = r#"<CalendarItem><ItemId Id="event-1"/><Start>2026-12-07T12:00:00Z</Start>
+<Body BodyType="Text">Встреча &lt;команда&gt;
+Примечание &amp; адрес</Body></CalendarItem>"#;
+        let events = parse_calendar_items(xml).unwrap();
+        assert_eq!(
+            events[0].description.as_deref(),
+            Some("Встреча <команда>\nПримечание & адрес")
+        );
+    }
+
+    #[test]
     fn parses_ews_contact_with_all_addresses_and_phones() {
         let xml = r#"<Envelope><Contact><ItemId Id="contact-1"/><DisplayName>Иван Петров</DisplayName><GivenName>Иван</GivenName><Surname>Петров</Surname><CompanyName>Пример</CompanyName><EmailAddresses><Entry Key="EmailAddress1">SMTP:ivan@example.test</Entry><Entry Key="EmailAddress2">other@example.test</Entry></EmailAddresses><PhoneNumbers><Entry Key="MobilePhone">+79990000000</Entry><Entry Key="BusinessPhone">+74950000000;ext=123</Entry></PhoneNumbers></Contact></Envelope>"#;
         let contacts = parse_contacts(xml).expect("contacts response");
@@ -3908,6 +4005,22 @@ mod tests {
             alarms: Vec::new(),
             ..EventInput::default()
         }
+    }
+
+    #[test]
+    fn updating_other_calendar_fields_preserves_the_original_description() {
+        let mut input = sample_event_input();
+        input.update_description = Some(false);
+        let update = update_calendar_item_body("event", "change", &input, false).unwrap();
+        assert!(update.contains("calendar:Start"));
+        assert!(!update.contains("item:Body"));
+        let create = create_calendar_item_body(&input).unwrap();
+        assert!(create.contains("<t:Body BodyType=\"Text\">Обсудить &amp; согласовать</t:Body>"));
+
+        input.update_description = Some(true);
+        input.description = None;
+        let update = update_calendar_item_body("event", "change", &input, false).unwrap();
+        assert!(update.contains("<t:Body BodyType=\"Text\"></t:Body>"));
     }
 
     #[test]

@@ -1658,6 +1658,7 @@ impl Db {
                             highestmodseq: highestmodseq
                                 .and_then(|value| u64::try_from(value).ok()),
                             sync_token,
+                            force_imap_snapshot: false,
                         },
                     )
                 },
@@ -4756,7 +4757,7 @@ impl Db {
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
-                    categories, url, organizer, sequence
+                    categories, url, organizer, sequence, remote_url
              FROM events ORDER BY dtstart",
         )
         .fetch_all(&self.pool)
@@ -4834,7 +4835,7 @@ impl Db {
         let Some(row): Option<EventRow> = sqlx::query_as(
             "SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
-                    categories, url, organizer, sequence
+                    categories, url, organizer, sequence, remote_url
              FROM events WHERE id=?",
         )
         .bind(event_id)
@@ -9325,6 +9326,7 @@ struct EventRow {
     url: Option<String>,
     organizer: Option<String>,
     sequence: i64,
+    remote_url: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -9345,12 +9347,22 @@ struct EventAlarmRow {
 }
 impl From<EventRow> for Event {
     fn from(row: EventRow) -> Self {
+        let description = if row
+            .remote_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("ews-event:"))
+        {
+            row.description
+                .and_then(crate::backend::legacy_calendar_description)
+        } else {
+            row.description
+        };
         Event {
             id: Some(row.id),
             calendar_id: row.calendar_id,
             uid: row.uid,
             summary: row.summary,
-            description: row.description,
+            description,
             location: row.location,
             dtstart: row.dtstart,
             dtend: row.dtend,

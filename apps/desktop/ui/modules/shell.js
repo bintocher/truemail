@@ -408,16 +408,17 @@ const tagHasMore=new Map(),tagCursor=new Map();
 // страницы, заказанной до него, - иначе после фоновой перезагрузки список метки
 // продолжился бы с середины и в начале осталась бы дыра.
 let tagPagingEpoch=0;
+let mailPagingRefreshEpoch=0;
 async function loadNextTagPage(){
   const tag=currentTagName;if(tag==null||loadingMoreMessages||tagHasMore.get(tag)===false)return;
   loadingMoreMessages=true;setListLoading(true,tag);
   try{
-    const cursor=tagCursor.get(tag)||null,epoch=tagPagingEpoch;
+    const cursor=tagCursor.get(tag)||null,epoch=tagPagingEpoch,refreshEpoch=mailPagingRefreshEpoch;
     const page=await window.tm?.listLabelMessagesPage(tag,cursor?.date??null,cursor?.id??null,messagePageSize())||[];
     // Пагинацию сбросили, пока шёл запрос, - страница уже не наша. Вливать её
     // нельзя: список писем за время ожидания успели заменить новым массивом, и
     // письма легли бы вторыми экземплярами.
-    if(epoch!==tagPagingEpoch)return;
+    if(epoch!==tagPagingEpoch||refreshEpoch!==mailPagingRefreshEpoch)return;
     const known=new Set(messages.map(message=>message.id));
     messages.push(...page.filter(message=>!known.has(message.id)));
     messages=trimMessages(messages,page.map(message=>message.id));
@@ -447,6 +448,7 @@ async function loadNextMessagePage(serverBackfill=false){
   if(currentTagName!=null){await loadNextTagPage();return;}
   if(currentFolderId===null){if(currentSmartIndex!==null)loadSmartCoveragePage(currentSmartIndex,false,serverBackfill);return;}if(loadingMoreMessages)return;const folderIds=folderHasMore.get(currentFolderId)===false?[]:[currentFolderId];if(!folderIds.length)return;
   loadingMoreMessages=true;const currentFolder=coreFolders.find(item=>item.id===currentFolderId);setListLoading(true,currentFolder?folderTitle(currentFolder):'письма');
+  const refreshEpoch=mailPagingRefreshEpoch;
   try{
     const known=new Set(messages.map(message=>message.id));for(const folderId of folderIds){const loaded=messages.filter(message=>message.folder_id===folderId&&!message.pinned_at);
       // Курсор - ИСТИННЫЙ минимум (самая старая дата, затем наименьший id).
@@ -457,6 +459,7 @@ async function loadNextMessagePage(serverBackfill=false){
       // стартового курсора.
       const cursor=ordinaryPageCursors.get(folderId)||pinMessageModel.ordinaryCursor(loaded);
       if(!cursor){folderHasMore.set(folderId,false);continue;}let page=await window.tm?.listMessagesPage(folderId,cursor.date||'',cursor.id,messagePageSize())||[];
+      if(refreshEpoch!==mailPagingRefreshEpoch)return;
       let fresh=page.filter(message=>!known.has(message.id));
       // Прогресс меряем по НОВЫМ письмам, а не по длине страницы: локальная
       // выборка по курсору может вернуть уже показанные письма (дубли по
@@ -488,6 +491,7 @@ async function loadNextMessagePage(serverBackfill=false){
           window.tm?.uiLog?.(`догрузка: папка ${folderId} пропущена (нет ещё писем на сервере)`);
         }
       }
+      if(refreshEpoch!==mailPagingRefreshEpoch)return;
       messages.push(...fresh);
       messages=trimMessages(messages,page.map(message=>message.id));
       page.forEach(message=>known.add(message.id));

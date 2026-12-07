@@ -7,6 +7,18 @@ versions use Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-07
+
+### Mail
+
+- The "Refresh folder" button next to the folder name checks the server and updates the message list and folder counts. It works in regular folders, subfolders, smart folders, and label views.
+- A manual IMAP refresh picks up deletions and read status changes made on another device.
+
+### Calendar
+
+- Exchange meeting descriptions show readable text with paragraphs and link addresses. This also applies to meetings saved before the update.
+- Editing the title, time, or other fields preserves the formatting of the original description in Exchange.
+
 ## [0.3.11] - 2026-11-30
 
 ### Window behavior

@@ -641,6 +641,7 @@ fn run() -> anyhow::Result<()> {
             commands::clear_local_data,
             diagnostics::create_diagnostics_bundle,
             commands::sync_accounts,
+            commands::refresh_mail_account,
             commands::sync_auxiliary_accounts,
             commands::start_realtime,
             commands::send_message,
