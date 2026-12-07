@@ -565,6 +565,7 @@ impl JmapBackend {
         inbox_only: bool,
         retention_days: Option<i64>,
     ) -> Result<ImapDiscovery> {
+        let optional_deadline = tokio::time::Instant::now() + Duration::from_secs(75);
         let session = self.session(password).await?;
         let account_id = self.mail_account(&session)?.to_owned();
         let mailboxes = self.mailboxes(&session, password).await?;
@@ -684,7 +685,7 @@ impl JmapBackend {
                 None
             };
             let mut imported = archive.as_deref().unwrap_or(&result.ids);
-            if requested.is_some() {
+            if requested.is_some() || after.is_none() {
                 imported = &imported[..imported.len().min(EMAIL_QUERY_PAGE_SIZE)];
             }
             changed_ids.extend(imported.iter().cloned());
@@ -710,7 +711,7 @@ impl JmapBackend {
             query_results.insert(mailbox.id.clone(), result);
         }
         let fetch_ids: Vec<_> = changed_ids.iter().cloned().collect();
-        let messages = self
+        let mut messages = self
             .discover_messages(
                 &session,
                 password,
@@ -725,6 +726,70 @@ impl JmapBackend {
                 }),
             )
             .await?;
+
+        if let Some(requested) = requested {
+            // Отдельно проверяем изменения за первой страницей и судьбу писем,
+            // ушедших из выбранной папки. Неполный ответ не подтверждает их удаление.
+            let removed: HashSet<_> = cursors
+                .get(requested)
+                .into_iter()
+                .flat_map(|cursor| &cursor.known_remote_ids)
+                .filter(|id| !snapshot.contains(*id))
+                .cloned()
+                .collect();
+            let mut additional = removed.clone();
+            if let Some(since) = previous_email_state
+                && tokio::time::Instant::now() < optional_deadline
+            {
+                let deadline =
+                    optional_deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
+                if let Ok(Ok((mut delta, Some(_)))) = tokio::time::timeout_at(
+                    deadline,
+                    self.email_changes(&session, password, &account_id, Some(since)),
+                )
+                .await
+                {
+                    delta.retain(|id| snapshot.contains(id) && !changed_ids.contains(id));
+                    additional.extend(delta);
+                }
+            }
+            let mut confirmed = HashSet::new();
+            if !additional.is_empty() && tokio::time::Instant::now() < optional_deadline {
+                let ids = additional.into_iter().collect::<Vec<_>>();
+                let policy = ProjectionPolicy {
+                    cursors,
+                    body_ids: &HashSet::new(),
+                    cutoff: cutoff.map(|date| date.timestamp_millis()),
+                    max_body_bytes,
+                };
+                if let Ok(Ok(extra)) = tokio::time::timeout_at(
+                    optional_deadline,
+                    self.discover_messages(
+                        &session,
+                        password,
+                        &account_id,
+                        &ids,
+                        None,
+                        Some(&policy),
+                    ),
+                )
+                .await
+                {
+                    confirmed.extend(extra.iter().filter_map(|message| message.remote_id.clone()));
+                    changed_ids.extend(confirmed.iter().cloned());
+                    messages.extend(extra);
+                }
+            }
+            if let Some((_, ids)) = server_remote_ids
+                .iter_mut()
+                .find(|(path, _)| path == requested)
+            {
+                // Проверенные Email/get переносы сохранят местные признаки на
+                // новой проекции. Отсутствие неподтверждённых ID сверит обычный
+                // проход по прежнему общему состоянию.
+                ids.extend(removed.difference(&confirmed).cloned());
+            }
+        }
 
         let folders = mailboxes
             .into_iter()
@@ -1744,6 +1809,102 @@ mod tests {
                 .unwrap()
                 .sync_token
                 .is_none()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_snapshot_imports_a_move_and_a_flag_change_past_the_first_page() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/jmap", get(mock_session))
+            .route("/api", post(|Json(request): Json<Value>| async move {
+                let call = request["methodCalls"][0].clone();
+                let Json(mut response) = if call[0] == "Email/query" {
+                    assert_eq!(call[1]["filter"]["inMailbox"], "inbox-id");
+                    let position = call[1]["position"].as_u64().unwrap();
+                    let ids = if position == 0 {
+                        std::iter::once("email-1".to_owned()).chain((1..500).map(|id| format!("unchanged-{id}"))).collect::<Vec<_>>()
+                    } else {
+                        assert_eq!(position, 500);
+                        vec!["email-2".into()]
+                    };
+                    Json(json!({"methodResponses":[["Email/query",{
+                        "queryState":"q2","position":position,"total":501,"ids":ids
+                    },"query"]]}))
+                } else {
+                    mock_api(Json(request)).await
+                };
+                if call[0] == "Email/get" {
+                    let ids = call[1]["ids"].as_array().cloned().unwrap_or_default();
+                    let old = "2020-01-01T10:00:00Z";
+                    let list = ids.into_iter().filter_map(|id| match id.as_str()? {
+                        "email-1" => Some(json!({"id":"email-1","mailboxIds":{"inbox-id":true},"subject":"first"})),
+                        "email-2" => Some(json!({"id":"email-2","mailboxIds":{"inbox-id":true},"keywords":{"$seen":true}})),
+                        "moved-copy" => Some(json!({"id":"moved-copy","mailboxIds":{"archive-id":true},"receivedAt":old})),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    response["methodResponses"][0][1]["list"] = json!(list);
+                }
+                Json(response)
+            }))
+            .with_state(base.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = JmapBackend {
+            session_url: format!("{base}/jmap"),
+            username: "user@example.test".into(),
+        };
+        let cursors = HashMap::from([(
+            "inbox-id".into(),
+            FolderSyncCursor {
+                metadata_only: true,
+                refresh_selected: true,
+                known_remote_ids: vec!["moved-copy".into(), "still-unconfirmed".into()],
+                sync_token: Some(
+                    serde_json::to_string(&JmapCursor {
+                        query_state: "q1".into(),
+                        email_state: "e1".into(),
+                        retention_days: Some(30),
+                    })
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+        )]);
+        let discovery = backend
+            .discover("user@example.test", "password", &cursors, 30)
+            .await
+            .unwrap();
+        assert!(
+            discovery
+                .messages
+                .iter()
+                .any(|message| message.remote_id.as_deref() == Some("email-2") && message.seen)
+        );
+        assert!(
+            discovery
+                .messages
+                .iter()
+                .any(|message| message.remote_id.as_deref() == Some("moved-copy")
+                    && message.folder_path == "archive-id")
+        );
+        let snapshot = &discovery.server_remote_ids[0].1;
+        assert!(snapshot.contains(&"still-unconfirmed".to_owned()));
+        assert!(!snapshot.contains(&"moved-copy".to_owned()));
+        let token = discovery
+            .folders
+            .iter()
+            .find(|folder| folder.remote_path == "inbox-id")
+            .unwrap()
+            .sync_token
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<JmapCursor>(token)
+                .unwrap()
+                .email_state,
+            "e1"
         );
         server.abort();
     }

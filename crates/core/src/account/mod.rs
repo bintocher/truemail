@@ -175,7 +175,7 @@ pub(crate) async fn transmit_with_backend(
         );
         return 1;
     }
-    match append_sent_with_deadline(backend, account_email, token, &raw).await {
+    match backend.append_sent(account_email, token, &raw).await {
         Ok(()) => complete_send(db, account_email, operation.id).await,
         Err(error) => {
             // S-052: письмо получателю уже доставлено, поэтому повторяется
@@ -201,35 +201,17 @@ pub(crate) async fn transmit_with_backend(
     1
 }
 
-async fn append_sent_with_deadline(
-    backend: &dyn MailBackend,
-    email: &str,
-    credential: &str,
-    raw: &[u8],
-) -> Result<()> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        backend.append_sent(email, credential, raw),
-    )
-    .await
-    .map_err(|_| {
-        crate::Error::classified_backend(
-            "append-sent",
-            ErrorKind::Timeout,
-            "сервер не подтвердил сохранение копии в Отправленных",
-        )
-    })?
-}
-
 async fn record_sent_append_failure(
     db: &Db,
     operation_id: i64,
     error: &crate::Error,
 ) -> Result<()> {
-    if matches!(
-        error.kind(),
-        ErrorKind::Timeout | ErrorKind::NetworkUnavailable
-    ) {
+    if error.backend() == Some("imap-sent-append")
+        && matches!(
+            error.kind(),
+            ErrorKind::Timeout | ErrorKind::NetworkUnavailable
+        )
+    {
         db.mark_send_uncertain(operation_id, &error.to_string())
             .await
     } else {
@@ -1670,6 +1652,8 @@ impl AccountManager {
         let mut discovery = discovery_result?;
         self.limit_retained_remote_history(account, &mut discovery)
             .await?;
+        self.restore_cached_projection_bodies(account, &mut discovery.messages)
+            .await;
         let had_baseline = discovery
             .folders
             .iter()
@@ -2051,6 +2035,30 @@ impl AccountManager {
             oldest: self.db.folder_oldest_message_date(folder_id).await?,
             messages: visible,
         })
+    }
+
+    async fn restore_cached_projection_bodies(
+        &self,
+        account: &Account,
+        messages: &mut [crate::backend::DiscoveredMessage],
+    ) {
+        if account.backend_kind != BackendKind::Jmap {
+            return;
+        }
+        // Прежняя проекция пока существует. Переносим уже скачанное
+        // содержимое той же серверной записи.
+        for message in messages {
+            if !message.body_fetched
+                && let Some(id) = &message.remote_id
+                && let Ok(Some(raw)) = self
+                    .db
+                    .cached_remote_projection_body(account.id, &message.folder_path, id)
+                    .await
+            {
+                message.raw = raw;
+                message.body_fetched = true;
+            }
+        }
     }
 
     async fn limit_retained_remote_history(
@@ -3040,7 +3048,7 @@ impl AccountManager {
                         continue;
                     }
                 };
-                append_sent_with_deadline(backend.as_ref(), &account.email, &token, &raw).await
+                backend.append_sent(&account.email, &token, &raw).await
             } else {
                 backend
                     .apply_operation(
@@ -4008,6 +4016,21 @@ impl AccountManager {
                 let selected = cursors.entry(path.to_owned()).or_default();
                 selected.force_imap_snapshot = true;
                 selected.refresh_selected = true;
+                if account.backend_kind == BackendKind::Jmap
+                    && let Some(folder) = self
+                        .db
+                        .list_folders(account.id)
+                        .await?
+                        .into_iter()
+                        .find(|folder| folder.remote_path == path)
+                {
+                    selected.known_remote_ids = self
+                        .db
+                        .folder_remote_message_ids(folder.id)
+                        .await?
+                        .into_iter()
+                        .collect();
+                }
             }
         }
         let mut warnings = Vec::new();
@@ -4050,14 +4073,24 @@ impl AccountManager {
             .await;
         let mail_folders = match imap_result {
             Ok(mut imap) => {
+                if account.backend_kind == BackendKind::Jmap
+                    && let MailSyncMode::Manual {
+                        folder_path: Some(path),
+                    } = mode
+                    && !imap.folders.iter().any(|folder| folder.remote_path == path)
+                {
+                    warnings.push(SyncWarning::classified(
+                        ErrorKind::Unknown,
+                        "Выбранной папки больше нет на сервере",
+                        Some("jmap-mailboxes"),
+                    ));
+                }
                 self.limit_retained_remote_history(account, &mut imap)
                     .await?;
-                if matches!(
-                    mode,
-                    MailSyncMode::Manual {
-                        folder_path: Some(_)
-                    }
-                ) && imap.folders.iter().any(|folder| !folder.counts_known)
+                self.restore_cached_projection_bodies(account, &mut imap.messages)
+                    .await;
+                if !matches!(mode, MailSyncMode::Regular)
+                    && imap.folders.iter().any(|folder| !folder.counts_known)
                 {
                     warnings.push(SyncWarning::classified(
                         ErrorKind::ServerUnavailable,

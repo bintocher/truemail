@@ -146,6 +146,71 @@ async fn retention_prune_yields_to_a_policy_change_and_local_mail_on_another_acc
 }
 
 #[tokio::test]
+async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
+    let db = open_test_db("cached-jmap-projection-move").await;
+    let account = seed_account(&db, "move@example.test").await;
+    let inbox = seed_folder(&db, account, "Inbox", Some("inbox")).await;
+    let archive = seed_folder(&db, account, "Archive", Some("archive")).await;
+    let mut message = DiscoveredMessage {
+        received_at_ms: None,
+        folder_path: "Inbox".to_owned(),
+        uid: 7,
+        uidvalidity: None,
+        remote_id: Some("immutable-id".to_owned()),
+        size: None,
+        seen: true,
+        flagged: false,
+        answered: false,
+        draft: false,
+        has_attachments: None,
+        raw: b"Message-ID: <retained@example.test>\r\nSubject: Retained\r\n\r\nCached content"
+            .to_vec(),
+        body_fetched: true,
+    };
+    db.save_discovered_messages(account, std::slice::from_ref(&message), false)
+        .await
+        .unwrap();
+    let original: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
+        .bind(inbox)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    db.set_messages_pinned(&[original], true).await.unwrap();
+    message.folder_path = "Archive".into();
+    message.raw = db
+        .cached_remote_projection_body(account, "Archive", "immutable-id")
+        .await
+        .unwrap()
+        .unwrap();
+    db.reconcile_exact_remote_projections(
+        account,
+        std::slice::from_ref(&message),
+        &["immutable-id".into()],
+        None,
+        &[("Inbox".into(), vec![])],
+    )
+    .await
+    .unwrap();
+    db.save_discovered_messages(account, &[message], false)
+        .await
+        .unwrap();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
+        .bind(archive)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let result = db.get_message_for_display(id).await.unwrap();
+    assert!(result.meta.pinned_at.is_some());
+    assert!(
+        result
+            .body_text
+            .as_deref()
+            .is_some_and(|text| text.contains("Cached content"))
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn cache_policy_counts_a_gmail_message_once_and_limits_background_folders() {
     let db = open_test_db("cache-policy-folders").await;
     let account = seed_account(&db, "cache@example.test").await;

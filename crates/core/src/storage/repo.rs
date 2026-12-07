@@ -1771,6 +1771,7 @@ impl Db {
                             first_uid: first_uid.and_then(|value| u32::try_from(value).ok()),
                             last_uid: last_uid.and_then(|value| u32::try_from(value).ok()),
                             known_uids: Vec::new(),
+                            known_remote_ids: Vec::new(),
                             highestmodseq: highestmodseq
                                 .and_then(|value| u64::try_from(value).ok()),
                             sync_token,
@@ -3451,6 +3452,31 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(value.flatten().filter(|date| !date.is_empty()))
+    }
+
+    pub(crate) async fn cached_remote_projection_body(
+        &self,
+        account_id: i64,
+        destination: &str,
+        remote_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let reference: Option<String> = sqlx::query_scalar(
+            "SELECT m.raw_blob_ref FROM messages m JOIN folders f ON f.id=m.folder_id
+             WHERE m.account_id=?1 AND m.remote_id=?2 AND f.remote_path<>?3
+               AND m.body_fetched=1 AND m.raw_blob_ref IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM messages existing JOIN folders target ON target.id=existing.folder_id
+                   WHERE existing.account_id=?1 AND existing.remote_id=?2 AND target.remote_path=?3
+                     AND existing.body_fetched=1 AND existing.raw_blob_ref IS NOT NULL)
+             LIMIT 1",
+        ).bind(account_id).bind(remote_id).bind(destination).fetch_optional(&self.pool).await?;
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        let blobs = self.blobs.clone();
+        Ok(Some(
+            self.message_file_task(move || blobs.get(&reference))
+                .await?,
+        ))
     }
 
     pub(crate) async fn folder_remote_message_ids(

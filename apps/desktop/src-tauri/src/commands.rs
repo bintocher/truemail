@@ -4721,8 +4721,11 @@ async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64,
         }
         // Отправить итог прежде, чем команда примет новый запрос этой пары.
         match result {
-            Ok(warnings) => {
+            Ok((warnings, jmap_catchup)) => {
                 if let Ok(core) = core(&state).await {
+                    if jmap_catchup && done {
+                        schedule_jmap_catchup(&app, core.clone(), account_id, generation);
+                    }
                     schedule_body_prefetch(&app, core, account_id);
                 }
                 emit_account_data(&app, account_id, "mail");
@@ -4752,7 +4755,7 @@ async fn refresh_mail_folder(
     state: &AppState,
     account_id: i64,
     folder_id: Option<i64>,
-) -> CmdResult<Vec<truemail_core::account::SyncWarning>> {
+) -> CmdResult<(Vec<truemail_core::account::SyncWarning>, bool)> {
     let core = core(state).await?;
     let account = core
         .db
@@ -4788,7 +4791,44 @@ async fn refresh_mail_folder(
     {
         tracing::warn!(account_id, %error, "не удалось сохранить результат ручной проверки почты");
     }
-    Ok(result?.warnings)
+    Ok((
+        result?.warnings,
+        account.backend_kind == BackendKind::Jmap && folder_id.is_some(),
+    ))
+}
+
+fn schedule_jmap_catchup<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    core: Arc<Core>,
+    account_id: i64,
+    generation: u64,
+) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let state: State<'_, AppState> = app.state();
+        let _storage = state.storage_work.read().await;
+        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
+        let Ok(account) = account_by_id(&core, account_id).await else {
+            return;
+        };
+        if !account.enabled
+            || account.backend_kind != BackendKind::Jmap
+            || !state.syncing.lock().await.insert(account_id)
+        {
+            return;
+        }
+        let result = core.accounts.sync_mail_account(&account).await;
+        if !matches!(result, Err(truemail_core::Error::AccountWorkBusy)) {
+            let _ = core
+                .db
+                .record_mail_sync_outcome(account.id, &MailSyncOutcome::from_result(&result))
+                .await;
+            emit_account_data(&app, account.id, "mail");
+        }
+        state.syncing.lock().await.remove(&account_id);
+    });
 }
 
 #[tauri::command]
@@ -5326,6 +5366,8 @@ fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, gene
 fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, generation: u64) {
     tokio::spawn(async move {
         let state: State<'_, AppState> = app.state();
+        let idle = std::time::Duration::from_secs(3);
+        let mut retry_delay = idle;
         loop {
             let work = state.storage_work.read().await;
             if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
@@ -5369,6 +5411,9 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
                 })
                 .await;
             let made_progress = matches!(result, Ok(count) if count > 0);
+            let retry_access = matches!(&result, Err(error) if !matches!(
+                error, truemail_core::Error::ImapMessageIdentityChanged | truemail_core::Error::PermanentDeleteUnavailable
+            ));
             match result {
                 Ok(count) if count > 0 => emit_account_data(&app, account.id, "mail"),
                 Ok(_) => {}
@@ -5387,10 +5432,16 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
             }
             drop(sending);
             drop(work);
-            if made_progress {
-                tokio::task::yield_now().await;
+            if retry_access {
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(60));
             } else {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                retry_delay = idle;
+                if made_progress {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(idle).await;
+                }
             }
         }
     });

@@ -37,6 +37,7 @@ pub struct FolderSyncCursor {
     pub first_uid: Option<u32>,
     pub last_uid: Option<u32>,
     pub known_uids: Vec<u32>,
+    pub known_remote_ids: Vec<String>,
     pub highestmodseq: Option<u64>,
     pub sync_token: Option<String>,
     pub force_imap_snapshot: bool,
@@ -570,68 +571,102 @@ fn mime_message_id(raw: &[u8]) -> Option<String> {
         .filter(|value| !value.is_empty() && !value.contains(['\r', '\n']))
 }
 
-async fn append_sent(mut session: OAuthSession, raw: &[u8]) -> Result<()> {
-    let names: Vec<Name> = session
-        .list(Some(""), Some("*"))
-        .await
-        .map_err(|error| Error::Backend {
-            backend: "imap-sent-list".into(),
-            message: error.to_string(),
-        })?
-        .try_collect()
-        .await
-        .map_err(|error| Error::Backend {
-            backend: "imap-sent-list".into(),
-            message: error.to_string(),
-        })?;
-    let sent = names
-        .iter()
-        .find(|name| {
-            name.attributes()
-                .iter()
-                .any(|attribute| matches!(attribute, NameAttribute::Sent))
-        })
-        .or_else(|| {
-            names
-                .iter()
-                .find(|name| sent_mailbox_candidate(name.name(), false))
-        })
-        .map(|name| name.name().to_owned())
-        .ok_or_else(|| Error::Backend {
-            backend: "imap-sent-append".into(),
-            message: "сервер не объявил папку отправленных (\\Sent)".into(),
-        })?;
-    if let Some(message_id) = mime_message_id(raw) {
-        session
-            .select(&sent)
+async fn append_sent<S>(mut session: async_imap::Session<S>, raw: &[u8]) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let names: Vec<Name> = session
+            .list(Some(""), Some("*"))
             .await
             .map_err(|error| Error::Backend {
-                backend: "imap-sent-select".into(),
-                message: format!("{sent}: {error}"),
-            })?;
-        let quoted = message_id.replace('\\', "\\\\").replace('"', "\\\"");
-        let existing = session
-            .uid_search(format!("HEADER Message-ID \"{quoted}\""))
+                backend: "imap-sent-list".into(),
+                message: error.to_string(),
+            })?
+            .try_collect()
             .await
             .map_err(|error| Error::Backend {
-                backend: "imap-sent-search".into(),
-                message: format!("{sent}: {error}"),
+                backend: "imap-sent-list".into(),
+                message: error.to_string(),
             })?;
-        if !existing.is_empty() {
-            tracing::info!(sent, message_id, "серверная Sent-копия уже существует");
-            let _ = session.logout().await;
-            return Ok(());
+        let sent = names
+            .iter()
+            .find(|name| {
+                name.attributes()
+                    .iter()
+                    .any(|attribute| matches!(attribute, NameAttribute::Sent))
+            })
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|name| sent_mailbox_candidate(name.name(), false))
+            })
+            .map(|name| name.name().to_owned())
+            .ok_or_else(|| Error::Backend {
+                backend: "imap-sent-list".into(),
+                message: "сервер не объявил папку отправленных (\\Sent)".into(),
+            })?;
+        if let Some(message_id) = mime_message_id(raw) {
+            session
+                .select(&sent)
+                .await
+                .map_err(|error| Error::Backend {
+                    backend: "imap-sent-select".into(),
+                    message: format!("{sent}: {error}"),
+                })?;
+            let quoted = message_id.replace('\\', "\\\\").replace('"', "\\\"");
+            let existing = session
+                .uid_search(format!("HEADER Message-ID \"{quoted}\""))
+                .await
+                .map_err(|error| Error::Backend {
+                    backend: "imap-sent-search".into(),
+                    message: format!("{sent}: {error}"),
+                })?;
+            if !existing.is_empty() {
+                tracing::info!(sent, message_id, "серверная Sent-копия уже существует");
+                return Ok(None);
+            }
         }
-    }
-    session
-        .append(&sent, Some("(\\Seen)"), None, raw)
-        .await
-        .map_err(|error| Error::Backend {
+        Ok::<_, Error>(Some(sent))
+    })
+    .await
+    .map_err(|_| {
+        Error::classified_backend(
+            "imap-sent-prepare",
+            ErrorKind::Timeout,
+            "сервер не ответил при проверке папки Отправленные",
+        )
+    })??;
+    let Some(sent) = ready else {
+        return Ok(());
+    };
+    let confirmed = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        session.append(&sent, Some("(\\Seen)"), None, raw),
+    )
+    .await
+    .map_err(|_| {
+        Error::classified_backend(
+            "imap-sent-append",
+            ErrorKind::Timeout,
+            "сервер не подтвердил сохранение копии в Отправленных",
+        )
+    })?;
+    confirmed.map_err(|failure| {
+        let error = Error::Backend {
             backend: "imap-sent-append".into(),
-            message: format!("{sent}: {error}"),
-        })?;
-    let _ = session.logout().await;
-    Ok(())
+            message: format!("{sent}: {failure}"),
+        };
+        if connection_lost(&error) {
+            Error::classified_backend(
+                "imap-sent-append",
+                ErrorKind::NetworkUnavailable,
+                error.to_string(),
+            )
+        } else {
+            error
+        }
+    })
 }
 
 pub(crate) async fn append_oauth_sent(
@@ -640,7 +675,25 @@ pub(crate) async fn append_oauth_sent(
     access_token: &str,
     raw: &[u8],
 ) -> Result<()> {
-    append_sent(connect_oauth(host, email, access_token).await?, raw).await
+    append_sent(
+        open_sent_session(connect_oauth(host, email, access_token)).await?,
+        raw,
+    )
+    .await
+}
+
+async fn open_sent_session(
+    request: impl std::future::Future<Output = Result<OAuthSession>>,
+) -> Result<OAuthSession> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), request)
+        .await
+        .map_err(|_| {
+            Error::classified_backend(
+                "imap-sent-connect",
+                ErrorKind::Timeout,
+                "сервер не ответил при открытии Отправленных",
+            )
+        })?
 }
 
 pub(crate) async fn append_password_sent(
@@ -653,7 +706,15 @@ pub(crate) async fn append_password_sent(
     raw: &[u8],
 ) -> Result<()> {
     append_sent(
-        connect_password(host, port, security, username, password, tls_insecure).await?,
+        open_sent_session(connect_password(
+            host,
+            port,
+            security,
+            username,
+            password,
+            tls_insecure,
+        ))
+        .await?,
         raw,
     )
     .await
@@ -2983,6 +3044,48 @@ fn encode_modified_utf7(value: &str) -> String {
 mod manual_refresh_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn a_sent_copy_losing_its_append_confirmation_is_uncertain() {
+        use tokio::io::AsyncReadExt as _;
+        let (client, server) = tokio::io::duplex(4096);
+        let raw = b"Subject: sent copy\r\n\r\nbody";
+        let server = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut reader = BufReader::new(read);
+            write.write_all(b"* OK Test IMAP\r\n").await.unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                if command.starts_with("APPEND ") {
+                    write.write_all(b"+ Send literal\r\n").await.unwrap();
+                    let mut received = vec![0; raw.len()];
+                    reader.read_exact(&mut received).await.unwrap();
+                    assert_eq!(&received, raw);
+                    return;
+                }
+                let data = if command.starts_with("LIST ") {
+                    "* LIST (\\Sent) \"/\" \"Sent\"\r\n"
+                } else {
+                    ""
+                };
+                write
+                    .write_all(format!("{data}{tag} OK Done\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client);
+        client.read_response().await.unwrap();
+        let session = client.login("me", "test").await.unwrap();
+        let error = append_sent(session, raw).await.unwrap_err();
+        assert_eq!(error.backend(), Some("imap-sent-append"));
+        assert_eq!(error.kind(), ErrorKind::NetworkUnavailable);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn manual_fetch_survives_a_rejected_status_and_preserves_old_counts() {
