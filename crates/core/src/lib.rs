@@ -42,21 +42,8 @@ impl Core {
 
         let crypto = Arc::new(crypto::StorageCrypto::open(&data_dir)?);
         let db = storage::Db::open(&data_dir, crypto.clone()).await?;
+        db.blobs.track_startup_writes();
         db.migrate().await?;
-        // S-035: полный проход записи автоочистки положен при запуске
-        // программы. Без этого шага у пользователя без синхронизации запись
-        // просто не работала бы.
-        db.resume_stage_jobs().await?;
-        let (removed_blobs, missing_blobs) = db.garbage_collect_blobs().await?;
-        if removed_blobs > 0 {
-            tracing::info!(removed_blobs, "удалены потерянные blob-файлы");
-        }
-        if !missing_blobs.is_empty() {
-            tracing::warn!(
-                count = missing_blobs.len(),
-                "в БД обнаружены ссылки на отсутствующие blob-файлы"
-            );
-        }
 
         let search: Arc<dyn search::SearchIndex> = Arc::new(search::Fts5Index::new(db.clone()));
 

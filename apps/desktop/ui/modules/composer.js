@@ -318,15 +318,22 @@ function showApiError(error,context={}){return logActivity(errorToastItem(error,
 // собственный ключ предмета, и склеиваются только сообщения без действия.
 let activityActionSequence=0;
 function showToast(message,actionLabel,action,actionUntil=null){if(message&&typeof message==='object')return showApiError(message);return logActivity({level:'info',kind:'notice',accountId:null,text:String(message||''),details:'',action:action?String(actionLabel||'action'):'',actionLabel,hasAction:Boolean(action),callback:action,actionUntil,key:action?`action-${++activityActionSequence}`:null});}
-function showMoveUndoToast(text,queued){
+function showMoveUndoToast(text,queued,original=[]){
   const ids=queued?.operation_ids||[];
   const deadline=Date.parse(queued?.undo_until||'');
   if(!ids.length)return;
-  showToast(text,L('Отменить','Undo'),()=>undoQueuedMove(ids),Number.isFinite(deadline)?deadline:null);
+  showToast(text,L('Отменить','Undo'),()=>undoQueuedMove(ids,original),Number.isFinite(deadline)?deadline:null);
 }
-async function undoQueuedMove(ids){
+async function undoQueuedMove(ids,original){
   const result=await window.tm.undoMessageAction(ids);
-  await window.reloadCoreData();
+  const cancelled=new Set(result?.cancelled_message_ids||[]);
+  const restored=original.filter(message=>cancelled.has(message.id));
+  const known=new Set(messages.map(message=>message.id));
+  messages=messages.concat(restored.filter(message=>!known.has(message.id)));
+  coreSmartRows.clear();
+  applyListOptions(false);
+  if(result?.cancelled)showToast(L('Перемещение отменено','Move undone'));
+  refreshAfterLocalMailAction(original);
   if(!result?.processing&&!result?.completed&&!result?.failed)return;
   const detail=[];
   if(result.cancelled)detail.push(L(`Отменено: ${result.cancelled}.`,`Cancelled: ${result.cancelled}.`));
@@ -334,6 +341,11 @@ async function undoQueuedMove(ids){
   if(result.failed)detail.push(L(`Перенос не выполнен: ${result.failed}.`,`Moves failed: ${result.failed}.`));
   if(result.completed)detail.push(L('Перенос уже завершён. Откройте папку назначения и переместите письмо обратно.','The move has already finished. Open the destination and move the message back.'));
   throw new Error(detail.join(' '));
+}
+function refreshAfterLocalMailAction(original){
+  const accountIds=[...new Set(original.map(message=>message.account_id).filter(id=>id!=null))];
+  const refresh=window.reloadMailData?window.reloadMailData(accountIds):window.reloadCoreData?.();
+  refresh?.catch(error=>showToast(error));
 }
 window.showApiError=showApiError;
 // Одна беда одного ящика - одно сообщение: без этого при каждом проходе
@@ -456,18 +468,22 @@ async function performMessageActionForIds(action,ids){if(!ids.length){showToast(
   const shownId=window.paneLetter?.()?.id??null,shownAffected=shownId!==null&&ids.includes(shownId);
   let nextId=null;
   if(activeMessage&&ids.length===1&&shownAffected){const index=currentMessageRows.findIndex(message=>message.id===activeMessage.id);nextId=currentMessageRows[index+1]?.id??currentMessageRows[index-1]?.id??null;}
+  const original=ids.map(id=>currentMessageRows.find(item=>item.id===id)||messages.find(item=>item.id===id)).filter(Boolean);
   try{const queued=await window.tm.messageAction(ids,action);selectedMessageIds.clear();
+    const moved=queued?.message_ids||ids;
     // The letter shown now is looked at again: the user may have opened another one meanwhile.
     const shown=window.paneLetter?.()||null;
-    if(shown&&!ids.includes(shown.id))activeMessage=shown;
+    if(shown&&!moved.includes(shown.id))activeMessage=shown;
     else{activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();}
-    window.refreshToolbarForMessage?.();window.forgetMessages?.(ids);await window.reloadCoreData();
-    if(nextId!=null){const message=messages.find(item=>item.id===nextId);if(message)showMessage(message);}
+    window.refreshToolbarForMessage?.();window.forgetMessages?.(moved);
+    if(Array.isArray(queued?.message_ids))applyListOptions(false);
+    refreshAfterLocalMailAction(original);
+    if(nextId!=null&&(!shown||shown.id===shownId)){const message=messages.find(item=>item.id===nextId);if(message)showMessage(message);}
     if(action==='delete'){showToast(L('Письмо удаляется навсегда','The message is being deleted permanently'));return;}
     // Письмо, по которому уже стоит незавершённая операция увода, пропущено
     // ограничением очереди (S-005) - об этом честно говорим вместе с причиной.
     showSkippedMessages(queued);
-    showMoveUndoToast(action==='archive'?L('Письмо перемещено в архив','Message moved to Archive'):action==='spam'?L('Письмо перемещено в спам','Message moved to Spam'):L('Письмо перемещено в корзину','Message moved to Trash'),queued);}catch(error){showToast(error);}}
+    showMoveUndoToast(action==='archive'?L('Письмо перемещено в архив','Message moved to Archive'):action==='spam'?L('Письмо перемещено в спам','Message moved to Spam'):L('Письмо перемещено в корзину','Message moved to Trash'),queued,original);}catch(error){showToast(error);}}
 window.performMessageActionForIds=performMessageActionForIds;
 /* Пропуски называются причиной: занятое письмо, письмо с отказавшей операцией и
    письмо без единственной папки нужного типа - разные беды (S-005, S-006,
@@ -529,9 +545,10 @@ async function addCompFile(file,generation=composerGeneration){
 /* Файл, переданный через меню "Отправить" проводника. */
 async function addCompFilePath(path,generation=composerGeneration){
   if(generation!==composerGeneration)return;
-  const file=await window.tm.readLocalFile(path);
+  const prepared=await window.tm.stageLocalFile?.(path);
+  const file=prepared?.draft_file_id?prepared:await window.tm.readLocalFile(path);
   if(generation!==composerGeneration)return;
-  ensureMessageFits(decodedSize(file.base64),file.filename);
+  ensureMessageFits(file.size??decodedSize(file.base64),file.filename);
   addComposerAttachment(file);
 }
 /* Есть ли в композере что терять: открытое письмо или восстановленный при
@@ -840,6 +857,15 @@ async function saveDraftNow(){
   clearTimeout(draftSaveTimer);
   await writeDraft(draftPayload(),[...composerAttachments]);
 }
+window.flushComposerDraft=async()=>{
+  await attachChain;
+  await pendingComposerHandoff?.catch(()=>{});
+  if(composerGeneration!==handedOverGeneration&&composerHasContent()){
+    await saveDraftNow();
+  }else{
+    await draftSaveChain;
+  }
+};
 composerFieldIds.forEach(id=>document.getElementById(id).addEventListener('input',scheduleDraftSave));compEditEl.addEventListener('input',scheduleDraftSave);
 compEditEl.addEventListener('input',()=>{composerTextMissing=false;});
 function composerRequest(){const draft=draftPayload(),to=recipientFieldAddresses('compTo'),cc=recipientFieldAddresses('compCc'),bcc=recipientFieldAddresses('compBcc'),invalid=[...to,...cc,...bcc].find(address=>!validAddress(address));if(!to.length&&!cc.length&&!bcc.length)throw new Error(L('Укажите хотя бы одного получателя','Add at least one recipient'));if(invalid)throw new Error(L(`Некорректный адрес: ${invalid}`,`Invalid address: ${invalid}`));return {account_id:draft.account_id,to,cc,bcc,subject:draft.subject,body_text:draft.body_text,body_html:draft.body_html,attachments:composerAttachments.map(item=>({
@@ -1350,7 +1376,7 @@ function saveLetterOfEditor(){
 // The generation of the editor whose letter the queue has already taken, and the
 // one being handed over now. Both buttons ask them: a letter goes to the queue
 // once, whichever button and whichever click.
-let handedOverGeneration=null,handingOverGeneration=null;
+let handedOverGeneration=null,handingOverGeneration=null,pendingComposerHandoff=null;
 function letterHandedOver(generation){return generation===handedOverGeneration||generation===handingOverGeneration;}
 function showSubmittedEditorNotice(){
   const status=document.getElementById('composeStatus');
@@ -1370,9 +1396,13 @@ document.getElementById('compSend').onclick=async()=>{
   // а вложение легло бы в уже очищенный композер. Если за это время открыли
   // другое письмо, нажатие относилось к прежнему - отправлять нечего.
   const generation=composerGeneration;
+  const status=document.getElementById('composeStatus');
+  if(letterHandedOver(generation))return;
+  status.textContent=L('Подготавливаю письмо…','Preparing the message…');
   await settleDraftLink();
   await settleAttachments();
   if(generation!==composerGeneration||letterHandedOver(generation))return;
+  status.textContent='';
   if(sentDrafts.has(draftBeingSent)){showSubmittedEditorNotice();return;}
   let request;
   // S-005: адресаты проверяются до записи операции.
@@ -1383,11 +1413,15 @@ document.getElementById('compSend').onclick=async()=>{
   const sentDraft=draftBeingSent;
   let queued;
   handingOverGeneration=generation;
-  try{queued=await window.tm.sendMessage(request,composerRequestKey,sentDraft);}
+  status.textContent=L('Сохраняю в исходящие…','Saving to Outbox…');
+  try{
+    pendingComposerHandoff=window.tm.sendMessage(request,composerRequestKey,sentDraft);
+    queued=await pendingComposerHandoff;
+  }
   catch(error){
     // S-003: письмо не принято - композер и черновик остаются нетронутыми.
     showToast(error);return;
-  }finally{if(handingOverGeneration===generation)handingOverGeneration=null;}
+  }finally{if(handingOverGeneration===generation){handingOverGeneration=null;pendingComposerHandoff=null;if(generation===composerGeneration)status.textContent='';}}
   // S-002: композер очищается только после подтверждённой записи в очередь;
   // очистка снимает и ключ запроса - следующее письмо получит свой. Другое
   // письмо, начатое за время ожидания, остаётся.

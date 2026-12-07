@@ -820,6 +820,8 @@ struct AccountWork {
     lifecycle: tokio::sync::RwLock<()>,
     mail: tokio::sync::Semaphore,
     auxiliary: tokio::sync::Semaphore,
+    sending: tokio::sync::Mutex<()>,
+    actions: tokio::sync::Mutex<()>,
     token_refresh: tokio::sync::Mutex<()>,
     password_change: tokio::sync::Mutex<()>,
     prefetch: tokio::sync::Mutex<()>,
@@ -832,6 +834,8 @@ impl Default for AccountWork {
             lifecycle: tokio::sync::RwLock::new(()),
             mail: tokio::sync::Semaphore::new(1),
             auxiliary: tokio::sync::Semaphore::new(1),
+            sending: tokio::sync::Mutex::new(()),
+            actions: tokio::sync::Mutex::new(()),
             token_refresh: tokio::sync::Mutex::new(()),
             password_change: tokio::sync::Mutex::new(()),
             prefetch: tokio::sync::Mutex::new(()),
@@ -1578,7 +1582,7 @@ impl AccountManager {
     async fn sync_mail_inbox_delta_inner(&self, account: &Account) -> Result<InboxSyncResult> {
         let access_token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
-        let cursors = self.db.folder_sync_cursors(account.id).await?;
+        let cursors = self.mail_cursors(account).await?;
         let discovery_result = backend
             .discover_inbox(&account.email, &access_token, &cursors)
             .await;
@@ -1800,6 +1804,7 @@ impl AccountManager {
                 self.db.limit(crate::model::LIMIT_BODY_PREFETCH_SIZE_MB) * BYTES_IN_MEGABYTE,
                 self.db.limit(crate::model::LIMIT_BODY_PREFETCH_MESSAGES),
                 &excluded,
+                self.db.account_cache_folders(account.id).await?.as_deref(),
             )
             .await?;
         let mut result = BodyPrefetch {
@@ -2857,8 +2862,42 @@ impl AccountManager {
     pub async fn process_mail_outbox_with_reconciliation(
         &self,
         account: &Account,
+        report_reconciliation: impl FnMut(ImapReconciliation),
+    ) -> Result<usize> {
+        let mut completed = 0;
+        while let Some(count) = self.process_next_send(account).await? {
+            completed += count;
+        }
+        Ok(completed
+            + self
+                .process_mail_actions(account, report_reconciliation)
+                .await?)
+    }
+
+    pub async fn process_next_send(&self, account: &Account) -> Result<Option<usize>> {
+        let work = self.sync_registry.account(account.id).await;
+        let Ok(_sending) = work.sending.try_lock() else {
+            return Ok(None);
+        };
+        let _lifecycle = work.lifecycle.read().await;
+        let Some(operation) = self.db.claim_send_operation(account.id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.transmit_queued_message(account, &operation).await?,
+        ))
+    }
+
+    pub async fn process_mail_actions(
+        &self,
+        account: &Account,
         mut report_reconciliation: impl FnMut(ImapReconciliation),
     ) -> Result<usize> {
+        let work = self.sync_registry.account(account.id).await;
+        let Ok(_actions) = work.actions.try_lock() else {
+            return Ok(0);
+        };
+        let _lifecycle = work.lifecycle.read().await;
         if account.provider == Provider::Exchange
             && !self
                 .exchange_outbox_repaired
@@ -2874,12 +2913,7 @@ impl AccountManager {
                 .await
                 .insert(account.id);
         }
-        // S-025: письма передаются по одному, и письмо, ещё не дошедшее до
-        // своей очереди, остаётся ожидающим и доступным для отмены.
         let mut completed = 0;
-        while let Some(operation) = self.db.claim_send_operation(account.id).await? {
-            completed += self.transmit_queued_message(account, &operation).await?;
-        }
         let operations = self.db.claim_outbox_operations(account.id, 50).await?;
         if operations.is_empty() {
             return Ok(completed);
@@ -2890,7 +2924,15 @@ impl AccountManager {
         let mut stale_identity = false;
         let mut user_action_stopped = false;
         let mut delete_unavailable = false;
+        let mut deferred_messages = std::collections::HashSet::new();
         for operation in operations {
+            if operation
+                .message_id
+                .is_some_and(|id| deferred_messages.contains(&id))
+            {
+                self.db.release_dependent_action(operation.id).await?;
+                continue;
+            }
             let applied = if operation.op_kind == "append_sent" {
                 match self.sent_append_bytes_of(&operation).await {
                     Ok(raw) => backend.append_sent(&account.email, &token, &raw).await,
@@ -2906,6 +2948,9 @@ impl AccountManager {
                     )
                     .await
             };
+            if applied.is_err() {
+                deferred_messages.extend(operation.message_id);
+            }
             let recorded = match applied {
                 Ok(()) => self
                     .db
@@ -3758,6 +3803,24 @@ impl AccountManager {
             .await
     }
 
+    async fn mail_cursors(
+        &self,
+        account: &Account,
+    ) -> Result<std::collections::HashMap<String, crate::backend::FolderSyncCursor>> {
+        let mut cursors = self.db.folder_sync_cursors(account.id).await?;
+        if account.backend_kind == BackendKind::Imap
+            && let Some(cache_folders) = self.db.account_cache_folders(account.id).await?
+        {
+            let selected: std::collections::HashSet<_> = cache_folders.into_iter().collect();
+            for folder in self.db.list_folders(account.id).await? {
+                if let Some(cursor) = cursors.get_mut(&folder.remote_path) {
+                    cursor.metadata_only = !selected.contains(&folder.id);
+                }
+            }
+        }
+        Ok(cursors)
+    }
+
     async fn sync_mail_account_inner(
         &self,
         account: &Account,
@@ -3765,7 +3828,7 @@ impl AccountManager {
     ) -> Result<ConnectedAccountSync> {
         let access_token = self.mail_credential(account).await?;
         let backend = Self::mail_backend(account)?;
-        let mut cursors = self.db.folder_sync_cursors(account.id).await?;
+        let mut cursors = self.mail_cursors(account).await?;
         if let MailSyncMode::Manual { folder_path } = mode {
             // IMAP без QRESYNC возвращает удаления только при сверке UID.
             // Принудительно сверяем открытую папку или все папки для общего списка.

@@ -919,7 +919,7 @@ async function submitAuxiliary(form,status,save,success){
     }
     if(auxEditorKey===key)closeAuxEditor(true);
     showToast(success);
-    try{await window.reloadCoreData();}catch(error){showToast(error);}
+    window.reloadAuxiliaryData?.().catch(console.error);
   }catch(error){
     if(auxEditorKey===key){status.textContent=String(error?.message||error);status.dataset.kind='error';}
   }finally{
@@ -1023,7 +1023,7 @@ function canDeleteCalendarEvent(event){
   const provider=coreAccounts.find(item=>item.id===calendar?.account_id)?.provider;
   return !event.recurrence_id||['gmail','exchange'].includes(provider);
 }
-document.getElementById('eventDelete').onclick=async()=>{const event=editingEvent;if(!event||!canDeleteCalendarEvent(event)||!await confirmAction(event.rrule?L('Удалить всю серию встреч на сервере?','Delete the entire series on the server?'):L('Удалить событие или задачу на сервере?','Delete this event or task on the server?'))||editingEvent!==event)return;const status=document.getElementById('eventStatus');status.textContent=L('Удаляю…','Deleting…');try{await window.tm.deleteEvent(event.id);await window.reloadCoreData();closeAuxEditor();showToast(L('Удалено на сервере','Deleted on the server'));}catch(error){status.textContent=String(error);status.dataset.kind='error';}};
+document.getElementById('eventDelete').onclick=async()=>{const event=editingEvent;if(!event||!canDeleteCalendarEvent(event)||!await confirmAction(event.rrule?L('Удалить всю серию встреч на сервере?','Delete the entire series on the server?'):L('Удалить событие или задачу на сервере?','Delete this event or task on the server?'))||editingEvent!==event)return;const status=document.getElementById('eventStatus');status.textContent=L('Удаляю…','Deleting…');try{await window.tm.deleteEvent(event.id);if(editingEvent===event)closeAuxEditor();renderCalendarData({...coreCalendarData,events:coreCalendarData.events.filter(item=>item.id!==event.id)});showToast(L('Удалено на сервере','Deleted on the server'));}catch(error){status.textContent=String(error);status.dataset.kind='error';}};
 contactForm.onsubmit=async event=>{
   event.preventDefault();
   const existing=editingContact;
@@ -1033,7 +1033,7 @@ contactForm.onsubmit=async event=>{
     existing?window.tm.updateContact(existing.id,input):window.tm.createContact(accountId,input,key,retry),
   L('Контакт сохранён','Contact saved'));
 };
-document.getElementById('contactDelete').onclick=async()=>{if(!editingContact||!await confirmAction(L('Удалить контакт?','Delete this contact?')))return;const status=document.getElementById('contactStatus');status.textContent=L('Удаляю…','Deleting…');try{await window.tm.deleteContact(editingContact.id);await window.reloadCoreData();closeAuxEditor();showToast(L('Контакт удалён','Contact deleted'));}catch(error){status.textContent=String(error);status.dataset.kind='error';}};
+document.getElementById('contactDelete').onclick=async()=>{if(!editingContact||!await confirmAction(L('Удалить контакт?','Delete this contact?')))return;const status=document.getElementById('contactStatus');status.textContent=L('Удаляю…','Deleting…');try{const id=editingContact.id;await window.tm.deleteContact(id);if(editingContact?.id===id)closeAuxEditor();window.renderCoreContacts(coreContacts.filter(item=>item.id!==id));showToast(L('Контакт удалён','Contact deleted'));}catch(error){status.textContent=String(error);status.dataset.kind='error';}};
 calSection.addEventListener('click',e=>{if(window.calendarDropJustHappened)return;const item=e.target.closest('.ev,.wk-ev');if(!item)return;e.stopPropagation();const event=coreCalendarData.events.find(value=>value.id===Number(item.dataset.eventId));if(event)editCalendarSelection(event,item.dataset.eventStart);});
 function editCalendarSelection(event,start){
   const calendar=coreCalendarData.calendars.find(item=>item.id===event.calendar_id);

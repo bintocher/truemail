@@ -3,6 +3,7 @@
 //! шифруются на уровне приложения.
 
 mod blobs;
+mod cache_policy;
 mod composer_draft;
 #[cfg(test)]
 mod concurrency_scenarios;
@@ -47,6 +48,7 @@ mod stage_scenarios;
 mod stages;
 
 pub use blobs::BlobStore;
+pub use cache_policy::AccountCacheStatus;
 
 use crate::Result;
 use crate::crypto::{DatabaseKey, StorageCrypto};
@@ -68,6 +70,8 @@ pub struct Db {
     pub blobs: BlobStore,
     /// Расшифровка и разбор писем занимают отдельные потоки с ограничением.
     message_parse_slots: Arc<tokio::sync::Semaphore>,
+    message_file_slots: Arc<tokio::sync::Semaphore>,
+    composer_files_lock: Arc<tokio::sync::Mutex<()>>,
     crypto: Arc<StorageCrypto>,
     /// Выданные ключи подтверждения удаления навсегда: подтверждение
     /// одноразовое и живёт только до сохранения правила (S-048).
@@ -147,6 +151,8 @@ impl Db {
             write_pool,
             blobs,
             message_parse_slots: Arc::new(tokio::sync::Semaphore::new(readers as usize)),
+            message_file_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            composer_files_lock: Arc::new(tokio::sync::Mutex::new(())),
             crypto,
             delete_confirmations: Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashSet::new(),

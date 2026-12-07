@@ -38,6 +38,8 @@ use truemail_core::storage::repo::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+type QuitDraftReceipt = (String, tokio::sync::oneshot::Sender<bool>);
+
 type ManualRefreshQueues = HashMap<(u64, i64), VecDeque<Option<i64>>>;
 
 /// Общее состояние приложения — ядро.
@@ -47,17 +49,20 @@ pub struct AppState {
     pub oauth: tokio::sync::Mutex<HashMap<String, PendingOAuth>>,
     pub syncing: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     pub manual_mail_refresh: tokio::sync::Mutex<ManualRefreshQueues>,
+    pub body_prefetch_jobs: tokio::sync::Mutex<HashSet<(u64, i64)>>,
     // Отдельный флаг занятости для aux-синхронизации (календарь/контакты/задачи),
     // чтобы тяжёлый почтовый sync Gmail не блокировал обновление календаря и наоборот.
     pub syncing_aux: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     pub watching: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     pub generation: Arc<std::sync::atomic::AtomicU64>,
+    pub maintenance_generation: std::sync::atomic::AtomicU64,
     pub storage_work: Arc<tokio::sync::RwLock<()>>,
     pub outbox_work: Arc<tokio::sync::RwLock<()>>,
     pub api_server: Arc<tokio::sync::Mutex<Option<truemail_core::api::RunningApiServer>>>,
     pub shortcut_actions: Arc<std::sync::RwLock<HashMap<String, String>>>,
     // Выход или перезапуск уже начался.
     pub quitting: Arc<std::sync::atomic::AtomicBool>,
+    pub quit_draft_receipt: tokio::sync::Mutex<Option<QuitDraftReceipt>>,
     pub window_behavior: std::sync::Mutex<crate::window_behavior::WindowBehavior>,
     // Гарантирует единственный фоновый цикл напоминаний о встречах.
     pub reminders_started: Arc<std::sync::atomic::AtomicBool>,
@@ -86,6 +91,7 @@ pub struct AppState {
     // соглашается прочитать. Иначе команда была бы примитивом чтения любого
     // файла пользователя для произвольного кода в окне.
     pub allowed_attachments: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub attachment_work: tokio::sync::Semaphore,
     // Сбор диагностики (diagnostics-bundle.md): одновременно разрешён только
     // один сбор, повторное нажатие видит уже активное состояние (границы
     // задачи, "Скорость и потребление ресурсов").
@@ -1527,10 +1533,15 @@ async fn gmail_realtime_loop(
     syncing: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     notified: Arc<tokio::sync::Mutex<HashSet<i64>>>,
     mail_failures: MailFailures,
+    generation: u64,
 ) {
+    let state: State<'_, AppState> = app.state();
     let mut observed: HashMap<i64, HashSet<String>> = HashMap::new();
     let mut pending: HashMap<i64, HashSet<String>> = HashMap::new();
     loop {
+        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
         let accounts = match core.db.list_accounts().await {
             Ok(accounts) => accounts,
             Err(_) => {
@@ -1539,8 +1550,12 @@ async fn gmail_realtime_loop(
             }
         };
         for account in accounts {
-            if account.provider != truemail_core::model::Provider::Gmail {
+            if account.provider != Provider::Gmail || !account.enabled {
                 continue;
+            }
+            let _storage = state.storage_work.read().await;
+            if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
             }
             let latest_ids = match core.accounts.gmail_latest_message_ids(&account).await {
                 Ok(ids) => ids,
@@ -1714,7 +1729,8 @@ fn parse_event_start(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// Фоновый цикл: уведомляет о встречах, начинающихся в ближайшие 10 минут.
-async fn reminders_loop(core: Arc<Core>, app: AppHandle) {
+async fn reminders_loop(core: Arc<Core>, app: AppHandle, generation: u64) {
+    let state: State<'_, AppState> = app.state();
     let mut notified: HashSet<String> = HashSet::new();
     let mut last_task_cleanup = None;
     loop {
@@ -1726,6 +1742,10 @@ async fn reminders_loop(core: Arc<Core>, app: AppHandle) {
                 .max(1) as u64,
         ))
         .await;
+        let _storage = state.storage_work.read().await;
+        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
         let events = match core.db.list_calendars_and_events().await {
             Ok((_, events)) => events,
             Err(_) => continue,
@@ -2208,16 +2228,52 @@ pub async fn set_account_color(
 /// Глубина локального кэша аккаунта в днях (0 - без ограничений).
 #[tauri::command]
 pub async fn set_account_retention(
+    app: AppHandle,
     state: State<'_, AppState>,
     account_id: i64,
     days: i64,
 ) -> CmdResult<()> {
-    core(&state)
-        .await?
-        .db
+    let core = core(&state).await?;
+    core.db
         .set_account_retention(account_id, days)
         .await
-        .map_err(|error| ApiError::from(error).with_account_id(account_id))
+        .map_err(|error| ApiError::from(error).with_account_id(account_id))?;
+    enqueue_mail_refresh(app, &state, account_id, None, true).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn account_cache_status(
+    state: State<'_, AppState>,
+    account_id: i64,
+) -> CmdResult<truemail_core::storage::AccountCacheStatus> {
+    let core = core(&state).await?;
+    let account = core
+        .db
+        .list_accounts()
+        .await?
+        .into_iter()
+        .find(|account| account.id == account_id)
+        .ok_or_else(|| api_error("Почтовый ящик недоступен"))?;
+    Ok(core
+        .db
+        .account_cache_status(account.id, account.retention_days)
+        .await?)
+}
+
+#[tauri::command]
+pub async fn set_account_cache_folders(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: i64,
+    folder_ids: Option<Vec<i64>>,
+) -> CmdResult<()> {
+    let core = core(&state).await?;
+    core.db
+        .set_account_cache_folders(account_id, folder_ids)
+        .await?;
+    schedule_body_prefetch(&app, core, account_id);
+    Ok(())
 }
 
 /// Проверять ли сертификат сервера этого ящика (issue #118).
@@ -2448,19 +2504,38 @@ pub async fn fetch_older_messages(
 
 #[tauri::command]
 pub async fn get_message(state: State<'_, AppState>, message_id: i64) -> CmdResult<MessageFull> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
-    // Если письмо вне кэша (raw вычищен по глубине хранения) - докачиваем с сервера.
-    match tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(45),
         core.accounts.ensure_message_raw(message_id),
     )
-    .await
-    {
-        Ok(Err(error)) => tracing::warn!(message_id, %error, "докачка письма с сервера не удалась"),
+    .await;
+    let message = core.db.get_message_for_display(message_id).await?;
+    match result {
+        Ok(Err(truemail_core::Error::ImapMessageIdentityChanged)) => {
+            let account_id = message.meta.account_id;
+            let storage = state.storage_work.clone();
+            let generation = state.generation.clone();
+            let current = generation.load(std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _storage = storage.read().await;
+                if generation.load(std::sync::atomic::Ordering::SeqCst) == current
+                    && let Ok(account) = account_by_id(&core, account_id).await
+                {
+                    let _ = core.accounts.sync_mail_account(&account).await;
+                }
+            });
+        }
+        Ok(Err(error)) => tracing::warn!(
+            message_id,
+            error_kind = error.code(),
+            "докачка письма с сервера не удалась"
+        ),
         Err(_) => tracing::warn!(message_id, "истёк срок ожидания содержимого письма"),
         Ok(Ok(())) => {}
     }
-    Ok(core.db.get_message_for_display(message_id).await?)
+    Ok(message)
 }
 
 #[tauri::command]
@@ -2712,19 +2787,80 @@ const MAX_LOCAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 /// "Отправить"): произвольная строка от фронтенда сделала бы из команды
 /// примитив чтения любого файла пользователя.
 #[tauri::command]
-pub fn read_local_file(state: State<'_, AppState>, path: String) -> CmdResult<AttachmentContent> {
+pub async fn read_local_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<AttachmentContent> {
     use base64::Engine as _;
+    let path = approved_attachment_path(&state, path)?;
+    let _slot = state
+        .attachment_work
+        .acquire()
+        .await
+        .expect("attachment slots stay open");
+    tokio::task::spawn_blocking(move || {
+        let (filename, mime_type, bytes) = local_attachment_bytes(path)?;
+        Ok(AttachmentContent {
+            filename,
+            mime_type: Some(mime_type),
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    })
+    .await
+    .map_err(|error| api_error(format!("Чтение вложения прервано: {error}")))?
+}
+
+#[derive(Serialize)]
+pub struct PreparedAttachment {
+    draft_file_id: String,
+    filename: String,
+    mime_type: String,
+    size: usize,
+}
+
+#[tauri::command]
+pub async fn stage_local_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<PreparedAttachment> {
+    let path = approved_attachment_path(&state, path)?;
+    let _slot = state
+        .attachment_work
+        .acquire()
+        .await
+        .expect("attachment slots stay open");
+    let (filename, mime_type, bytes) =
+        tokio::task::spawn_blocking(move || local_attachment_bytes(path))
+            .await
+            .map_err(|error| api_error(format!("Чтение вложения прервано: {error}")))??;
+    let size = bytes.len();
+    let _storage = state.storage_work.read().await;
+    let draft_file_id = core(&state)
+        .await?
+        .db
+        .stage_composer_attachment(bytes)
+        .await?;
+    Ok(PreparedAttachment {
+        draft_file_id,
+        filename,
+        mime_type,
+        size,
+    })
+}
+
+fn approved_attachment_path(state: &AppState, path: String) -> CmdResult<PathBuf> {
     let known = state
         .allowed_attachments
         .lock()
         .map(|allowed| allowed.contains(&path))
         .unwrap_or(false);
     if !known {
-        return Err(ApiError {
-            message: format!("файл {path} не передавался программе"),
-        });
+        return Err(api_error(format!("файл {path} не передавался программе")));
     }
-    let path = PathBuf::from(path);
+    Ok(PathBuf::from(path))
+}
+
+fn local_attachment_bytes(path: PathBuf) -> CmdResult<(String, String, Vec<u8>)> {
     let meta = std::fs::metadata(&path).map_err(|error| ApiError {
         message: format!("не удалось открыть файл {}: {error}", path.display()),
     })?;
@@ -2742,18 +2878,27 @@ pub fn read_local_file(state: State<'_, AppState>, path: String) -> CmdResult<At
             ),
         });
     }
-    let bytes = std::fs::read(&path).map_err(|error| ApiError {
-        message: format!("не удалось прочитать файл {}: {error}", path.display()),
-    })?;
+    use std::io::Read as _;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(&path)
+        .and_then(|file| {
+            file.take(MAX_LOCAL_ATTACHMENT_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| {
+            api_error(format!(
+                "не удалось прочитать файл {}: {error}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_LOCAL_ATTACHMENT_BYTES {
+        return Err(api_error("Файл слишком большой для вложения"));
+    }
     let filename = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "attachment".to_owned());
-    Ok(AttachmentContent {
-        filename,
-        mime_type: Some(mime_by_extension(&path)),
-        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-    })
+    Ok((filename, mime_by_extension(&path), bytes))
 }
 
 /// Тип содержимого по расширению. Для письма важны только распространённые
@@ -2811,16 +2956,23 @@ pub async fn attachment_content(
     attachment_id: i64,
 ) -> CmdResult<AttachmentContent> {
     use base64::Engine as _;
+    let _slot = state
+        .attachment_work
+        .acquire()
+        .await
+        .expect("attachment slots stay open");
     let (filename, mime_type, bytes) = core(&state)
         .await?
         .db
         .attachment_bytes(message_id, attachment_id)
         .await?;
-    Ok(AttachmentContent {
+    tokio::task::spawn_blocking(move || AttachmentContent {
         filename,
         mime_type,
         base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     })
+    .await
+    .map_err(|error| api_error(format!("Подготовка вложения прервана: {error}")))
 }
 
 /// Сохранить одно вложение по абсолютному пути (путь выбирает пользователь в диалоге).
@@ -3792,7 +3944,7 @@ fn refresh_auxiliary_after_write(
         active.lock().await.remove(&account.id);
         match result {
             Ok(()) => {
-                let _ = app.emit("truemail-data-changed", account.id);
+                emit_account_data(&app, account.id, "auxiliary");
             }
             Err(error) => {
                 tracing::warn!(account_id=account.id, message=%error.safe_message(),"запись сохранена, обновить список не удалось");
@@ -3926,8 +4078,7 @@ pub async fn delete_event(
     core.accounts
         .delete_event(&account, &row.1, remote_url, row.3.as_deref())
         .await?;
-    refresh_auxiliary(&core, &account).await?;
-    let _ = app.emit("truemail-data-changed", account.id);
+    refresh_auxiliary_after_write(app, &state, core, account, true);
     Ok(())
 }
 
@@ -3983,7 +4134,7 @@ pub async fn respond_to_event(
     core.db
         .update_own_partstat(event_id, &account.email, response.partstat())
         .await?;
-    let _ = app.emit("truemail-data-changed", account.id);
+    emit_account_data(&app, account.id, "auxiliary");
     Ok(())
 }
 
@@ -4018,7 +4169,7 @@ pub async fn create_contact(
             .await
             .map(|_| ());
         record_auxiliary_creation(&core, account_id, "contact", key.as_deref(), saved).await?;
-        let _ = app.emit("truemail-data-changed", account_id);
+        emit_account_data(&app, account_id, "auxiliary");
         return Ok(());
     }
     let stored_collection: Option<(String,)> = sqlx::query_as(
@@ -4100,7 +4251,7 @@ pub async fn update_contact(
         core.db
             .save_local_contact(account.id, Some(contact_id), &input)
             .await?;
-        let _ = app.emit("truemail-data-changed", account.id);
+        emit_account_data(&app, account.id, "auxiliary");
         return Ok(());
     }
     // Через AccountManager, а не свободной функцией: для Exchange нужны
@@ -4117,8 +4268,7 @@ pub async fn update_contact(
             &input,
         )
         .await?;
-    refresh_auxiliary(&core, &account).await?;
-    let _ = app.emit("truemail-data-changed", account.id);
+    refresh_auxiliary_after_write(app, &state, core, account, true);
     Ok(())
 }
 
@@ -4138,7 +4288,7 @@ pub async fn delete_contact(
     let account = account_by_id(&core, row.0).await?;
     let Some(remote_url) = row.1.as_deref() else {
         core.db.hide_local_contact(contact_id).await?;
-        let _ = app.emit("truemail-data-changed", account.id);
+        emit_account_data(&app, account.id, "auxiliary");
         return Ok(());
     };
     // Через AccountManager, а не свободной функцией: для Exchange нужны
@@ -4146,8 +4296,7 @@ pub async fn delete_contact(
     core.accounts
         .delete_contact(&account, remote_url, row.2.as_deref())
         .await?;
-    refresh_auxiliary(&core, &account).await?;
-    let _ = app.emit("truemail-data-changed", account.id);
+    refresh_auxiliary_after_write(app, &state, core, account, true);
     Ok(())
 }
 
@@ -4355,6 +4504,9 @@ async fn restart_storage_tasks(app: &AppHandle, state: &AppState, path: &std::pa
         .generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     state.watching.lock().await.clear();
+    state
+        .reminders_started
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit(
         "truemail-storage-moved",
         path.to_string_lossy().into_owned(),
@@ -4430,32 +4582,66 @@ fn emit_account_data(app: &AppHandle, account_id: i64, scope: &str) {
     );
 }
 
-fn schedule_body_prefetch(app: &AppHandle, core: Arc<Core>, account: Account) {
-    let state: State<'_, AppState> = app.state();
-    let Ok(storage) = state.storage_work.clone().try_read_owned() else {
-        return;
-    };
+fn schedule_body_prefetch(app: &AppHandle, core: Arc<Core>, account_id: i64) {
     let app = app.clone();
     tokio::spawn(async move {
-        let _storage = storage;
         let state: State<'_, AppState> = app.state();
-        if !state
-            .core
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, &core))
-        {
+        let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let key = (generation, account_id);
+        if !state.body_prefetch_jobs.lock().await.insert(key) {
             return;
         }
-        if let Err(error) = core.accounts.prefetch_missing_bodies(&account).await {
+        let result = run_body_prefetch(&app, &state, &core, key).await;
+        state.body_prefetch_jobs.lock().await.remove(&key);
+        if let Err(error) = result {
             tracing::debug!(
-                account_id = account.id,
+                account_id,
                 error_kind = error.code(),
                 "фоновая догрузка тел писем отложена"
             );
         }
     });
+}
+
+async fn run_body_prefetch(
+    app: &AppHandle,
+    state: &AppState,
+    core: &Arc<Core>,
+    (generation, account_id): (u64, i64),
+) -> truemail_core::Result<()> {
+    loop {
+        {
+            let Ok(_storage) = state.storage_work.try_read() else {
+                return Ok(());
+            };
+            if state.quitting.load(std::sync::atomic::Ordering::SeqCst)
+                || generation != state.generation.load(std::sync::atomic::Ordering::SeqCst)
+                || !state
+                    .core
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, core))
+            {
+                return Ok(());
+            }
+            let Some(account) = core
+                .db
+                .list_accounts()
+                .await?
+                .into_iter()
+                .find(|account| account.id == account_id && account.enabled)
+            else {
+                return Ok(());
+            };
+            let batch = core.accounts.prefetch_missing_bodies(&account).await?;
+            if batch.fetched == 0 {
+                return Ok(());
+            }
+            let _ = app.emit("truemail-cache-progress", account_id);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 #[tauri::command]
@@ -4465,12 +4651,27 @@ pub async fn refresh_mail_account(
     account_id: i64,
     folder_id: Option<i64>,
 ) -> CmdResult<bool> {
+    enqueue_mail_refresh(app, &state, account_id, folder_id, false).await;
+    Ok(true)
+}
+
+async fn enqueue_mail_refresh(
+    app: AppHandle,
+    state: &AppState,
+    account_id: i64,
+    folder_id: Option<i64>,
+    policy_changed: bool,
+) {
     let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
     let start = {
         let mut pending = state.manual_mail_refresh.lock().await;
         let folders = pending.entry((generation, account_id)).or_default();
         let start = folders.is_empty();
-        if !folders.contains(&folder_id) {
+        if !folders
+            .iter()
+            .skip(usize::from(policy_changed))
+            .any(|pending| *pending == folder_id)
+        {
             folders.push_back(folder_id);
         }
         start
@@ -4478,7 +4679,6 @@ pub async fn refresh_mail_account(
     if start {
         tokio::spawn(run_mail_refresh(app, account_id, generation));
     }
-    Ok(true)
 }
 
 async fn run_mail_refresh(app: AppHandle, account_id: i64, generation: u64) {
@@ -4513,6 +4713,10 @@ async fn run_mail_refresh(app: AppHandle, account_id: i64, generation: u64) {
         // Отправить итог прежде, чем команда примет новый запрос этой пары.
         match result {
             Ok(warnings) => {
+                if let Ok(core) = core(&state).await {
+                    schedule_body_prefetch(&app, core, account_id);
+                }
+                emit_account_data(&app, account_id, "mail");
                 let _ = app.emit(
                     "truemail-mail-refresh-finished",
                     serde_json::json!({
@@ -4580,6 +4784,7 @@ async fn refresh_mail_folder(
 
 #[tauri::command]
 pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     for account in core.db.list_accounts().await? {
         if !account.enabled {
@@ -4666,7 +4871,7 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
             sync_set.lock().await.remove(&account.id);
             emit_account_data(&sync_app, account.id, "mail");
             if succeeded {
-                schedule_body_prefetch(&sync_app, sync_core, account);
+                schedule_body_prefetch(&sync_app, sync_core, account.id);
             }
         });
     }
@@ -4676,6 +4881,7 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 /// Периодически обновляет календари, контакты и задачи отдельно от почты.
 #[tauri::command]
 pub async fn sync_auxiliary_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     for account in core.db.list_accounts().await? {
         if !matches!(
@@ -4740,21 +4946,56 @@ pub async fn sync_auxiliary_accounts(app: AppHandle, state: State<'_, AppState>)
 /// Запускает по одному постоянному IMAP IDLE-наблюдателю на аккаунт.
 #[tauri::command]
 pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    if state
+        .maintenance_generation
+        .swap(generation, std::sync::atomic::Ordering::SeqCst)
+        != generation
+    {
+        let maintenance_core = core.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let state: State<'_, AppState> = app.state();
+            let _storage = state.storage_work.read().await;
+            if !state
+                .core
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &maintenance_core))
+            {
+                return;
+            }
+            if let Err(error) = maintenance_core.db.resume_stage_jobs().await {
+                tracing::warn!(
+                    error_kind = error.code(),
+                    "фоновые правила будут продолжены позже"
+                );
+            }
+            if let Err(error) = maintenance_core.accounts.prune_all_caches_on_start().await {
+                tracing::warn!(
+                    error_kind = error.code(),
+                    "обслуживание срока хранения отложено"
+                );
+            }
+            if let Err(error) = maintenance_core.db.collect_startup_orphans().await {
+                tracing::warn!(error_kind = error.code(), "проверка файлов отложена");
+            }
+        });
+    }
     // Единый фоновый цикл напоминаний о встречах (не зависит от аккаунтов почты).
     if !state
         .reminders_started
         .swap(true, std::sync::atomic::Ordering::SeqCst)
     {
-        let _ = core.db.purge_completed_message_tasks().await;
-        show_missed_task_reminders(&core, &app).await;
         let reminder_core = core.clone();
         let reminder_app = app.clone();
-        tokio::spawn(async move { reminders_loop(reminder_core, reminder_app).await });
-        // Очистка кэша по глубине хранения - один раз при старте сессии.
-        let prune_core = core.clone();
         tokio::spawn(async move {
-            let _ = prune_core.accounts.prune_all_caches_on_start().await;
+            let _ = reminder_core.db.purge_completed_message_tasks().await;
+            show_missed_task_reminders(&reminder_core, &reminder_app).await;
+            reminders_loop(reminder_core, reminder_app, generation).await;
         });
         // Почти реалтайм-уведомления о новых письмах Gmail без внешнего
         // Cloud Pub/Sub-сервера: лёгкий polling ID Входящих каждые ~25 секунд.
@@ -4770,6 +5011,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                 gmail_syncing,
                 gmail_notified,
                 gmail_mail_failures,
+                generation,
             )
             .await
         });
@@ -4793,6 +5035,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
             let watch_app = app.clone();
             let watch_account = account.clone();
             let watch_generation = state.generation.clone();
+            let watch_storage = state.storage_work.clone();
             let watch_notified = state.notified_messages.clone();
             let watch_mail_failures = state.mail_failures.clone();
             let generation = watch_generation.load(std::sync::atomic::Ordering::SeqCst);
@@ -4806,6 +5049,10 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                         .accounts
                         .wait_for_mail_change(&watch_account)
                         .await;
+                    let storage = watch_storage.read().await;
+                    if watch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                        break;
+                    }
                     match wait {
                         Ok(()) => {
                             let _ = watch_app.emit("truemail-sync-state", serde_json::json!({"account_id": watch_account.id, "scope": "mail", "status": "syncing"}));
@@ -4987,6 +5234,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                             );
                             state["mail_finished_at"] = mail_finished_at.into();
                             let _ = watch_app.emit("truemail-sync-state", state);
+                            drop(storage);
                             tokio::time::sleep(retry_delay).await;
                             retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(60));
                         }
@@ -4995,82 +5243,118 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
             });
         }
 
-        let outbox_core = core.clone();
-        let outbox_account = account.clone();
-        let send_wakeup = state.send_wakeup.clone();
-        let outbox_app = app.clone();
-        let outbox_generation = state.generation.clone();
-        let outbox_work = state.outbox_work.clone();
-        let generation = outbox_generation.load(std::sync::atomic::Ordering::SeqCst);
-        tokio::spawn(async move {
-            loop {
-                let work = outbox_work.read().await;
-                if outbox_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                    break;
-                }
-                // Ожидание объявляется до прохода: письмо, принятое во время
-                // прохода, иначе разбудило бы работника, который ещё не начал
-                // ждать, и его пробуждение пропало бы (S-024).
-                let mut wakeup_signal = std::pin::pin!(send_wakeup.notified());
-                wakeup_signal.as_mut().enable();
-                match outbox_core
-                    .accounts
-                    .process_mail_outbox_with_reconciliation(&outbox_account, |progress| {
-                        use truemail_core::account::ImapReconciliation;
-                        let (pending, user_action_stopped) = match progress {
-                            ImapReconciliation::Required {
-                                user_action_stopped,
-                            } => (true, user_action_stopped),
-                            ImapReconciliation::Completed => (false, false),
-                        };
-                        let _ = outbox_app.emit(
-                            "truemail-imap-reconciliation",
-                            serde_json::json!({"account_id": outbox_account.id, "pending": pending,
-                                "user_action_stopped": user_action_stopped,
-                                "time": chrono::Utc::now().timestamp_millis()}),
-                        );
-                    })
-                    .await
-                {
-                    Ok(count) if count > 0 => {
-                        emit_account_data(&outbox_app, outbox_account.id, "mail");
-                    }
-                    Ok(_) => {}
-                    Err(truemail_core::Error::ImapMessageIdentityChanged) => {
-                        emit_account_data(&outbox_app, outbox_account.id, "mail");
-                    }
-                    Err(truemail_core::Error::PermanentDeleteUnavailable) => {
-                        let _ = outbox_app.emit("truemail-permanent-delete-unavailable", ());
-                        emit_account_data(&outbox_app, outbox_account.id, "mail");
-                    }
-                    Err(error) => tracing::warn!(
-                        account = %truemail_core::logging::mask_email(&outbox_account.email),
-                        %error,
-                        "outbox временно недоступен"
-                    ),
-                }
-                // undo-send.md S-024: работник ждёт ближайший срок отмены, а
-                // не общий интервал прохода. Опрос раз в 10 секунд удлинял бы
-                // выбранное пользователем окно ещё на 0 - 10 секунд.
-                // Контрольный проход остаётся на случай пропущенного срока, а
-                // принятое письмо будит работника сразу: его собственный срок
-                // может наступить раньше того, который работник видел.
-                let wakeup = outbox_core
-                    .db
-                    .next_send_wakeup_seconds(outbox_account.id)
-                    .await
-                    .unwrap_or(None)
-                    .map(|seconds| seconds.clamp(1, 10))
-                    .unwrap_or(10);
-                drop(work);
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(wakeup as u64)) => {}
-                    _ = wakeup_signal => {}
-                }
-            }
-        });
+        let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+        schedule_body_prefetch(&app, core.clone(), account.id);
+        spawn_account_sending(app.clone(), core.clone(), account.clone(), generation);
+        spawn_account_actions(app.clone(), core.clone(), account, generation);
     }
     Ok(())
+}
+
+fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, generation: u64) {
+    tokio::spawn(async move {
+        let state: State<'_, AppState> = app.state();
+        loop {
+            let work = state.outbox_work.read().await;
+            if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
+            if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(work);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            let mut wakeup_signal = std::pin::pin!(state.send_wakeup.notified());
+            wakeup_signal.as_mut().enable();
+            match core.accounts.process_next_send(&account).await {
+                Ok(Some(count)) => {
+                    let _ = app.emit(
+                        "truemail-send-settled",
+                        serde_json::json!({
+                            "account_id": account.id, "accepted": count > 0
+                        }),
+                    );
+                    emit_account_data(&app, account.id, "mail");
+                    drop(work);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    account_id = account.id,
+                    error_kind = error.code(),
+                    "очередь отправки временно недоступна"
+                ),
+            }
+            let wakeup = core
+                .db
+                .next_send_wakeup_seconds(account.id)
+                .await
+                .unwrap_or(None)
+                .map(|seconds| seconds.clamp(1, 10))
+                .unwrap_or(10);
+            drop(work);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(wakeup as u64)) => {}
+                _ = wakeup_signal => {}
+            }
+        }
+    });
+}
+
+fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, generation: u64) {
+    tokio::spawn(async move {
+        let state: State<'_, AppState> = app.state();
+        loop {
+            let work = state.storage_work.read().await;
+            if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
+            let result = core
+                .accounts
+                .process_mail_actions(&account, |progress| {
+                    use truemail_core::account::ImapReconciliation;
+                    let (pending, user_action_stopped) = match progress {
+                        ImapReconciliation::Required {
+                            user_action_stopped,
+                        } => (true, user_action_stopped),
+                        ImapReconciliation::Completed => (false, false),
+                    };
+                    let _ = app.emit(
+                        "truemail-imap-reconciliation",
+                        serde_json::json!({
+                            "account_id": account.id, "pending": pending,
+                            "user_action_stopped": user_action_stopped,
+                            "time": chrono::Utc::now().timestamp_millis()
+                        }),
+                    );
+                })
+                .await;
+            let made_progress = matches!(result, Ok(count) if count > 0);
+            match result {
+                Ok(count) if count > 0 => emit_account_data(&app, account.id, "mail"),
+                Ok(_) => {}
+                Err(truemail_core::Error::ImapMessageIdentityChanged) => {
+                    emit_account_data(&app, account.id, "mail")
+                }
+                Err(truemail_core::Error::PermanentDeleteUnavailable) => {
+                    let _ = app.emit("truemail-permanent-delete-unavailable", ());
+                    emit_account_data(&app, account.id, "mail");
+                }
+                Err(error) => tracing::warn!(
+                    account_id = account.id,
+                    error_kind = error.code(),
+                    "действия с письмами отложены"
+                ),
+            }
+            drop(work);
+            if made_progress {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    });
 }
 
 /// Принять письмо в очередь отправки. Композер очищается только после
@@ -5095,7 +5379,13 @@ pub async fn send_message(
         .ok_or_else(|| ApiError {
             message: "Аккаунт отправителя не найден".into(),
         })?;
+    let _attachment = state
+        .attachment_work
+        .acquire()
+        .await
+        .expect("attachment slots stay open");
     let outgoing = outgoing_message(&core.db, &account, request).await?;
+    drop(_attachment);
     let queued = if let Some(draft_id) = draft_id {
         core.db
             .queue_draft_send(account.id, outgoing, request_key, draft_id, None)
@@ -5113,7 +5403,7 @@ pub async fn send_message(
     // S-024: передача начинается не позднее чем через секунду после срока
     // отмены, а работник в этот момент может спать до десяти секунд.
     state.send_wakeup.notify_waiters();
-    let _ = app.emit("truemail-data-changed", account.id);
+    emit_account_data(&app, account.id, "mail");
     Ok(queued)
 }
 
@@ -5126,66 +5416,98 @@ pub async fn draft_already_submitted(state: State<'_, AppState>, draft_id: i64) 
         .await?)
 }
 
-/// Решение об отправке писем с действующим окном отмены при выходе из программы.
-pub fn resolve_undo_windows_on_quit(app: &AppHandle) -> bool {
-    let state = app.state::<AppState>();
-    let core = tauri::async_runtime::block_on(async { state.core.read().await.clone() });
-    let Some(core) = core else { return true };
-    let waiting = match tauri::async_runtime::block_on(core.db.startup_send_state()) {
+#[tauri::command]
+pub async fn quit_draft_saved(
+    state: State<'_, AppState>,
+    request_id: String,
+    saved: bool,
+) -> CmdResult<()> {
+    let mut pending = state.quit_draft_receipt.lock().await;
+    if pending.as_ref().is_some_and(|(id, _)| id == &request_id)
+        && let Some((_, sender)) = pending.take()
+    {
+        let _ = sender.send(saved);
+    }
+    Ok(())
+}
+
+pub async fn flush_draft_before_quit(app: &AppHandle) -> bool {
+    let state: State<'_, AppState> = app.state();
+    if state.core.read().await.is_none() {
+        return true;
+    }
+    static REQUEST_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let request_id = REQUEST_SEQUENCE
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_string();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    *state.quit_draft_receipt.lock().await = Some((request_id.clone(), sender));
+    let emitted = app.emit("truemail-before-quit", request_id).is_ok();
+    let saved = emitted
+        && matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), receiver).await,
+            Ok(Ok(true))
+        );
+    state.quit_draft_receipt.lock().await.take();
+    if !saved {
+        let _ = app.emit("truemail-draft-quit-error", ());
+    }
+    saved
+}
+
+/// Дожидается только уже начатой передачи, сохраняя исходящую очередь на диске.
+pub async fn resolve_undo_windows_on_quit(app: &AppHandle) -> bool {
+    let state: State<'_, AppState> = app.state();
+    let _sending = state.outbox_work.write().await;
+    let Some(core) = state.core.read().await.clone() else {
+        return true;
+    };
+    let waiting = match core.db.startup_send_state().await {
         Ok(state) => state.pending.len(),
         Err(error) => {
-            tracing::warn!(%error, "очередь отправки при выходе не прочитана");
+            tracing::warn!(
+                error_kind = error.code(),
+                "очередь отправки при выходе не прочитана"
+            );
             return true;
         }
     };
     if waiting == 0 {
         return true;
     }
-    let answer = rfd::MessageDialog::new()
+    let answer = rfd::AsyncMessageDialog::new()
         .set_title("truemail")
         .set_description(format!(
-            "Писем ждёт окна отмены: {waiting}.\n\nОтправить их сейчас? Если нет, они уйдут при следующем запуске программы."
+            "Писем ждёт окна отмены: {waiting}. Отправить их сейчас? При отказе письма останутся в очереди до следующего запуска."
         ))
         .set_level(rfd::MessageLevel::Info)
         .set_buttons(rfd::MessageButtons::YesNo)
-        .show();
+        .show()
+        .await;
     if answer != rfd::MessageDialogResult::Yes {
         return true;
     }
-    let can_quit = tauri::async_runtime::block_on(async move {
-        let Ok(_work) = state.outbox_work.try_write() else {
-            return false;
-        };
-        let Some(core) = state.core.read().await.clone() else {
-            return false;
-        };
-        let Ok(accounts) = core.db.list_accounts().await else {
-            return false;
-        };
-        if let Err(error) = core.db.release_undo_windows().await {
-            tracing::warn!(%error, "окна отмены не отпущены при выходе");
-            return false;
-        }
-        for account in accounts.into_iter().filter(|account| account.enabled) {
-            // Выход не должен зависнуть на недоступном сервере: письмо,
-            // которое не успело уйти, остаётся в очереди и уйдёт при следующем
-            // запуске.
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                core.accounts.process_mail_outbox(&account),
-            )
-            .await;
-        }
-        true
-    });
-    if !can_quit {
-        rfd::MessageDialog::new()
-            .set_title("truemail")
-            .set_description("Не удалось начать отправку. Программа остаётся открытой. Повторите выход чуть позже.")
-            .set_level(rfd::MessageLevel::Warning)
-            .show();
+    if let Err(error) = core.db.release_undo_windows().await {
+        tracing::warn!(
+            error_kind = error.code(),
+            "окна отмены не отпущены при выходе"
+        );
+        return false;
     }
-    can_quit
+    let Ok(accounts) = core.db.list_accounts().await else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    for account in accounts.into_iter().filter(|account| account.enabled) {
+        while tokio::time::Instant::now() < deadline {
+            // После передачи на сервер результат должен быть записан, даже если
+            // истекло время, отведённое на запуск следующих передач.
+            if !matches!(core.accounts.process_next_send(&account).await, Ok(Some(_))) {
+                break;
+            }
+        }
+    }
+    true
 }
 
 /// Длительность окна отмены: одно значение на все ящики (S-011, S-014).
@@ -5233,7 +5555,7 @@ pub async fn cancel_send(
         .db
         .cancel_send_operation(account_id, operation_id)
         .await?;
-    let _ = app.emit("truemail-data-changed", account_id);
+    emit_account_data(&app, account_id, "mail");
     Ok(outcome)
 }
 
@@ -5266,7 +5588,7 @@ pub async fn delete_send(
     core.db
         .delete_send_operation(account_id, operation_id)
         .await?;
-    let _ = app.emit("truemail-data-changed", account_id);
+    emit_account_data(&app, account_id, "mail");
     Ok(())
 }
 
@@ -5283,7 +5605,7 @@ pub async fn retry_send(
     core.db
         .retry_send_operation(account_id, operation_id)
         .await?;
-    let _ = app.emit("truemail-data-changed", account_id);
+    emit_account_data(&app, account_id, "mail");
     Ok(())
 }
 
@@ -5449,15 +5771,24 @@ async fn outgoing_message(
 ) -> CmdResult<truemail_core::backend::OutgoingMessage> {
     use base64::Engine as _;
     let mut attachments = Vec::with_capacity(request.attachments.len());
+    let mut remaining = MAX_LOCAL_ATTACHMENT_BYTES as usize;
     for item in request.attachments {
         let data = match (item.data, item.base64, item.draft_file_id) {
             (Some(bytes), None, None) => bytes,
-            (None, Some(encoded), None) => base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| api_error("не удалось прочитать вложение письма"))?,
+            (None, Some(encoded), None) if encoded.len() <= remaining.div_ceil(3) * 4 => {
+                tokio::task::spawn_blocking(move || {
+                    base64::engine::general_purpose::STANDARD.decode(encoded)
+                })
+                .await
+                .map_err(|error| api_error(format!("Подготовка вложения прервана: {error}")))?
+                .map_err(|_| api_error("не удалось прочитать вложение письма"))?
+            }
             (None, None, Some(id)) => db.composer_draft_file(&id).await?,
             _ => return Err(api_error("не указано содержимое вложения письма")),
         };
+        remaining = remaining
+            .checked_sub(data.len())
+            .ok_or_else(|| api_error("Вложения слишком велики"))?;
         attachments.push(truemail_core::backend::OutgoingAttachment {
             filename: item.filename,
             mime_type: item.mime_type,
@@ -5503,7 +5834,13 @@ pub async fn schedule_message(
             message: "Выберите время в будущем".into(),
         });
     }
+    let _attachment = state
+        .attachment_work
+        .acquire()
+        .await
+        .expect("attachment slots stay open");
     let outgoing = outgoing_message(&core.db, &account, request).await?;
+    drop(_attachment);
     let scheduled = send_at
         .with_timezone(&chrono::Utc)
         .format("%Y-%m-%d %H:%M:%S")

@@ -98,6 +98,132 @@ async fn cache_window_uses_received_date_and_preserves_sent_mail() {
 }
 
 #[tokio::test]
+async fn retention_prune_yields_to_a_policy_change_and_local_mail_on_another_account() {
+    let db = open_test_db("large-prune-and-interactive-read").await;
+    let large_account = seed_account(&db, "large@example.test").await;
+    let large_folder = seed_folder(&db, large_account, "INBOX", Some("inbox")).await;
+    let other_account = seed_account(&db, "reader@example.test").await;
+    let other_folder = seed_folder(&db, other_account, "INBOX", Some("inbox")).await;
+    db.set_account_retention(large_account, 60).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<26299)
+         INSERT INTO messages(account_id, folder_id, uid, rfc822_message_id, date, subject)
+         SELECT ?, ?, n, 'test-' || n || '@example.test', datetime('now','-120 days'), 'old' FROM seq",
+    )
+    .bind(large_account).bind(large_folder).execute(&db.write_pool).await.unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO messages(account_id, folder_id, uid, subject, date, preview, body_fetched)
+         VALUES(?, ?, 1, 'cached subject', datetime('now'), 'saved preview', 0) RETURNING id",
+    )
+    .bind(other_account)
+    .bind(other_folder)
+    .fetch_one(&db.write_pool)
+    .await
+    .unwrap();
+    let worker = (*db).clone();
+    let job = tokio::spawn(async move { worker.prune_cached_messages(large_account, 60).await });
+    let remaining = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages WHERE account_id=?")
+            .bind(large_account)
+            .fetch_one(&db.pool)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while remaining().await.unwrap() == 26299 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            db.get_message_for_display(id).await.unwrap().meta.subject,
+            "cached subject"
+        );
+        db.set_account_retention(large_account, 0).await.unwrap();
+    })
+    .await
+    .expect("local work finishes while cleanup yields between commits");
+    let deleted = job.await.unwrap().unwrap();
+    assert!(deleted > 0 && deleted < 26299);
+    assert_eq!(remaining().await.unwrap(), 26299 - deleted as i64);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn cache_policy_counts_a_gmail_message_once_and_limits_background_folders() {
+    let db = open_test_db("cache-policy-folders").await;
+    let account = seed_account(&db, "cache@example.test").await;
+    sqlx::query("UPDATE accounts SET provider='gmail' WHERE id=?")
+        .bind(account)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let inbox = seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    let label = seed_folder(&db, account, "Projects", None).await;
+    let archive = seed_folder(&db, account, "Archive", Some("archive")).await;
+    let insert =
+        |folder, uid, remote_id, size| {
+            sqlx::query_scalar::<_, i64>(
+        "INSERT INTO messages(account_id, folder_id, uid, remote_id, date, size, body_fetched)
+         VALUES(?, ?, ?, ?, datetime('now'), ?, 0) RETURNING id",
+    ).bind(account).bind(folder).bind(uid).bind(remote_id).bind(size)
+        };
+    let id = insert(inbox, 1, "same", 100)
+        .fetch_one(&db.write_pool)
+        .await
+        .unwrap();
+    let duplicate = insert(label, 1, "same", 100)
+        .fetch_one(&db.write_pool)
+        .await
+        .unwrap();
+    let large = db
+        .account_cache_status(account, 90)
+        .await
+        .unwrap()
+        .prefetch_max_bytes
+        + 1;
+    insert(label, 2, "large", large)
+        .fetch_one(&db.write_pool)
+        .await
+        .unwrap();
+    insert(archive, 2, "elsewhere", 10)
+        .fetch_one(&db.write_pool)
+        .await
+        .unwrap();
+    db.set_account_cache_folders(account, Some(vec![inbox, label]))
+        .await
+        .unwrap();
+    db.store_fetched_raw(
+        &db.message_fetch_locator(id).await.unwrap().unwrap(),
+        b"Body".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.message_fetch_locator(duplicate)
+            .await
+            .unwrap()
+            .unwrap()
+            .body_fetched
+    );
+    let status = db.account_cache_status(account, 90).await.unwrap();
+    assert_eq!(status.known_messages, 2);
+    assert_eq!(status.downloaded_messages, 1);
+    assert_eq!(status.estimated_message_bytes, 100);
+    assert_eq!(status.large_missing_messages, 1);
+    assert!(
+        db.messages_missing_body(
+            account,
+            90,
+            large - 1,
+            50,
+            &[],
+            status.folder_ids.as_deref()
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn local_message_display_does_not_wait_for_the_writer() {
     let db = open_test_db("display-with-writer").await;
     let account = seed_account(&db, "display@example.test").await;

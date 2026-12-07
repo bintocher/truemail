@@ -100,14 +100,23 @@ fn quit_application(app: &tauri::AppHandle) {
     {
         return;
     }
-    if !commands::resolve_undo_windows_on_quit(app) {
-        app.state::<AppState>()
-            .quitting
-            .store(false, Ordering::SeqCst);
-        return;
-    }
     save_main_window_state(app);
-    app.exit(0);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if commands::flush_draft_before_quit(&app).await
+            && commands::resolve_undo_windows_on_quit(&app).await
+        {
+            app.exit(0);
+        } else {
+            app.state::<AppState>()
+                .quitting
+                .store(false, Ordering::SeqCst);
+            show_main_window(&app);
+        }
+    });
 }
 
 pub(crate) fn default_data_dir() -> std::path::PathBuf {
@@ -152,12 +161,15 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
         )),
         oauth: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         syncing: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+        body_prefetch_jobs: tokio::sync::Mutex::new(std::collections::HashSet::new()),
         manual_mail_refresh: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         syncing_aux: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         watching: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+        quit_draft_receipt: tokio::sync::Mutex::new(None),
         quitting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         window_behavior: std::sync::Mutex::default(),
         reminders_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_generation: std::sync::atomic::AtomicU64::new(u64::MAX),
         generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         storage_work: Arc::new(tokio::sync::RwLock::new(())),
         outbox_work: Arc::new(tokio::sync::RwLock::new(())),
@@ -170,6 +182,7 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
             std::collections::HashSet::new(),
         )),
         pending_attachments: Arc::new(std::sync::Mutex::new(pending_attachments)),
+        attachment_work: tokio::sync::Semaphore::new(2),
         allowed_attachments: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         pending_update: Arc::new(tokio::sync::Mutex::new(None)),
         installing_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -557,6 +570,8 @@ fn run() -> anyhow::Result<()> {
             commands::configure_account_dav,
             commands::set_account_color,
             commands::set_account_retention,
+            commands::account_cache_status,
+            commands::set_account_cache_folders,
             commands::set_account_tls_insecure,
             commands::change_account_password,
             commands::list_labels,
@@ -649,6 +664,7 @@ fn run() -> anyhow::Result<()> {
             commands::start_realtime,
             commands::send_message,
             commands::draft_already_submitted,
+            commands::quit_draft_saved,
             commands::undo_send_seconds,
             commands::set_undo_send_seconds,
             commands::list_outbox_sends,
@@ -728,6 +744,7 @@ fn run() -> anyhow::Result<()> {
             commands::set_sendto_shortcut,
             commands::take_pending_attachments,
             commands::read_local_file,
+            commands::stage_local_file,
             commands::notify_open,
             commands::notify_close,
             commands::open_external_url,

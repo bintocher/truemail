@@ -38,6 +38,7 @@ macro_rules! flag_op_changes_flag_sql {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct QueuedAction {
     pub operation_ids: Vec<i64>,
+    pub message_ids: Vec<i64>,
     pub undo_until: Option<String>,
     /// Письма, для которых действие не поставлено в очередь.
     pub skipped: usize,
@@ -58,9 +59,12 @@ pub struct QueuedAction {
 impl QueuedAction {
     /// Учесть исход постановки по одному письму. Ни один исход не прерывает
     /// цикл: одно занятое письмо не отменяет действие над остальными (S-005).
-    fn account(&mut self, outcome: TakeawayOutcome) {
+    fn account(&mut self, message_id: i64, outcome: TakeawayOutcome) {
         match outcome {
-            TakeawayOutcome::Queued(id) => self.operation_ids.push(id),
+            TakeawayOutcome::Queued(id) => {
+                self.operation_ids.push(id);
+                self.message_ids.push(message_id);
+            }
             TakeawayOutcome::Conflict => self.skipped += 1,
             TakeawayOutcome::Busy => {
                 self.skipped += 1;
@@ -92,6 +96,7 @@ pub struct FailedOperation {
 
 #[derive(Debug, Default, serde::Serialize)]
 pub struct UndoMoveOutcome {
+    pub cancelled_message_ids: Vec<i64>,
     pub cancelled: usize,
     pub processing: usize,
     pub completed: usize,
@@ -558,17 +563,18 @@ impl Db {
     /// Check references after settlement of the write transaction. If cleanup
     /// fails, the startup collector can remove the orphan later.
     pub(super) async fn release_mail_blobs(&self, refs: Vec<String>) {
-        if !refs.is_empty()
-            && let Err(error) = self.remove_unreferenced_mail_blobs(refs).await
-        {
-            tracing::warn!(
-                error_kind = error.code(),
-                "очистка файлов писем отложена до следующего запуска"
-            );
+        for batch in refs.chunks(128) {
+            if let Err(error) = self.remove_unreferenced_mail_blobs(batch).await {
+                tracing::warn!(
+                    error_kind = error.code(),
+                    "очистка файлов писем отложена до следующего запуска"
+                );
+                break;
+            }
         }
     }
 
-    async fn remove_unreferenced_mail_blobs(&self, refs: Vec<String>) -> Result<()> {
+    async fn remove_unreferenced_mail_blobs(&self, refs: &[String]) -> Result<()> {
         let mut tx = self.begin_write().await?;
         let outgoing: std::collections::HashSet<_> =
             self.outgoing_blob_references().await?.into_iter().collect();
@@ -580,15 +586,60 @@ impl Db {
                AND NOT EXISTS(SELECT 1 FROM events WHERE ical_ref=c.value)
                AND NOT EXISTS(SELECT 1 FROM composer_draft_files WHERE blob_ref=c.value)",
         )
-        .bind(serde_json::to_string(&refs)?)
+        .bind(serde_json::to_string(refs)?)
         .fetch_all(&mut *tx)
         .await?;
-        for reference in unused {
-            if !outgoing.contains(&reference) {
-                self.blobs.remove(&reference)?;
-            }
-        }
         tx.commit().await?;
+        // Старую ссылку можно переиспользовать только из живой строки. После
+        // проверки новые файлы получают свои имена ещё до записи такой строки.
+        let blobs = self.blobs.clone();
+        self.message_file_task(move || {
+            for reference in unused {
+                if !outgoing.contains(&reference) {
+                    blobs.remove(&reference)?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn collect_startup_orphans(&self) -> Result<()> {
+        self.expire_unclaimed_composer_files().await?;
+        let blobs = self.blobs.clone();
+        let files = self
+            .message_file_task(move || blobs.startup_references())
+            .await?;
+        let referenced = self.referenced_blobs().await?;
+        let blobs = self.blobs.clone();
+        let (orphans, missing) = self
+            .message_file_task(move || {
+                let missing = referenced
+                    .iter()
+                    .filter(|reference| !blobs.exists(reference))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let orphans = files
+                    .into_iter()
+                    .filter(|file| !referenced.contains(file))
+                    .collect::<Vec<_>>();
+                Ok((orphans, missing))
+            })
+            .await?;
+        self.release_mail_blobs(orphans).await;
+        for batch in missing.chunks(128) {
+            sqlx::query("UPDATE messages SET body_fetched=0 WHERE raw_blob_ref IN (SELECT value FROM json_each(?))")
+                .bind(serde_json::to_string(batch)?)
+                .execute(&self.write_pool)
+                .await?;
+        }
+        if !missing.is_empty() {
+            tracing::warn!(
+                count = missing.len(),
+                "в БД обнаружены ссылки на отсутствующие файлы"
+            );
+        }
         Ok(())
     }
 
@@ -596,6 +647,23 @@ impl Db {
     /// Run before background synchronization starts, so the reference snapshot
     /// cannot race a writer.
     pub async fn garbage_collect_blobs(&self) -> Result<(usize, Vec<String>)> {
+        let referenced = self.referenced_blobs().await?;
+        let missing = referenced
+            .iter()
+            .filter(|reference| !self.blobs.exists(reference))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut removed = 0;
+        for reference in self.blobs.references()? {
+            if !referenced.contains(&reference) {
+                self.blobs.remove(&reference)?;
+                removed += 1;
+            }
+        }
+        Ok((removed, missing))
+    }
+
+    async fn referenced_blobs(&self) -> Result<std::collections::HashSet<String>> {
         let mut referenced = std::collections::HashSet::new();
         for query in [
             "SELECT raw_blob_ref FROM messages WHERE raw_blob_ref IS NOT NULL",
@@ -611,19 +679,7 @@ impl Db {
         // хранилище, а ссылки на них - в данных операции очереди. Без этого
         // первый же запуск стёр бы тело, и письмо ушло бы пустым.
         referenced.extend(self.outgoing_blob_references().await?);
-        let missing = referenced
-            .iter()
-            .filter(|reference| !self.blobs.exists(reference))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut removed = 0;
-        for reference in self.blobs.references()? {
-            if !referenced.contains(&reference) {
-                self.blobs.remove(&reference)?;
-                removed += 1;
-            }
-        }
-        Ok((removed, missing))
+        Ok(referenced)
     }
 
     /// Сбросить загруженное содержимое писем, сохранив список писем,
@@ -1698,6 +1754,7 @@ impl Db {
                             sync_token,
                             force_imap_snapshot: false,
                             refresh_selected: false,
+                            metadata_only: false,
                         },
                     )
                 },
@@ -2856,7 +2913,9 @@ impl Db {
                     return Err(error.into());
                 }
             };
-            let raw_ref = match self.blobs.put(&source.raw) {
+            let blobs = self.blobs.clone();
+            let raw = source.raw.clone();
+            let raw_ref = match self.message_file_task(move || blobs.put(&raw)).await {
                 Ok(reference) => reference,
                 Err(error) => {
                     for reference in &created_refs {
@@ -4266,12 +4325,14 @@ impl Db {
         max_size_bytes: i64,
         limit: i64,
         excluded: &[i64],
+        folders: Option<&[i64]>,
     ) -> Result<Vec<MessageFetchLocator>> {
         let cutoff = if retention_days > 0 {
             Some(format!("-{retention_days} days"))
         } else {
             None
         };
+        let folders = folders.map(serde_json::to_string).transpose()?;
         let rows = sqlx::query_as(
             "SELECT m.id, m.account_id, f.remote_path AS path, m.uid, m.remote_id,
                     m.raw_blob_ref, m.body_fetched, m.imap_uidvalidity, m.rfc822_message_id
@@ -4281,6 +4342,7 @@ impl Db {
                AND (? IS NULL OR coalesce(m.received_at_ms, unixepoch(m.date) * 1000)
                     >= unixepoch('now', ?) * 1000)
                AND m.id NOT IN (SELECT value FROM json_each(?))
+               AND (? IS NULL OR m.folder_id IN (SELECT value FROM json_each(?)))
              ORDER BY m.date DESC, m.id DESC LIMIT ?",
         )
         .bind(account_id)
@@ -4288,6 +4350,8 @@ impl Db {
         .bind(cutoff.as_deref())
         .bind(cutoff.as_deref())
         .bind(serde_json::to_string(excluded)?)
+        .bind(folders.as_deref())
+        .bind(folders.as_deref())
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -4301,14 +4365,18 @@ impl Db {
         locator: &MessageFetchLocator,
         raw: Vec<u8>,
     ) -> Result<()> {
+        let raw_size = raw.len() as i64;
         let blobs = self.blobs.clone();
-        let reference = self.message_parse_task(move || blobs.put(&raw)).await?;
+        let reference = self.message_file_task(move || blobs.put(&raw)).await?;
+        let result = async {
+        let mut tx = self.begin_write().await?;
         let saved = sqlx::query(
-            "UPDATE messages SET raw_blob_ref=?, body_fetched=1 WHERE id=? AND account_id=?
+            "UPDATE messages SET raw_blob_ref=?, body_fetched=1, size=coalesce(size,?) WHERE id=? AND account_id=?
                AND folder_id=(SELECT id FROM folders WHERE account_id=? AND remote_path=?)
                AND uid=? AND remote_id IS ? AND imap_uidvalidity IS ? AND rfc822_message_id IS ?",
         )
         .bind(&reference)
+        .bind(raw_size)
         .bind(locator.id)
         .bind(locator.account_id)
         .bind(locator.account_id)
@@ -4317,16 +4385,32 @@ impl Db {
         .bind(&locator.remote_id)
         .bind(locator.imap_uidvalidity)
         .bind(&locator.rfc822_message_id)
-        .execute(&self.write_pool)
-        .await;
-        match saved {
-            Ok(result) if result.rows_affected() == 1 => Ok(()),
-            other => {
-                self.blobs.remove(&reference)?;
-                other?;
-                Err(crate::Error::ImapMessageIdentityChanged)
-            }
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() != 1 {
+            return Err(crate::Error::ImapMessageIdentityChanged);
         }
+                if let Some(remote_id) = &locator.remote_id {
+                    sqlx::query(
+                        "UPDATE messages SET raw_blob_ref=?, body_fetched=1, size=coalesce(size,?)
+                         WHERE account_id=? AND remote_id=? AND body_fetched=0
+                           AND EXISTS(SELECT 1 FROM accounts WHERE id=? AND provider='gmail')",
+                    )
+                    .bind(&reference)
+                    .bind(raw_size)
+                    .bind(locator.account_id)
+                    .bind(remote_id)
+                    .bind(locator.account_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+        tx.commit().await?;
+        Ok(())
+        }.await;
+        if result.is_err() {
+            self.release_mail_blobs(vec![reference]).await;
+        }
+        result
     }
 
     pub async fn get_message(&self, message_id: i64) -> Result<MessageFull> {
@@ -4338,13 +4422,25 @@ impl Db {
         self.read_message(message_id, false).await
     }
 
-    async fn message_parse_task<T: Send + 'static>(
+    pub(super) async fn message_parse_task<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self
-            .message_parse_slots
-            .clone()
+        Self::run_message_task(self.message_parse_slots.clone(), work).await
+    }
+
+    pub(super) async fn message_file_task<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        Self::run_message_task(self.message_file_slots.clone(), work).await
+    }
+
+    async fn run_message_task<T: Send + 'static>(
+        slots: std::sync::Arc<tokio::sync::Semaphore>,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = slots
             .acquire_owned()
             .await
             .map_err(|error| crate::Error::Other(error.to_string()))?;
@@ -4831,35 +4927,39 @@ impl Db {
                 .bind(message_id)
                 .fetch_one(&self.pool)
                 .await?;
-        let raw = raw_ref
-            .as_deref()
-            .map(|reference| self.blobs.get(reference))
-            .transpose()?
-            .ok_or_else(|| crate::Error::Other("raw письма недоступно".into()))?;
-        let parsed = MessageParser::default()
-            .parse(&raw)
-            .ok_or_else(|| crate::Error::Other("не удалось разобрать письмо".into()))?;
-        let part = parsed
-            .attachments()
-            .nth(attachment_id as usize)
-            .ok_or_else(|| crate::Error::Other("вложение не найдено".into()))?;
-        let bytes = match &part.body {
-            PartType::Binary(value) | PartType::InlineBinary(value) => value.to_vec(),
-            PartType::Text(value) | PartType::Html(value) => value.as_bytes().to_vec(),
-            _ => return Err(crate::Error::Other("вложение без содержимого".into())),
-        };
-        let mime_type = part.content_type().map(|content_type| {
-            format!(
-                "{}/{}",
-                content_type.c_type,
-                content_type.c_subtype.as_deref().unwrap_or("octet-stream")
-            )
-        });
-        let filename = part
-            .attachment_name()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("attachment-{}", attachment_id + 1));
-        Ok((filename, mime_type, bytes))
+        let blobs = self.blobs.clone();
+        self.message_parse_task(move || {
+            let raw = raw_ref
+                .as_deref()
+                .map(|reference| blobs.get(reference))
+                .transpose()?
+                .ok_or_else(|| crate::Error::Other("raw письма недоступно".into()))?;
+            let parsed = MessageParser::default()
+                .parse(&raw)
+                .ok_or_else(|| crate::Error::Other("не удалось разобрать письмо".into()))?;
+            let part = parsed
+                .attachments()
+                .nth(attachment_id as usize)
+                .ok_or_else(|| crate::Error::Other("вложение не найдено".into()))?;
+            let bytes = match &part.body {
+                PartType::Binary(value) | PartType::InlineBinary(value) => value.to_vec(),
+                PartType::Text(value) | PartType::Html(value) => value.as_bytes().to_vec(),
+                _ => return Err(crate::Error::Other("вложение без содержимого".into())),
+            };
+            let mime_type = part.content_type().map(|content_type| {
+                format!(
+                    "{}/{}",
+                    content_type.c_type,
+                    content_type.c_subtype.as_deref().unwrap_or("octet-stream")
+                )
+            });
+            let filename = part
+                .attachment_name()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("attachment-{}", attachment_id + 1));
+            Ok((filename, mime_type, bytes))
+        })
+        .await
     }
 
     pub async fn list_calendars_and_events(&self) -> Result<(Vec<CalendarSummary>, Vec<Event>)> {
@@ -5288,7 +5388,7 @@ impl Db {
             let outcome =
                 queue_takeaway_operation(&mut tx, &message, &target, TakeawayActor::User, None, 10)
                     .await?;
-            queued.account(outcome);
+            queued.account(*message_id, outcome);
         }
         queued.undo_until = queued_move_deadline(&mut tx, &queued.operation_ids).await?;
         tx.commit().await?;
@@ -5344,7 +5444,7 @@ impl Db {
             let outcome =
                 queue_takeaway_operation(&mut tx, &message, &folder, TakeawayActor::User, None, 10)
                     .await?;
-            queued.account(outcome);
+            queued.account(*message_id, outcome);
         }
         queued.undo_until = queued_move_deadline(&mut tx, &queued.operation_ids).await?;
         tx.commit().await?;
@@ -5551,19 +5651,22 @@ impl Db {
             .copied()
             .collect::<std::collections::BTreeSet<_>>()
         {
-            let status: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM outbox_ops WHERE id=? AND op_kind IN ('move','delete')",
+            let operation: Option<(String, Option<i64>)> = sqlx::query_as(
+                "SELECT status, message_id FROM outbox_ops WHERE id=? AND op_kind IN ('move','delete')",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-            match status.as_deref() {
+            match operation.as_ref().map(|(status, _)| status.as_str()) {
                 Some("pending" | "retry") => {
                     sqlx::query("DELETE FROM outbox_ops WHERE id=?")
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
                     outcome.cancelled += 1;
+                    outcome
+                        .cancelled_message_ids
+                        .extend(operation.and_then(|(_, message_id)| message_id));
                 }
                 Some("processing") => outcome.processing += 1,
                 Some("failed") => outcome.failed += 1,
@@ -5579,7 +5682,7 @@ impl Db {
         account_id: i64,
         limit: i64,
     ) -> Result<Vec<OutboxOperation>> {
-        let rows: Vec<OutboxRow> = sqlx::query_as(
+        let mut rows: Vec<OutboxRow> = sqlx::query_as(
             // undo-send.md S-025: операции отправки в эту пачку не входят - их
             // работник берёт по одной и переводит в состояние передачи прямо
             // перед обращением к серверу, иначе последнее письмо пачки
@@ -5587,11 +5690,16 @@ impl Db {
             // сообщением, не соответствующим действительности.
             "UPDATE outbox_ops SET status='processing', next_attempt_at=datetime('now','+2 minutes')
              WHERE id IN (
-               SELECT id FROM outbox_ops
-                WHERE account_id=? AND op_kind<>'send'
-                  AND status IN ('pending','retry','processing')
-                  AND coalesce(next_attempt_at, created_at) <= datetime('now')
-                ORDER BY id LIMIT ?
+               SELECT candidate.id FROM outbox_ops candidate
+                WHERE candidate.account_id=? AND candidate.op_kind<>'send'
+                  AND candidate.status IN ('pending','retry','processing')
+                  AND coalesce(candidate.next_attempt_at, candidate.created_at) <= datetime('now')
+                  AND NOT EXISTS(SELECT 1 FROM outbox_ops preceding
+                       WHERE preceding.message_id=candidate.message_id AND preceding.id<candidate.id
+                         AND preceding.status IN ('pending','retry','processing')
+                         AND (preceding.op_kind='send'
+                              OR coalesce(preceding.next_attempt_at,preceding.created_at)>datetime('now')))
+                ORDER BY candidate.id LIMIT ?
              )
              RETURNING id, account_id, message_id, op_kind, payload, attempts",
         )
@@ -5601,7 +5709,19 @@ impl Db {
         // очередь записи, иначе конкурирует с ней за блокировку писателя.
         .fetch_all(&self.write_pool)
         .await?;
+        rows.sort_unstable_by_key(|row| row.id);
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub(crate) async fn release_dependent_action(&self, id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE outbox_ops SET status=CASE WHEN attempts=0 THEN 'pending' ELSE 'retry' END,
+                        next_attempt_at=datetime('now') WHERE id=? AND status='processing'",
+        )
+        .bind(id)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
     }
 
     /// Вернуть в очередь операции Exchange, отложенные старой реализацией,
@@ -10801,7 +10921,7 @@ mod notification_lookup_tests {
         let already_fetched = insert(5, 1, 1024, 1).await;
 
         let picked = db
-            .messages_missing_body(account_id, 30, 5 * 1024 * 1024, 50, &[])
+            .messages_missing_body(account_id, 30, 5 * 1024 * 1024, 50, &[], None)
             .await
             .expect("select messages without body")
             .into_iter()
@@ -10816,7 +10936,7 @@ mod notification_lookup_tests {
 
         // S-003: без ограничения по времени берём и старые письма.
         let unlimited = db
-            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 50, &[])
+            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 50, &[], None)
             .await
             .expect("select without retention")
             .into_iter()
@@ -10826,7 +10946,7 @@ mod notification_lookup_tests {
 
         // S-005: предел за проход соблюдается.
         let limited = db
-            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 1, &[])
+            .messages_missing_body(account_id, 0, 5 * 1024 * 1024, 1, &[], None)
             .await
             .expect("select with limit");
         assert_eq!(limited.len(), 1);

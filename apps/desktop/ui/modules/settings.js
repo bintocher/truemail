@@ -102,11 +102,77 @@ window.relocalizeAccountSettings=function(){
   const {accounts,foldersByAccount,calendars}=lastAccountSettingsData;
   renderAccountSettings(accounts,foldersByAccount,calendars);
 };
+function renderAccountCacheSettings(card,account,folders){
+  if(!window.tm?.accountCacheStatus||!window.tm?.setAccountCacheFolders)return;
+  const panel=document.createElement('details');
+  panel.className='account-cache-panel';
+  panel.innerHTML=`<summary>${L('Папки и заполнение кэша','Cache folders and coverage')}</summary>
+    <p class="d cache-progress" aria-live="polite"></p>
+    <label class="cache-folder-choice"><input type="checkbox" class="cache-all"> ${L('Загружать содержимое заранее во всех папках','Download bodies ahead of time in every folder')}</label>
+    <div class="cache-folders unified-accounts"></div>
+    <button class="btn sm cache-save" type="button">${L('Сохранить папки','Save folders')}</button>`;
+  card.querySelector('.account-retention').after(panel);
+  const metrics=panel.querySelector('.cache-progress'),all=panel.querySelector('.cache-all');
+  const list=panel.querySelector('.cache-folders'),save=panel.querySelector('.cache-save');
+  const choices=[];
+  for(const {folder} of folderTreeRows(folders)){
+    const row=document.createElement('label');
+    row.className='cache-folder-choice';
+    const input=document.createElement('input');input.type='checkbox';
+    const label=document.createElement('span');label.textContent=mailFolderPathLabel(folder);
+    row.append(input,label);list.appendChild(row);choices.push({id:folder.id,input});
+  }
+  let loaded=false,saving=false,request=null;
+  save.disabled=true;
+  const updateInputs=()=>{for(const {input} of choices)input.disabled=all.checked||!loaded;save.disabled=saving||!loaded;};
+  all.disabled=true;
+  updateInputs();
+  all.onchange=updateInputs;
+  const refresh=async()=>{
+    if(!panel.open||request)return request;
+    if(!loaded)metrics.textContent=L('Подсчитываем сохранённые письма…','Counting downloaded messages…');
+    request=(async()=>{
+      try{
+        const data=await window.tm.accountCacheStatus(account.id);
+        if(!panel.isConnected||!data)return;
+        if(!loaded){
+          all.checked=data.folder_ids==null;
+          const selected=new Set(data.folder_ids||[]);
+          choices.forEach(({id,input})=>{input.checked=all.checked||selected.has(id);});
+          loaded=true;all.disabled=false;updateInputs();
+        }
+        const {downloaded_messages:done,known_messages:total,estimated_message_bytes:bytes,large_missing_messages:large,prefetch_max_bytes:max}=data;
+        const estimate=formatBytes(bytes),limit=formatBytes(max);
+        metrics.textContent=L(
+          `По данным кэша скачано ${done} из ${total} писем в локальном списке. Оценка объёма ${estimate}. Писем больше ${limit}, ожидающих открытия: ${large}.`,
+          `The cache records ${done} of ${total} known messages as downloaded. Estimated message data ${estimate}. ${large} messages larger than ${limit} still download when opened.`);
+      }catch(error){metrics.textContent=String(error?.message||error);}
+    })().finally(()=>{request=null;});
+    return request;
+  };
+  panel.addEventListener('toggle',()=>{if(panel.open)refresh();});
+  panel.refreshCacheStatus=refresh;
+  save.onclick=async()=>{
+    saving=true;updateInputs();
+    try{
+      await window.tm.setAccountCacheFolders(account.id,all.checked?null:choices.filter(({input})=>input.checked).map(({id})=>id));
+      showToast(L('Папки для загрузки сохранены','Folders saved'));
+      if(request)await request;
+      await refresh();
+    }catch(error){showToast(error);}
+    finally{saving=false;updateInputs();}
+  };
+}
+window.refreshAccountCacheStatus=id=>{
+  const panel=document.querySelector(`.account-card[data-account-id="${id}"] .account-cache-panel`);
+  if(panel?.open)panel.refreshCacheStatus?.();
+};
+
 function renderAccountSettings(accounts,foldersByAccount,calendars){
   lastAccountSettingsData={accounts,foldersByAccount,calendars};
   releaseAccountColorPickers();
   const page=document.getElementById('set-accounts');page.querySelectorAll('.account-card').forEach(card=>card.remove());
-  accounts.forEach((account,index)=>{const folders=foldersByAccount[index]||[],accountCalendars=calendars.filter(cal=>cal.account_id===account.id);const card=document.createElement('div');card.className='card account-card';card.dataset.noI18n='1';card.dataset.accountId=String(account.id);const canChangePassword=accountCards.canChangeAccountPassword(account.auth_kind);card.innerHTML=`<div class="ch"><button type="button" class="iconbtn account-toggle" aria-expanded="false" aria-controls="acc-cb-${account.id}"><i data-i="down"></i></button><span class="ava ava-26 account-ava" style="background:${accountColorById(account.id)};color:${contrastOn(accountColorById(account.id))}"></span><div class="grow"><div class="account-name"></div><div class="account-email"></div><div class="account-stats"></div><div class="account-sync-state"></div></div><div class="account-actions"><button type="button" class="btn sm account-rename"><i data-i="edit"></i>${L('Переименовать','Rename')}</button><button type="button" class="btn sm account-folders"><i data-i="folder"></i>${L('Папки','Folders')}</button><button type="button" class="btn sm account-reconnect"><i data-i="lock"></i>${L('Переподключить','Reconnect')}</button>${canChangePassword?`<button type="button" class="btn sm account-password"><i data-i="key"></i>${L('Сменить пароль','Change password')}</button>`:''}</div></div><div class="cb" id="acc-cb-${account.id}"><div class="frow"><div class="fl"><div class="t">${L('Цвет аккаунта','Account color')}</div><div class="d">${L('Для аватаров писем и панели папок.','For message avatars and the folder panel.')}</div></div><div class="fc"><div class="account-colors"></div></div></div><div class="t" style="margin-top:14px">${L('Хранить письма локально','Keep mail locally')}</div><div class="d">${L('Письма старше выбранного срока автоматически удаляются из локального кэша (на сервере остаются). Свежие письма кэшируются целиком и открываются мгновенно.','Messages older than the selected period are automatically removed from the local cache (they stay on the server). Recent messages are cached in full and open instantly.')}</div><div class="account-retention"><input type="number" class="inp ret-num" min="1" max="999" value="1"><select class="sel ret-unit"><option value="1">${L('дней','days')}</option><option value="7">${L('недель','weeks')}</option><option value="30">${L('месяцев','months')}</option></select><label class="ret-unlim"><input type="checkbox" class="ret-unlimited"> ${L('без ограничений','no limit')}</label></div><div class="frow account-tls-row" style="margin-top:14px"><div class="fl"><div class="t">${L('Не проверять сертификат сервера','Do not check the server certificate')}</div><div class="d">${L('Нужно только для сервера с самоподписанным сертификатом. Пока проверка выключена, подмену сервера между программой и почтой ничто не выдаст: пароль и письма уйдут тому, кто подменил.','Needed only for a server with a self-signed certificate. While the check is off, nothing reveals a server substituted between the app and your mail: the password and messages go to whoever substituted it.')}</div></div><div class="fc"><div class="toggle account-tls-toggle"></div></div></div><div class="t" style="margin-top:14px">${L('Календари и адресные книги определяются автоматически по адресу аккаунта.','Calendars and address books are detected automatically from the account address.')}</div><div class="account-calendars"></div></div>`;card.querySelector('.ava').textContent=(account.display_name||account.email)[0].toUpperCase();card.querySelector('.account-toggle').setAttribute('aria-label',L('Показать подробности','Show details'));card.querySelector('.account-name').textContent=account.display_name||account.email;const emailCell=card.querySelector('.account-email');emailCell.textContent=account.email;emailCell.title=account.email;renderAccountSyncState(card,account);card.querySelector('.account-rename').onclick=async()=>{const name=prompt(L('Название аккаунта','Account name'),account.display_name||account.email);if(!name||name.trim()===account.display_name)return;try{await window.tm.renameAccount(account.id,name.trim());await window.reloadCoreData();showToast(L('Название аккаунта сохранено','Account name saved'));}catch(error){showToast(error);}};card.querySelector('.account-folders').onclick=()=>setSection('folders');card.querySelector('.account-reconnect').onclick=()=>showAccountWizard(account.email);card.querySelector('.account-password')?.addEventListener('click',()=>openChangePasswordDialog(account));
+  accounts.forEach((account,index)=>{const folders=foldersByAccount[index]||[],accountCalendars=calendars.filter(cal=>cal.account_id===account.id);const card=document.createElement('div');card.className='card account-card';card.dataset.noI18n='1';card.dataset.accountId=String(account.id);const canChangePassword=accountCards.canChangeAccountPassword(account.auth_kind);card.innerHTML=`<div class="ch"><button type="button" class="iconbtn account-toggle" aria-expanded="false" aria-controls="acc-cb-${account.id}"><i data-i="down"></i></button><span class="ava ava-26 account-ava" style="background:${accountColorById(account.id)};color:${contrastOn(accountColorById(account.id))}"></span><div class="grow"><div class="account-name"></div><div class="account-email"></div><div class="account-stats"></div><div class="account-sync-state"></div></div><div class="account-actions"><button type="button" class="btn sm account-rename"><i data-i="edit"></i>${L('Переименовать','Rename')}</button><button type="button" class="btn sm account-folders"><i data-i="folder"></i>${L('Папки','Folders')}</button><button type="button" class="btn sm account-reconnect"><i data-i="lock"></i>${L('Переподключить','Reconnect')}</button>${canChangePassword?`<button type="button" class="btn sm account-password"><i data-i="key"></i>${L('Сменить пароль','Change password')}</button>`:''}</div></div><div class="cb" id="acc-cb-${account.id}"><div class="frow"><div class="fl"><div class="t">${L('Цвет аккаунта','Account color')}</div><div class="d">${L('Для аватаров писем и панели папок.','For message avatars and the folder panel.')}</div></div><div class="fc"><div class="account-colors"></div></div></div><div class="t" style="margin-top:14px">${L('Хранить письма локально','Keep mail locally')}</div><div class="d">${L('Письма за выбранный период доступны в локальном списке. Скачанное содержимое можно открыть без интернета. Более старые письма доступны при прокрутке папки до конца.','The selected period controls the local mail list. Downloaded contents open offline. Scroll to the end of a folder to load older messages.')}</div><div class="account-retention"><input type="number" class="inp ret-num" min="1" max="999" value="1"><select class="sel ret-unit"><option value="1">${L('дней','days')}</option><option value="7">${L('недель','weeks')}</option><option value="30">${L('месяцев','months')}</option></select><label class="ret-unlim"><input type="checkbox" class="ret-unlimited"> ${L('без ограничений','no limit')}</label></div><div class="frow account-tls-row" style="margin-top:14px"><div class="fl"><div class="t">${L('Не проверять сертификат сервера','Do not check the server certificate')}</div><div class="d">${L('Нужно только для сервера с самоподписанным сертификатом. Пока проверка выключена, подмену сервера между программой и почтой ничто не выдаст: пароль и письма уйдут тому, кто подменил.','Needed only for a server with a self-signed certificate. While the check is off, nothing reveals a server substituted between the app and your mail: the password and messages go to whoever substituted it.')}</div></div><div class="fc"><div class="toggle account-tls-toggle"></div></div></div><div class="t" style="margin-top:14px">${L('Календари и адресные книги определяются автоматически по адресу аккаунта.','Calendars and address books are detected automatically from the account address.')}</div><div class="account-calendars"></div></div>`;card.querySelector('.ava').textContent=(account.display_name||account.email)[0].toUpperCase();card.querySelector('.account-toggle').setAttribute('aria-label',L('Показать подробности','Show details'));card.querySelector('.account-name').textContent=account.display_name||account.email;const emailCell=card.querySelector('.account-email');emailCell.textContent=account.email;emailCell.title=account.email;renderAccountSyncState(card,account);card.querySelector('.account-rename').onclick=async()=>{const name=prompt(L('Название аккаунта','Account name'),account.display_name||account.email);if(!name||name.trim()===account.display_name)return;try{await window.tm.renameAccount(account.id,name.trim());await window.reloadCoreData();showToast(L('Название аккаунта сохранено','Account name saved'));}catch(error){showToast(error);}};card.querySelector('.account-folders').onclick=()=>setSection('folders');card.querySelector('.account-reconnect').onclick=()=>showAccountWizard(account.email);card.querySelector('.account-password')?.addEventListener('click',()=>openChangePasswordDialog(account));
   // Состояние занимает отдельную строку карточки: длинная причина ошибки не
   // сжимает имя аккаунта и кнопки действий в шапке.
   const syncState=card.querySelector('.account-sync-state');
@@ -183,9 +249,10 @@ function renderAccountSettings(accounts,foldersByAccount,calendars){
   else if(days%30===0){retNum.value=days/30;retUnit.value='30';}
   else if(days%7===0){retNum.value=days/7;retUnit.value='7';}
   else{retNum.value=days;retUnit.value='1';}
-  const applyRetention=async()=>{retNum.disabled=retUnlim.checked;retUnit.disabled=retUnlim.checked;const value=retUnlim.checked?0:Math.max(1,Number(retNum.value)||1)*Number(retUnit.value);try{await window.tm.setAccountRetention(account.id,value);account.retention_days=value;showToast(value?L(`Кэш: хранить ${value} дн.`,`Cache: keep ${value} days`):L('Кэш без ограничений','Cache without limit'));}catch(error){showToast(error);}};
+  const applyRetention=async()=>{retNum.disabled=retUnlim.checked;retUnit.disabled=retUnlim.checked;const value=retUnlim.checked?0:Math.max(1,Number(retNum.value)||1)*Number(retUnit.value);try{await window.tm.setAccountRetention(account.id,value);account.retention_days=value;window.refreshAccountCacheStatus(account.id);showToast(value?L(`Кэш: хранить ${value} дн.`,`Cache: keep ${value} days`):L('Кэш без ограничений','Cache without limit'));}catch(error){showToast(error);}};
   retNum.disabled=retUnlim.checked;retUnit.disabled=retUnlim.checked;
   retNum.onchange=applyRetention;retUnit.onchange=applyRetention;retUnlim.onchange=applyRetention;
+  renderAccountCacheSettings(card,account,folders);
   renderSignatureSettings(card,account);
   renderIcons(card);page.appendChild(card);});
   // Восстановление состояния аккордеона (S-001, S-003, S-004): читаем

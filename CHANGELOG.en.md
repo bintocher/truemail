@@ -7,6 +7,20 @@ versions use Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-07
+
+### Mail
+
+- The local message list appears first at startup. Opening a message immediately shows its subject, recipients, and saved preview. If the rest needs to download, you can continue working and open another message.
+- Manual refresh enters the queue immediately. Mail, calendars, message body downloads, sending, and moves run independently. Refreshing an IMAP folder checks its messages and updates the mailbox folder counts.
+- Gmail downloads history within the selected retention period. Scroll to the bottom of a folder to load older mail. Automatic cleanup runs in small batches and keeps protected local data.
+- Account settings let you choose the retention period and the folders to download ahead of time. The account card shows recorded download coverage, estimated message storage, and the number of large messages still waiting to download.
+- The app distinguishes messages queued in Outbox from those accepted by the server. It saves the open draft on exit and lets an active send finish.
+
+### Calendars and contacts
+
+- The editor confirms success as soon as the server accepts the change. The lists refresh in the background.
+
 ## [0.3.12] - 2026-12-07
 
 ### Mail

@@ -56,30 +56,39 @@ impl Db {
     }
 
     pub(super) async fn save_composer_draft(&self, value: &str) -> Result<()> {
-        let draft: Value = if value.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(value)?
-        };
-        let Value::Object(mut draft) = draft else {
-            return Err(Error::Other("недопустимый формат черновика".into()));
-        };
-        let files: Vec<DraftFile> = match draft.remove("attachments") {
-            Some(files) => serde_json::from_value(files)?,
-            None => Vec::new(),
-        };
+        let empty = value.is_empty();
+        let value = value.to_owned();
+        let (mut draft, files) = self
+            .message_parse_task(move || {
+                let draft: Value = if empty {
+                    json!({})
+                } else {
+                    serde_json::from_str(&value)?
+                };
+                let Value::Object(mut draft) = draft else {
+                    return Err(Error::Other("недопустимый формат черновика".into()));
+                };
+                let files: Vec<DraftFile> = match draft.remove("attachments") {
+                    Some(files) => serde_json::from_value(files)?,
+                    None => Vec::new(),
+                };
+                Ok((draft, files))
+            })
+            .await?;
 
+        let _draft_write = self.composer_files_lock.lock().await;
         let mut created = Vec::new();
         let saved: Result<Vec<String>> = async {
-            let mut tx = self.begin_write().await?;
-            let existing: Vec<(String, String, i64)> =
-                sqlx::query_as("SELECT id,blob_ref,size FROM composer_draft_files")
-                    .fetch_all(&mut *tx)
+            let existing: Vec<(String, String, i64, bool)> = sqlx::query_as(
+                "SELECT id,blob_ref,size,coalesce(staged_until>datetime('now'),0) FROM composer_draft_files",
+            )
+                    .fetch_all(&self.pool)
                     .await?;
             let existing: HashMap<_, _> = existing
                 .into_iter()
-                .map(|(id, reference, size)| (id, (reference, size)))
+                .map(|(id, reference, size, staging)| (id, (reference, size, staging)))
                 .collect();
+            let mut created_rows = Vec::new();
             let mut wanted = HashSet::new();
             let mut metadata = Vec::with_capacity(files.len());
             let mut remaining = MAX_DRAFT_FILES_BYTES;
@@ -91,20 +100,20 @@ impl Db {
                 if !wanted.insert(id.clone()) {
                     return Err(Error::Other("вложение черновика указано дважды".into()));
                 }
-                let upload = file.take_contents(remaining)?;
-                let size = if let Some((reference, size)) = existing.get(&id) {
+                let (file, upload) = self.message_parse_task(move || {
+                    let upload = file.take_contents(remaining)?;
+                    Ok((file, upload))
+                }).await?;
+                let size = if let Some((reference, size, _)) = existing.get(&id) {
                     if let Some(bytes) = upload {
                         // A missing response can cause an identical upload to be
                         // repeated. A file identifier must never silently change contents.
                         let blobs = self.blobs.clone();
                         let reference = reference.clone();
-                        let identical = tokio::task::spawn_blocking(move || {
+                        let identical = self.message_parse_task(move || {
                             blobs.get(&reference).map(|saved| saved == bytes)
                         })
-                        .await
-                        .map_err(|error| {
-                            Error::Other(format!("не удалось проверить вложение черновика: {error}"))
-                        })??;
+                        .await?;
                         if !identical {
                             return Err(Error::Other(
                                 "содержимое вложения изменилось, прикрепите файл заново".into(),
@@ -117,18 +126,9 @@ impl Db {
                         upload.ok_or_else(|| Error::Other("вложение черновика не найдено".into()))?;
                     let size = bytes.len();
                     let blobs = self.blobs.clone();
-                    let reference = tokio::task::spawn_blocking(move || blobs.put(&bytes))
-                        .await
-                        .map_err(|error| {
-                            Error::Other(format!("не удалось сохранить вложение черновика: {error}"))
-                        })??;
+                    let reference = self.message_parse_task(move || blobs.put(&bytes)).await?;
                     created.push(reference.clone());
-                    sqlx::query("INSERT INTO composer_draft_files(id,blob_ref,size) VALUES(?,?,?)")
-                        .bind(&id)
-                        .bind(&reference)
-                        .bind(size as i64)
-                        .execute(&mut *tx)
-                        .await?;
+                    created_rows.push((id.clone(), reference, size));
                     size
                 };
                 remaining = remaining
@@ -139,10 +139,19 @@ impl Db {
                 );
             }
             draft.insert("attachments".into(), json!(metadata));
-
+            let value = if empty { String::new() } else { Value::Object(draft).to_string() };
+            let encrypted = self.encrypt_setting(&value)?;
+            let mut tx = self.begin_write().await?;
+            for (id, reference, size) in created_rows {
+                sqlx::query("INSERT INTO composer_draft_files(id,blob_ref,size) VALUES(?,?,?)")
+                    .bind(id).bind(reference).bind(size as i64).execute(&mut *tx).await?;
+            }
             let mut removed = Vec::new();
-            for (id, (reference, _)) in existing {
-                if !wanted.contains(&id) {
+            for (id, (reference, _, staging)) in existing {
+                if wanted.contains(&id) {
+                    sqlx::query("UPDATE composer_draft_files SET staged_until=NULL WHERE id=? AND staged_until IS NOT NULL")
+                        .bind(id).execute(&mut *tx).await?;
+                } else if !staging {
                     sqlx::query("DELETE FROM composer_draft_files WHERE id=?")
                         .bind(id)
                         .execute(&mut *tx)
@@ -150,17 +159,12 @@ impl Db {
                     removed.push(reference);
                 }
             }
-            let value = if value.is_empty() {
-                String::new()
-            } else {
-                Value::Object(draft).to_string()
-            };
             sqlx::query(
                 "INSERT INTO settings(key,value) VALUES(?,?)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             )
             .bind(COMPOSER_DRAFT_KEY)
-            .bind(self.encrypt_setting(&value)?)
+            .bind(encrypted)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -185,11 +189,33 @@ impl Db {
                 .await?
                 .ok_or_else(|| Error::Other("вложение черновика не найдено".into()))?;
         let blobs = self.blobs.clone();
-        tokio::task::spawn_blocking(move || blobs.get(&reference))
-            .await
-            .map_err(|error| {
-                Error::Other(format!("не удалось прочитать вложение черновика: {error}"))
-            })?
+        self.message_parse_task(move || blobs.get(&reference)).await
+    }
+
+    pub async fn stage_composer_attachment(&self, bytes: Vec<u8>) -> Result<String> {
+        let size = bytes.len();
+        if size > MAX_DRAFT_FILES_BYTES {
+            return Err(draft_files_too_large());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let blobs = self.blobs.clone();
+        let reference = self.message_file_task(move || blobs.put(&bytes)).await?;
+        let _draft_write = self.composer_files_lock.lock().await;
+        let stored = sqlx::query("INSERT INTO composer_draft_files(id,blob_ref,size,staged_until) VALUES(?,?,?,datetime('now','+20 minutes'))")
+            .bind(&id).bind(&reference).bind(size as i64).execute(&self.write_pool).await;
+        if let Err(error) = stored {
+            self.release_mail_blobs(vec![reference]).await;
+            return Err(error.into());
+        }
+        Ok(id)
+    }
+
+    pub(super) async fn expire_unclaimed_composer_files(&self) -> Result<()> {
+        let _draft_write = self.composer_files_lock.lock().await;
+        sqlx::query("DELETE FROM composer_draft_files WHERE staged_until <= datetime('now')")
+            .execute(&self.write_pool)
+            .await?;
+        Ok(())
     }
 }
 
@@ -201,6 +227,30 @@ fn draft_files_too_large() -> Error {
 mod tests {
     use super::{COMPOSER_DRAFT_KEY, json};
     use crate::storage::repo::test_storage::open_test_db;
+
+    #[tokio::test]
+    async fn fresh_staging_survives_startup_scan_and_unrelated_draft_saves() {
+        let db = open_test_db("composer-staging").await;
+        let abandoned = db.blobs.put(b"abandoned").unwrap();
+        db.blobs.track_startup_writes();
+        let in_flight = db.blobs.put(b"still needed by a writer").unwrap();
+        let id = db
+            .stage_composer_attachment(b"attachment".to_vec())
+            .await
+            .unwrap();
+        db.save_composer_draft(r#"{"subject":"unrelated"}"#)
+            .await
+            .unwrap();
+        db.collect_startup_orphans().await.unwrap();
+        assert!(!db.blobs.exists(&abandoned));
+        assert!(db.blobs.exists(&in_flight));
+        let draft = json!({"attachments":[{"id":id,"filename":"report.txt"}]});
+        db.save_composer_draft(&draft.to_string()).await.unwrap();
+        assert_eq!(db.composer_draft_file(&id).await.unwrap(), b"attachment");
+        db.save_composer_draft("").await.unwrap();
+        assert!(db.composer_draft_file(&id).await.is_err());
+        db.close().await;
+    }
 
     #[tokio::test]
     async fn migrates_existing_draft_and_saves_edits_without_rewriting_files() {

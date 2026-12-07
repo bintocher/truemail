@@ -40,6 +40,7 @@ pub struct FolderSyncCursor {
     pub sync_token: Option<String>,
     pub force_imap_snapshot: bool,
     pub refresh_selected: bool,
+    pub metadata_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +83,9 @@ pub struct ImapUid<'a> {
 }
 
 type OAuthSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
-const MESSAGE_FETCH_ITEMS: &str = "(UID BODY.PEEK[] FLAGS RFC822.SIZE)";
+const MESSAGE_FETCH_ITEMS: &str = "(UID BODY.PEEK[] FLAGS RFC822.SIZE INTERNALDATE)";
+const MESSAGE_PREVIEW_ITEMS: &str =
+    "(UID BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048> FLAGS RFC822.SIZE INTERNALDATE)";
 /// Запас UID к странице догрузки: SEARCH отбирает по дню, поэтому в начало окна
 /// попадают письма дня курсора, которые ещё не прошли границу. При нехватке
 /// окно расширяется.
@@ -1280,6 +1283,12 @@ async fn mark_deleted(session: &mut OAuthSession, uid: u32) -> Result<()> {
 }
 
 async fn list_oauth_folders(session: &mut OAuthSession) -> Result<Vec<DiscoveredFolder>> {
+    let mut folders = list_oauth_folder_names(session).await?;
+    read_folder_counts(session, &mut folders).await?;
+    Ok(folders)
+}
+
+async fn list_oauth_folder_names(session: &mut OAuthSession) -> Result<Vec<DiscoveredFolder>> {
     let names = session
         .list(Some(""), Some("*"))
         .await
@@ -1348,7 +1357,14 @@ async fn list_oauth_folders(session: &mut OAuthSession) -> Result<Vec<Discovered
             folder.role_inferred = false;
         }
     }
-    for folder in &mut folders {
+    Ok(folders)
+}
+
+async fn read_folder_counts(
+    session: &mut OAuthSession,
+    folders: &mut [DiscoveredFolder],
+) -> Result<()> {
+    for folder in folders {
         let status = session
             .status(&folder.remote_path, "(MESSAGES UNSEEN)")
             .await
@@ -1359,7 +1375,7 @@ async fn list_oauth_folders(session: &mut OAuthSession) -> Result<Vec<Discovered
         folder.unread_count = status.unseen.unwrap_or(0) as i64;
         folder.total_count = status.exists as i64;
     }
-    Ok(folders)
+    Ok(())
 }
 
 fn imap_list_folder(
@@ -1671,6 +1687,12 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
             vanished_uids,
         ));
     }
+    let metadata_only = cursor.is_some_and(|cursor| cursor.metadata_only);
+    let fetch_items = if metadata_only {
+        MESSAGE_PREVIEW_ITEMS
+    } else {
+        MESSAGE_FETCH_ITEMS
+    };
     let mut messages = Vec::with_capacity(selected.len());
     for chunk in selected.chunks(limit.max(1)) {
         let set = chunk
@@ -1681,7 +1703,7 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
         let fetched = session
             // BODY.PEEK[] принципиален: обычный RFC822/BODY[] устанавливает
             // серверный флаг \\Seen и портит состояние ящика при синхронизации.
-            .uid_fetch(set, MESSAGE_FETCH_ITEMS)
+            .uid_fetch(set, fetch_items)
             .await
             .map_err(|e| Error::Backend {
                 backend: "imap-fetch".into(),
@@ -1695,10 +1717,24 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
             })?;
         for fetch in fetched {
             let Some(uid) = fetch.uid else { continue };
-            let Some(raw) = fetch.body() else { continue };
+            let raw = if metadata_only {
+                let Some(header) = fetch.header() else {
+                    continue;
+                };
+                let mut raw = header.to_vec();
+                if let Some(preview) = fetch.text() {
+                    raw.extend_from_slice(preview);
+                }
+                raw
+            } else {
+                let Some(raw) = fetch.body() else {
+                    continue;
+                };
+                raw.to_vec()
+            };
             let flags: Vec<_> = fetch.flags().collect();
             messages.push(DiscoveredMessage {
-                received_at_ms: None,
+                received_at_ms: fetch.internal_date().map(|date| date.timestamp_millis()),
                 folder_path: folder.remote_path.clone(),
                 uid,
                 uidvalidity: mailbox.uid_validity,
@@ -1716,8 +1752,8 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
                 draft: flags
                     .iter()
                     .any(|flag| matches!(flag, async_imap::types::Flag::Draft)),
-                raw: raw.to_vec(),
-                body_fetched: true,
+                raw,
+                body_fetched: !metadata_only,
                 has_attachments: None,
             });
         }
@@ -2111,7 +2147,14 @@ async fn discover_with_auth(
 ) -> Result<ImapDiscovery> {
     let mut reconnects = 0usize;
     let mut session = connect_with_reconnect(&auth, &mut reconnects).await?;
-    let mut folders = list_folders_with_reconnect(&auth, &mut session, &mut reconnects).await?;
+    let selected = cursors
+        .iter()
+        .find_map(|(path, cursor)| cursor.refresh_selected.then_some(path.as_str()));
+    let mut folders = if selected.is_some() {
+        list_oauth_folder_names(&mut session).await?
+    } else {
+        list_folders_with_reconnect(&auth, &mut session, &mut reconnects).await?
+    };
     let capabilities = session
         .capabilities()
         .await
@@ -2128,9 +2171,6 @@ async fn discover_with_auth(
     let mut flag_updates = Vec::new();
     let mut deleted_uids = Vec::new();
     let mut skipped_folders = Vec::new();
-    let selected = cursors
-        .iter()
-        .find_map(|(path, cursor)| cursor.refresh_selected.then_some(path.as_str()));
     for folder in &mut folders {
         let path = folder.remote_path.clone();
         if selected.is_some_and(|selected| selected != path) {
@@ -2208,6 +2248,9 @@ async fn discover_with_auth(
                 skipped_folders.push(path);
             }
         }
+    }
+    if selected.is_some() {
+        read_folder_counts(&mut session, &mut folders).await?;
     }
     if !skipped_folders.is_empty() {
         tracing::warn!(

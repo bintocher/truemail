@@ -523,7 +523,24 @@ function expandConversationIds(ids){
 window.expandConversationIds=expandConversationIds;
 let lastListRows=[],lastListTitle='';
 function toggleConversation(key){if(expandedConversations.has(key))expandedConversations.delete(key);else expandedConversations.add(key);renderMessageList(lastListRows,lastListTitle);}
-async function moveMessagesByDrop(ids,folder){const unique=[...new Set(ids.map(Number).filter(Number.isFinite))];if(!unique.length||unique.every(id=>messages.find(message=>message.id===id)?.folder_id===folder.id))return;const destination=mailFolderPathLabel(folder);try{const queued=await window.tm.moveMessagesToFolder(unique,folder.id);clearMessageSelection();activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();window.refreshToolbarForMessage?.();window.forgetMessages?.(unique);await window.reloadCoreData();window.showSkippedMessages?.(queued);showMoveUndoToast(L(`Письма перемещены в «${destination}»`,`Messages moved to “${destination}”`),queued);}catch(error){showToast(error);}}
+async function moveMessagesByDrop(ids,folder){
+  const unique=[...new Set(ids.map(Number).filter(Number.isFinite))];
+  const original=unique.map(id=>currentMessageRows.find(item=>item.id===id)||messages.find(item=>item.id===id)).filter(Boolean);
+  if(!unique.length||unique.every(id=>original.find(message=>message.id===id)?.folder_id===folder.id))return;
+  try{
+    const queued=await window.tm.moveMessagesToFolder(unique,folder.id);
+    const moved=queued?.message_ids||unique;
+    clearMessageSelection();
+    if(moved.includes(window.paneLetter?.()?.id)){
+      activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();
+    }
+    window.refreshToolbarForMessage?.();window.forgetMessages?.(moved);applyListOptions(false);
+    window.showSkippedMessages?.(queued);
+    const destination=mailFolderPathLabel(folder);
+    showMoveUndoToast(L(`Письма перемещены в папку "${destination}"`,`Messages moved to "${destination}"`),queued,original);
+    refreshAfterLocalMailAction(original);
+  }catch(error){showToast(error);}
+}
 // Метки письма в списке (issue #86, specs/message-labels-visible.md). Разбор
 // вынесен в messageLabels: там чистые функции без DOM, их покрывают проверки.
 // Метка "открыта" только когда не открыты папка и умная папка: переход по
@@ -1331,7 +1348,7 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
   else if(previousMessageId&&messages.some(message=>message.id===previousMessageId)){activeMessage=messages.find(message=>message.id===previousMessageId);window.refreshToolbarForMessage?.();document.querySelector(`.msg[data-message-id="${previousMessageId}"]`)?.classList.add('active');}else if(previousMessageId){activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();window.refreshToolbarForMessage?.();document.getElementById('tSubject').textContent='';document.getElementById('tbody').innerHTML=`<div class="mail-empty"><h2>${wizardLocale==='en'?'Select a message':'Выберите письмо'}</h2></div>`;}
   if(messages.length)document.querySelector('.thread .actions')?.classList.remove('hidden');
   if(!scope)renderCalendarData(calendarData);
-  if(!scope||scope.initial||document.querySelector('#settingsView.active'))renderAccountSettings(accounts,foldersByAccount,coreCalendarData.calendars||[]);
+  if(!scope||scope.initial||scope.full)renderAccountSettings(accounts,foldersByAccount,coreCalendarData.calendars||[]);
   if(Object.keys(uiCatalog).length)applyUiCatalog(uiCatalog);
   requestAnimationFrame(()=>{const nav=document.querySelector('.nav');if(nav)nav.scrollTop=navScroll;
     // Положение списка держим по верхнему видимому письму: вставленные сверху

@@ -105,6 +105,8 @@ function forgetMessages(ids){
   const gone=new Set(ids.map(Number).filter(Number.isFinite));
   if(!gone.size)return;
   messages=messages.filter(message=>!gone.has(message.id));
+  for(const [key,rows] of coreSmartRows)coreSmartRows.set(key,rows.filter(message=>!gone.has(message.id)));
+  if(window.pinnedViewMessages)window.pinnedViewMessages=window.pinnedViewMessages.filter(message=>!gone.has(message.id));
   gone.forEach(id=>selectedMessageIds.delete(id));
 }
 window.forgetMessages=forgetMessages;

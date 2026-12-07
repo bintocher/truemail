@@ -807,6 +807,7 @@
 .color-grid.hidden{display:none}
 .color-swatch{width:22px;height:22px;border-radius:6px;border:2px solid transparent;cursor:pointer;padding:0;outline:none;box-shadow:0 0 0 1px var(--border) inset}.color-swatch.on{border-color:var(--text);box-shadow:0 0 0 2px var(--bg) inset}.color-swatch:hover{transform:scale(1.08)}
   .account-retention{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}.account-retention .ret-num{width:70px}.account-retention .ret-unit{width:120px}.account-retention .ret-unlim{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text-2);cursor:pointer}.account-retention .ret-unlim input{accent-color:var(--accent)}.account-retention input:disabled,.account-retention select:disabled{opacity:.5}
+  .account-cache-panel{margin-top:12px}.account-cache-panel summary{cursor:pointer}.account-cache-panel .cache-folders{max-height:180px;overflow:auto;margin:8px 0}.cache-folder-choice{display:flex;align-items:center;gap:6px;padding:4px 0}.cache-folder-choice input{accent-color:var(--accent)}
   .account-calendars{margin-top:10px;display:flex;gap:6px;flex-wrap:wrap}.calendar-chip{background:var(--panel);border:1px solid var(--border);border-radius:20px;padding:4px 9px;font-size:12px}.storage-status-note{color:var(--good);font-size:12px;margin-top:8px}
 
   @media (max-width:760px){

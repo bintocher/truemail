@@ -5,19 +5,50 @@
 use crate::Result;
 use crate::crypto::StorageCrypto;
 use rand::Rng as _;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone)]
 pub struct BlobStore {
     root: PathBuf,
     crypto: Arc<StorageCrypto>,
+    startup_writes: Arc<Mutex<Option<HashSet<String>>>>,
 }
 
 impl BlobStore {
     pub fn new(root: PathBuf, crypto: Arc<StorageCrypto>) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
-        Ok(Self { root, crypto })
+        Ok(Self {
+            root,
+            crypto,
+            startup_writes: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub(crate) fn track_startup_writes(&self) {
+        *self
+            .startup_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(HashSet::new());
+    }
+
+    pub(super) fn startup_references(&self) -> Result<Vec<String>> {
+        let files = self.references();
+        let created = self
+            .startup_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        Ok(match created {
+            Some(created) => files?
+                .into_iter()
+                .filter(|file| !created.contains(file))
+                .collect(),
+            None => Vec::new(),
+        })
     }
 
     /// Сохранить данные, вернуть случайную относительную ссылку.
@@ -28,6 +59,14 @@ impl BlobStore {
             let dir_path = self.root.join(dir);
             std::fs::create_dir_all(&dir_path)?;
             let encrypted = self.crypto.encrypt_with_aad(data, reference.as_bytes())?;
+            if let Some(created) = self
+                .startup_writes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_mut()
+            {
+                created.insert(reference.clone());
+            }
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

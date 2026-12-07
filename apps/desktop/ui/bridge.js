@@ -32,6 +32,8 @@ window.corePageSize = null;
     renameAccount: (accountId, displayName) => invoke("rename_account", { accountId, displayName }),
     configureAccountDav: (accountId, caldav, carddav) => invoke("configure_account_dav", { accountId, caldav, carddav }),
     setAccountColor: (accountId, color) => invoke("set_account_color", { accountId, color }),
+    accountCacheStatus: (accountId) => invoke("account_cache_status", { accountId }),
+    setAccountCacheFolders: (accountId, folderIds) => invoke("set_account_cache_folders", { accountId, folderIds }),
     setAccountRetention: (accountId, days) => invoke("set_account_retention", { accountId, days }),
     setAccountTlsInsecure: (accountId, insecure) => invoke("set_account_tls_insecure", { accountId, insecure }),
     changeAccountPassword: (accountId, password) => invoke("change_account_password", { accountId, password }),
@@ -66,6 +68,8 @@ window.corePageSize = null;
     getSendtoShortcut: () => invoke("get_sendto_shortcut"),
     setSendtoShortcut: (enabled) => invoke("set_sendto_shortcut", { enabled }),
     takePendingAttachments: () => invoke("take_pending_attachments"),
+    quitDraftSaved: (requestId, saved) => invoke("quit_draft_saved", { requestId, saved }),
+    stageLocalFile: (path) => invoke("stage_local_file", { path }),
     readLocalFile: (path) => invoke("read_local_file", { path }),
     attachmentContent: (messageId, attachmentId) => invoke("attachment_content", { messageId, attachmentId }),
     saveAttachment: (messageId, attachmentId, destPath) => invoke("save_attachment", { messageId, attachmentId, destPath }),
@@ -360,6 +364,25 @@ window.corePageSize = null;
     showToast(L("Почтовый сервер не поддерживает безопасное удаление письма навсегда.",
       "The mail server does not support safe permanent deletion."));
   }).catch(console.error);
+  tauri.event?.listen("truemail-before-quit", async event => {
+    let saved = false;
+    try {
+      await window.flushComposerDraft?.();
+      saved = true;
+    } catch (error) {
+      showToast(error);
+    } finally {
+      await window.tm.quitDraftSaved(event.payload, saved);
+    }
+  }).catch(console.error);
+  tauri.event?.listen("truemail-draft-quit-error", () => {
+    showToast(L("Черновик не сохранился. Окно остаётся открытым.", "The draft could not be saved. The window stays open."));
+  }).catch(console.error);
+  tauri.event?.listen("truemail-send-settled", event => {
+    if (event.payload?.accepted) showToast(L("Сервер подтвердил отправку", "The server accepted the message"));
+    window.reloadQueueSections?.().catch(console.error);
+  }).catch(console.error);
+  tauri.event?.listen("truemail-cache-progress", event => window.refreshAccountCacheStatus?.(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-sync-state", event => window.handleSyncState?.(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-mail-refresh-finished", event => window.finishManualMailRefresh?.(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-aux-write-sync-warning", () => {
@@ -414,7 +437,7 @@ window.corePageSize = null;
       else reloadPending = true;
       return;
     }
-    window.renderCoreAccounts?.(accounts, allFolders, pages.flat(), null, null, [], ids, {folderIds, initial});
+    window.renderCoreAccounts?.(accounts, allFolders, pages.flat(), null, null, [], ids, {folderIds, initial, full: !ids.size});
     if (!initial) await window.refreshPinnedForView?.(true);
   }
   async function loadFirstMailPage(accounts) {
