@@ -397,7 +397,17 @@ window.corePageSize = null;
     window.coreUnifiedSettings = Object.fromEntries(unifiedSources.map(source=>[source.folder_id,source.included?'1':'0']));
     const messageGroups = await Promise.all(allFolders.map(folder => reloadFolderPages(folder.id, loadedDepths?.get(folder.id) || 0)));
     const [contacts, calendarData, smartFolders, pinned, overdueTasks] = await Promise.all([
-      window.tm.listContacts(), window.tm.listCalendarData(), window.tm.listSmartFolders(), window.tm.listPinnedMessages("unified").catch(error=>{showToast(error);return {messages:[],ordinary:[]};}), window.tm.overdueMessageTaskCount().catch(() => 0),
+      window.tm.listContacts(),
+      window.tm.listCalendarData(),
+      window.tm.listSmartFolders(),
+      window.tm.listPinnedMessages("unified").catch(error => {
+        // Ручное обновление заменяет старые строки. Без свежего списка
+        // закреплений нельзя решать, что письма были удалены.
+        if (refreshedAccounts.size) throw error;
+        showToast(error);
+        return { messages: [], ordinary: [] };
+      }),
+      window.tm.overdueMessageTaskCount().catch(() => 0),
     ]);
     const taskCount = document.getElementById("tasksOverdueCount");
     if (taskCount) taskCount.textContent = overdueTasks > 0 ? String(overdueTasks) : "";

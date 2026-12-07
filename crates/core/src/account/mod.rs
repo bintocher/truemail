@@ -3597,10 +3597,17 @@ impl AccountManager {
         folder_path: Option<&str>,
     ) -> Result<ConnectedAccountSync> {
         let semaphore = self.sync_registry.semaphore(account.id).await;
-        let _permit = semaphore
-            .acquire()
-            .await
-            .map_err(|_| crate::Error::Other("Не удалось начать проверку почты".into()))?;
+        let _permit =
+            tokio::time::timeout(std::time::Duration::from_secs(120), semaphore.acquire())
+                .await
+                .map_err(|_| {
+                    crate::Error::classified_backend(
+                        "mail-sync",
+                        ErrorKind::Timeout,
+                        "Предыдущая проверка почтового ящика ещё выполняется",
+                    )
+                })?
+                .map_err(|_| crate::Error::Other("Не удалось начать проверку почты".into()))?;
         self.sync_mail_account_inner(account, MailSyncMode::Manual { folder_path })
             .await
     }

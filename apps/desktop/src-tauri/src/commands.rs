@@ -4400,6 +4400,26 @@ async fn lock_storage_maintenance(state: &AppState) -> CmdResult<StorageMaintena
     })
 }
 
+struct MailRefreshReservation {
+    account_id: i64,
+    mail: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+    auxiliary: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+}
+
+impl Drop for MailRefreshReservation {
+    fn drop(&mut self) {
+        let account_id = self.account_id;
+        let mail = self.mail.clone();
+        let auxiliary = self.auxiliary.clone();
+        tokio::spawn(async move {
+            let mut mail = mail.lock().await;
+            let mut auxiliary = auxiliary.lock().await;
+            mail.remove(&account_id);
+            auxiliary.remove(&account_id);
+        });
+    }
+}
+
 #[tauri::command]
 pub async fn refresh_mail_account(
     state: State<'_, AppState>,
@@ -4431,42 +4451,47 @@ pub async fn refresh_mail_account(
             None,
         )
     })?;
-    let result = async {
-        let core = core(&state).await?;
-        let account = core
-            .db
-            .list_accounts()
-            .await?
-            .into_iter()
-            .find(|account| account.id == account_id && account.enabled)
-            .ok_or_else(|| api_error("Почтовый ящик недоступен"))?;
-        let folder = match folder_id {
-            Some(id) => Some(core.db.folder(id).await?),
-            None => None,
-        };
-        if folder.as_ref().is_some_and(|folder| folder.account_id != account_id) {
-            return Err(api_error("Папка не принадлежит этому почтовому ящику"));
-        }
-        let result = core
-            .accounts
-            .refresh_mail_account(&account, folder.as_ref().map(|folder| folder.remote_path.as_str()))
-            .await;
-        if result.is_ok() {
-            reset_mail_failures(&state.mail_failures, account_id).await;
-        }
-        if let Err(error) = core
-            .db
-            .record_mail_sync_outcome(account_id, &MailSyncOutcome::from_result(&result))
-            .await
-        {
-            tracing::warn!(account_id, %error, "не удалось сохранить результат ручной проверки почты");
-        }
-        Ok(result?.warnings)
+    let _reservation = MailRefreshReservation {
+        account_id,
+        mail: state.syncing.clone(),
+        auxiliary: state.syncing_aux.clone(),
+    };
+    let core = core(&state).await?;
+    let account = core
+        .db
+        .list_accounts()
+        .await?
+        .into_iter()
+        .find(|account| account.id == account_id && account.enabled)
+        .ok_or_else(|| api_error("Почтовый ящик недоступен"))?;
+    let folder = match folder_id {
+        Some(id) => Some(core.db.folder(id).await?),
+        None => None,
+    };
+    if folder
+        .as_ref()
+        .is_some_and(|folder| folder.account_id != account_id)
+    {
+        return Err(api_error("Папка не принадлежит этому почтовому ящику"));
     }
-    .await;
-    state.syncing_aux.lock().await.remove(&account_id);
-    state.syncing.lock().await.remove(&account_id);
-    result
+    let result = core
+        .accounts
+        .refresh_mail_account(
+            &account,
+            folder.as_ref().map(|folder| folder.remote_path.as_str()),
+        )
+        .await;
+    if result.is_ok() {
+        reset_mail_failures(&state.mail_failures, account_id).await;
+    }
+    if let Err(error) = core
+        .db
+        .record_mail_sync_outcome(account_id, &MailSyncOutcome::from_result(&result))
+        .await
+    {
+        tracing::warn!(account_id, %error, "не удалось сохранить результат ручной проверки почты");
+    }
+    Ok(result?.warnings)
 }
 
 #[tauri::command]

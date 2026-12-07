@@ -413,12 +413,12 @@ async function loadNextTagPage(){
   const tag=currentTagName;if(tag==null||loadingMoreMessages||tagHasMore.get(tag)===false)return;
   loadingMoreMessages=true;setListLoading(true,tag);
   try{
-    const cursor=tagCursor.get(tag)||null,epoch=tagPagingEpoch;
+    const cursor=tagCursor.get(tag)||null,epoch=tagPagingEpoch,refreshEpoch=mailPagingRefreshEpoch;
     const page=await window.tm?.listLabelMessagesPage(tag,cursor?.date??null,cursor?.id??null,messagePageSize())||[];
     // Пагинацию сбросили, пока шёл запрос, - страница уже не наша. Вливать её
     // нельзя: список писем за время ожидания успели заменить новым массивом, и
     // письма легли бы вторыми экземплярами.
-    if(epoch!==tagPagingEpoch)return;
+    if(epoch!==tagPagingEpoch||refreshEpoch!==mailPagingRefreshEpoch)return;
     const known=new Set(messages.map(message=>message.id));
     messages.push(...page.filter(message=>!known.has(message.id)));
     messages=trimMessages(messages,page.map(message=>message.id));

@@ -127,3 +127,36 @@ test('ручная проверка перечитывает уже загруж
   assert.equal(ui.query('.msg[data-message-id="20"]'), null);
   assert.equal(ui.query('.msg[data-message-id="19"] .subj').textContent, replacement.subject);
 });
+
+test('ошибка чтения закреплений сохраняет показанные письма до успешной проверки', async () => {
+  const {ui, button} = await openMail();
+  const pinned = {...draft, pinned_at: '2026-09-20T08:30:00Z'};
+  ui.bridge.answer('list_pinned_messages', {messages: [pinned], ordinary: []});
+  await ui.context.reloadCoreData();
+  openFolder(ui, 11);
+  assert.ok(ui.query('.msg[data-message-id="21"]'));
+
+  ui.bridge.answer('list_pinned_messages', () => { throw new Error('Проверочный отказ'); });
+  await button.onclick();
+  assert.ok(ui.query('.msg[data-message-id="21"]'));
+  assert.equal(button.disabled, false);
+
+  ui.bridge.answer('list_pinned_messages', {messages: [], ordinary: []});
+  await button.onclick();
+  assert.equal(ui.query('.msg[data-message-id="21"]'), null);
+});
+
+test('страница метки, запрошенная до обновления, не возвращает удалённое письмо', async () => {
+  const {ui, button} = await openMail();
+  const label = {id: 1, name: 'Проект', color: '#004488'};
+  ui.bridge.answer('list_labels', [label]);
+  await ui.context.reloadCoreData();
+  let release;
+  ui.bridge.answer('list_label_messages_page', () => new Promise(resolve => { release = resolve; }));
+  ui.query('#tagsNav .tag-row').onclick();
+  openFolder(ui, 11);
+  await button.onclick();
+  release([{...draft, labels: [label.name]}]);
+  await ui.clock.drain();
+  assert.equal(ui.evaluate('messages.some(message => message.id === 21)'), false);
+});

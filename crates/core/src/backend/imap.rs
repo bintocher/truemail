@@ -1640,12 +1640,11 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
         && let Some(cursor) = cursor
         && let Some(last_uid) = cursor.last_uid
     {
-        let new_message_limit = if force_snapshot { usize::MAX } else { limit };
         let mut selected = uids
             .iter()
             .copied()
             .filter(|uid| *uid > last_uid)
-            .take(new_message_limit)
+            .take(limit)
             .collect::<Vec<_>>();
         if retention_days.is_some()
             && let Some(first_uid) = cursor.first_uid
