@@ -263,6 +263,11 @@
   .filter-active-row{font-size:13px;padding:2px 0;overflow-wrap:anywhere}
   .filter-text{padding:2px 2px 6px;border-bottom:1px solid var(--border);margin-bottom:4px}.filter-text input{width:100%;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);border-radius:7px;padding:7px 9px;font:inherit;font-size:13px;outline:none}.filter-text input:focus{border-color:var(--accent)}
   .listhead .row1{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+  .mail-list-heading{display:flex;align-items:center;gap:4px;min-width:0;}
+  #refreshFolderBtn{flex:none;}
+  #refreshFolderBtn:disabled{opacity:.55;cursor:default;}
+  #refreshFolderBtn[aria-busy="true"] i{display:flex;animation:tm-spin 1s linear infinite;}
+  @media (prefers-reduced-motion:reduce){#refreshFolderBtn[aria-busy="true"] i{animation:none;}}
   .listhead h2{margin:0;font-size:15px;letter-spacing:-.01em;} .listhead .sub{font-size:12px;color:var(--text-3);font-weight:400;margin-left:6px;}
   .search{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:6px 9px;color:var(--text-3);cursor:text;}
   button.search{width:100%;font:inherit;text-align:left;cursor:pointer}.search-placeholder{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

@@ -1658,6 +1658,7 @@ impl Db {
                             highestmodseq: highestmodseq
                                 .and_then(|value| u64::try_from(value).ok()),
                             sync_token,
+                            force_imap_snapshot: false,
                         },
                     )
                 },

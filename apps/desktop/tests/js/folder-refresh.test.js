@@ -1,0 +1,129 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {ALL_UI_MODULES, createUiWindow} = require('./ui-window.js');
+
+const accounts = [
+  {id: 1, email: 'first@example.test', enabled: true},
+  {id: 2, email: 'second@example.test', enabled: true},
+  {id: 3, email: 'disabled@example.test', enabled: false},
+];
+const folder = (id, account_id, display_name, role = null, parent_id = null) => ({
+  id, account_id, display_name, remote_path: String(id), role, parent_id,
+  unread_count: 0, total_count: 0,
+});
+const draft = {
+  id: 21, folder_id: 11, account_id: 1, subject: 'Черновик с сервера',
+  date: '2026-09-20T08:00:00Z', flags: {seen: false, draft: true}, labels: [],
+};
+const openFolder = (ui, id) => ui.query(`.folder-row[data-folder-id="${id}"]`).onclick();
+
+async function openMail() {
+  const savedFolders = [folder(11, 1, 'Drafts', 'drafts'), folder(12, 1, 'Project', null, 11),
+    folder(13, 2, 'Inbox', 'inbox'), folder(14, 3, 'Archive', 'archive')];
+  const pages = new Map();
+  const ui = createUiWindow({
+    modules: [...ALL_UI_MODULES, './bridge.js'],
+    answers: {
+      bootstrap_status: {ready: true},
+      all_settings: {onboarding_completed: 'true'},
+      list_accounts: accounts,
+      list_folders: ({accountId}) => savedFolders.filter(folder => folder.account_id === accountId),
+      list_messages_page: ({folderId}) => pages.get(folderId) || [],
+      list_calendar_data: {calendars: [], events: []},
+      list_pinned_messages: {messages: [], ordinary: []},
+    },
+  });
+  await ui.clock.drain();
+  await ui.context.reloadCoreData();
+  return {ui, savedFolders, pages, button: ui.byId('refreshFolderBtn')};
+}
+
+test('кнопка ждёт почтовый сервер, затем обновляет список и счётчики папок', async () => {
+  const {ui, savedFolders, pages, button} = await openMail();
+  openFolder(ui, 11);
+  let release;
+  ui.bridge.answer('refresh_mail_account', () => new Promise(resolve => { release = resolve; }));
+  const refresh = button.onclick();
+  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  await button.onclick();
+  assert.deepEqual(
+    ui.callsOf('refresh_mail_account').map(({args: [{accountId, folderId}]}) => [accountId, folderId]),
+    [[1, 11]],
+  );
+  assert.equal(ui.byId('mailAccountCount').textContent, '0 писем');
+
+  savedFolders[0] = {...savedFolders[0], unread_count: 1, total_count: 1};
+  savedFolders[1] = {...savedFolders[1], unread_count: 2, total_count: 2};
+  pages.set(11, [draft]);
+  release([]);
+  await refresh;
+  assert.equal(ui.query('.listhead h2').textContent, 'Черновики');
+  assert.equal(ui.byId('mailAccountCount').textContent, '1 письмо');
+  assert.equal(ui.query('[data-folder-id="11"] .count').textContent, '1');
+  assert.equal(ui.query('[data-folder-id="12"] .count').textContent, '2');
+  assert.equal(ui.query('.msg[data-message-id="21"] .subj').textContent, draft.subject);
+  assert.equal(button.disabled, false);
+
+  ui.bridge.answer('refresh_mail_account', () => {
+    savedFolders[0] = {...savedFolders[0], unread_count: 0, total_count: 0};
+    pages.delete(11);
+    return [];
+  });
+  await button.onclick();
+  assert.equal(ui.byId('mailAccountCount').textContent, '0 писем');
+  assert.equal(ui.query('[data-folder-id="11"] .count'), null);
+  assert.equal(ui.query('.msg[data-message-id="21"]'), null);
+});
+
+test('подпапка обновляет свой ящик, а умная папка проверяет все включённые ящики', async () => {
+  const {ui, button} = await openMail();
+  ui.bridge.answer('refresh_mail_account', ({accountId}) => {
+    if (accountId === 2) throw {kind: 'network_unavailable', message: 'Сервер недоступен'};
+    return [];
+  });
+  openFolder(ui, 12);
+  assert.equal(button.disabled, false);
+  const refreshing = button.onclick();
+  openFolder(ui, 13);
+  await refreshing;
+  assert.equal(ui.query('.listhead h2').textContent, 'Входящие');
+  assert.equal(ui.callsOf('refresh_mail_account')[0].args[0].folderId, 12);
+  await ui.evaluate('filterSmart(0)');
+  await button.onclick();
+  assert.deepEqual(
+    ui.callsOf('refresh_mail_account').map(({args: [{accountId, folderId}]}) => [accountId, folderId]),
+    [[1, 12], [1, null], [2, null]],
+  );
+  assert.ok(ui.query('#activityPanel .activity-entry-text'));
+  assert.equal(button.disabled, false);
+  assert.equal(button.getAttribute('aria-busy'), 'false');
+  openFolder(ui, 14);
+  assert.equal(button.disabled, true);
+});
+
+test('ручная проверка перечитывает уже загруженные страницы папки', async () => {
+  const {ui, button} = await openMail();
+  const deleted = {...draft, id: 20, subject: 'Удалённый черновик', date: '2026-09-19T08:00:00Z'};
+  const replacement = {...deleted, id: 19, subject: 'Черновик со следующей страницы'};
+  let older = deleted;
+  ui.context.corePageSize = 1;
+  ui.bridge.answer('list_messages_page', ({folderId, beforeId}) => {
+    if (folderId !== 11) return [];
+    if (!beforeId) return [draft];
+    return beforeId === draft.id ? [older] : [];
+  });
+  await ui.context.reloadCoreData();
+  openFolder(ui, 11);
+  await ui.evaluate('loadNextMessagePage()');
+  assert.equal(ui.query('.msg[data-message-id="20"] .subj').textContent, deleted.subject);
+
+  ui.bridge.answer('refresh_mail_account', () => {
+    older = replacement;
+    return [];
+  });
+  await button.onclick();
+  assert.equal(ui.query('.msg[data-message-id="20"]'), null);
+  assert.equal(ui.query('.msg[data-message-id="19"] .subj').textContent, replacement.subject);
+});
