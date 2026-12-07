@@ -4325,8 +4325,33 @@ impl Db {
     }
 
     pub async fn get_message(&self, message_id: i64) -> Result<MessageFull> {
-        use base64::Engine as _;
-        use mail_parser::{MessageParser, MimeHeaders, PartType};
+        self.read_message(message_id, true).await
+    }
+
+    /// Отдаёт локальное письмо независимо от очереди записи производного кеша.
+    pub async fn get_message_for_display(&self, message_id: i64) -> Result<MessageFull> {
+        self.read_message(message_id, false).await
+    }
+
+    async fn message_parse_task<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self
+            .message_parse_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| crate::Error::Other(error.to_string()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|error| crate::Error::Other(error.to_string()))?
+    }
+
+    async fn read_message(&self, message_id: i64, cache_inline: bool) -> Result<MessageFull> {
         let meta = self
             .list_messages_by_ids(&[message_id])
             .await?
@@ -4372,7 +4397,10 @@ impl Db {
                 // Older cache rows are parsed again when the original is available.
                 if !raw_available || attachments.iter().all(|part| part.embedded.is_some()) {
                     let bcc = if is_draft && raw_available {
-                        self.draft_bcc(raw_ref.as_deref()).await?
+                        let blobs = self.blobs.clone();
+                        let reference = reference.to_owned();
+                        self.message_parse_task(move || Self::draft_bcc(&blobs, &reference))
+                            .await?
                     } else {
                         Vec::new()
                     };
@@ -4399,18 +4427,85 @@ impl Db {
                 }
             }
         }
-        let raw = match raw_ref
-            .as_deref()
-            .filter(|_| raw_available)
-            .map(|reference| self.blobs.get(reference))
-        {
-            Some(Ok(raw)) => Some(raw),
-            Some(Err(crate::Error::Io(error))) if error.kind() == std::io::ErrorKind::NotFound => {
-                None
+        let blobs = self.blobs.clone();
+        let parse_ref = raw_ref.clone();
+        let (full, raw_was_read) = self
+            .message_parse_task(move || {
+                Self::parse_message(
+                    Self::read_message_blob(&blobs, parse_ref.as_deref())?,
+                    meta,
+                    body_fetched,
+                    is_draft,
+                )
+            })
+            .await?;
+        if let Some(reference) = raw_ref.filter(|_| raw_was_read) {
+            if cache_inline {
+                let mut writer = self.write_pool.acquire().await?;
+                Self::cache_message(&mut writer, message_id, &reference, &full).await?;
+            } else if let Some(mut writer) = self.write_pool.try_acquire() {
+                let cacheable_bytes = full.body_html.as_ref().map_or(0, String::len)
+                    + full.body_text.as_ref().map_or(0, String::len);
+                // Производный кеш не копит крупные тела в памяти и уступает
+                // писателя ожидающим операциям. Исходник всё равно сохранён.
+                if cacheable_bytes <= 2 * 1024 * 1024 {
+                    let cached = full.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            Self::cache_message(&mut writer, message_id, &reference, &cached).await
+                        {
+                            tracing::debug!(message_id, %error, "результат разбора не сохранён");
+                        }
+                    });
+                }
             }
-            Some(Err(error)) => return Err(error),
-            None => None,
-        };
+        }
+        Ok(full)
+    }
+
+    async fn cache_message(
+        writer: &mut sqlx::SqliteConnection,
+        message_id: i64,
+        reference: &str,
+        full: &MessageFull,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO message_content_cache(
+                message_id, raw_blob_ref, body_html, body_text, attachments_json,
+                has_remote_content, is_newsletter, unsubscribe_json, has_text_part, parsed_at
+             ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')
+               WHERE EXISTS(SELECT 1 FROM messages WHERE id=? AND raw_blob_ref=?)
+             ON CONFLICT(message_id) DO UPDATE SET
+                raw_blob_ref=excluded.raw_blob_ref, body_html=excluded.body_html,
+                body_text=excluded.body_text, attachments_json=excluded.attachments_json,
+                has_remote_content=excluded.has_remote_content, is_newsletter=excluded.is_newsletter,
+                has_text_part=excluded.has_text_part,
+                unsubscribe_json=excluded.unsubscribe_json, parsed_at=datetime('now')",
+        )
+        .bind(message_id)
+        .bind(reference)
+        .bind(&full.body_html)
+        .bind(&full.body_text)
+        .bind(serde_json::to_string(&full.attachments)?)
+        .bind(full.has_remote_content as i64)
+        .bind(full.is_newsletter as i64)
+        .bind(full.unsubscribe.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(full.has_text_part as i64)
+        .bind(message_id)
+        .bind(reference)
+        .execute(writer)
+        .await?;
+        Ok(())
+    }
+
+    fn parse_message(
+        raw: Option<Vec<u8>>,
+        meta: MessageMeta,
+        body_fetched: i64,
+        is_draft: bool,
+    ) -> Result<(MessageFull, bool)> {
+        use base64::Engine as _;
+        use mail_parser::{MessageParser, MimeHeaders, PartType};
         let normalized = raw.as_deref().map(encoded_words::join_split_encoded_words);
         let parsed = normalized
             .as_deref()
@@ -4522,64 +4617,48 @@ impl Db {
         let has_remote_content = body_html
             .as_deref()
             .is_some_and(|html| html.contains("http://") || html.contains("https://"));
-        if let Some(reference) = raw_ref.as_deref().filter(|_| raw.is_some()) {
-            sqlx::query(
-                "INSERT INTO message_content_cache(
-                    message_id, raw_blob_ref, body_html, body_text, attachments_json,
-                    has_remote_content, is_newsletter, unsubscribe_json, has_text_part, parsed_at
-                 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                 ON CONFLICT(message_id) DO UPDATE SET
-                    raw_blob_ref=excluded.raw_blob_ref, body_html=excluded.body_html,
-                    body_text=excluded.body_text, attachments_json=excluded.attachments_json,
-                    has_remote_content=excluded.has_remote_content,
-                    is_newsletter=excluded.is_newsletter,
-                    has_text_part=excluded.has_text_part,
-                    unsubscribe_json=excluded.unsubscribe_json, parsed_at=datetime('now')",
-            )
-            .bind(message_id)
-            .bind(reference)
-            .bind(&body_html)
-            .bind(&body_text)
-            .bind(serde_json::to_string(&attachments)?)
-            .bind(has_remote_content as i64)
-            .bind(is_newsletter as i64)
-            .bind(
-                unsubscribe
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-            )
-            .bind(has_text_part as i64)
-            .execute(&self.write_pool)
-            .await?;
-        }
         let bcc = if is_draft {
             parsed_address_list(parsed.iter().flat_map(|message| message.all_bcc()))
         } else {
             Vec::new()
         };
-        Ok(MessageFull {
-            meta,
-            has_remote_content,
-            body_html,
-            body_text,
-            attachments,
-            bcc,
-            body_fetched: body_fetched != 0 && raw.is_some(),
-            has_text_part,
-            is_newsletter,
-            unsubscribe,
-        })
+        Ok((
+            MessageFull {
+                meta,
+                has_remote_content,
+                body_html,
+                body_text,
+                attachments,
+                bcc,
+                body_fetched: body_fetched != 0 && raw.is_some(),
+                has_text_part,
+                is_newsletter,
+                unsubscribe,
+            },
+            raw.is_some(),
+        ))
+    }
+
+    fn read_message_blob(
+        blobs: &super::blobs::BlobStore,
+        reference: Option<&str>,
+    ) -> Result<Option<Vec<u8>>> {
+        match reference.map(|reference| blobs.get(reference)) {
+            Some(Ok(raw)) => Ok(Some(raw)),
+            Some(Err(crate::Error::Io(error))) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
     }
 
     /// The hidden copy of a draft is not cached with the parsed letter, so a
     /// cached draft reads it from the stored letter again. Only the headers
     /// of the letter are parsed for it.
-    async fn draft_bcc(&self, raw_ref: Option<&str>) -> Result<Vec<Addr>> {
+    fn draft_bcc(blobs: &super::blobs::BlobStore, reference: &str) -> Result<Vec<Addr>> {
         use mail_parser::MessageParser;
-        let raw = raw_ref
-            .map(|reference| self.blobs.get(reference))
-            .transpose()?;
+        let raw = Self::read_message_blob(blobs, Some(reference))?;
         let normalized = raw.as_deref().map(encoded_words::join_split_encoded_words);
         let parsed = normalized
             .as_deref()

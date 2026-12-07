@@ -98,6 +98,49 @@ async fn cache_window_uses_received_date_and_preserves_sent_mail() {
 }
 
 #[tokio::test]
+async fn local_message_display_does_not_wait_for_the_writer() {
+    let db = open_test_db("display-with-writer").await;
+    let account = seed_account(&db, "display@example.test").await;
+    seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    db.save_discovered_messages(
+        account,
+        &[DiscoveredMessage {
+            received_at_ms: None,
+            folder_path: "INBOX".into(),
+            uid: 7,
+            uidvalidity: None,
+            remote_id: None,
+            size: None,
+            seen: true,
+            flagged: false,
+            answered: false,
+            draft: false,
+            raw: b"Subject: Local letter\r\n\r\nText already on disk".to_vec(),
+            body_fetched: true,
+            has_attachments: None,
+        }],
+        false,
+    )
+    .await
+    .unwrap();
+    let id = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let writer = db.begin_write().await.unwrap();
+    let displayed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        db.get_message_for_display(id),
+    )
+    .await
+    .expect("письмо должно читаться при занятом писателе")
+    .unwrap();
+    assert_eq!(displayed.body_text.as_deref(), Some("Text already on disk"));
+    writer.commit().await.unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
 async fn remote_ids_with_the_same_uid_keep_separate_cached_bodies() {
     let db = open_test_db("remote-id-collision").await;
     let account = seed_account(&db, "ids@example.test").await;

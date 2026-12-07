@@ -183,6 +183,7 @@ macro_rules! desktop_invoke_handler {
     ($($extra:path),* $(,)?) => {
         tauri::generate_handler![
             commands::get_message,
+            commands::get_local_message,
             commands::message_action,
             commands::move_messages_to_folder,
             commands::undo_message_action,
@@ -775,6 +776,11 @@ mod command_contract_tests {
                 json!({"messageId":7}),
                 "Хранилище ещё не создано. Завершите первоначальную настройку.",
             ),
+            (
+                "get_local_message",
+                json!({"messageId":7}),
+                "Хранилище ещё не создано. Завершите первоначальную настройку.",
+            ),
         ] {
             let error = get_ipc_response(
                 &webview,
@@ -807,6 +813,7 @@ mod command_contract_tests {
         const BRIDGE: &str = include_str!("../../ui/bridge.js");
         for command in [
             "get_message",
+            "get_local_message",
             "send_message",
             "create_event",
             "update_event",

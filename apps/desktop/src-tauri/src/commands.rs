@@ -2446,10 +2446,26 @@ pub async fn fetch_older_messages(
 pub async fn get_message(state: State<'_, AppState>, message_id: i64) -> CmdResult<MessageFull> {
     let core = core(&state).await?;
     // Если письмо вне кэша (raw вычищен по глубине хранения) - докачиваем с сервера.
-    if let Err(error) = core.accounts.ensure_message_raw(message_id).await {
-        tracing::warn!(message_id, %error, "докачка письма с сервера не удалась");
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        core.accounts.ensure_message_raw(message_id),
+    )
+    .await
+    {
+        Ok(Err(error)) => tracing::warn!(message_id, %error, "докачка письма с сервера не удалась"),
+        Err(_) => tracing::warn!(message_id, "истёк срок ожидания содержимого письма"),
+        Ok(Ok(())) => {}
     }
-    Ok(core.db.get_message(message_id).await?)
+    Ok(core.db.get_message_for_display(message_id).await?)
+}
+
+#[tauri::command]
+pub async fn get_local_message(
+    state: State<'_, AppState>,
+    message_id: i64,
+) -> CmdResult<MessageFull> {
+    let core = core(&state).await?;
+    Ok(core.db.get_message_for_display(message_id).await?)
 }
 
 /// Сырой MIME-исходник письма - для окна "Исходный текст".

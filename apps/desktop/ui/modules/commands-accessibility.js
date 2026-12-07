@@ -37,7 +37,9 @@ window.openMessageById=async function(id){
   let message=messages.find(item=>item.id===id);
   if(!message){
     // В messages лежит лишь по странице писем на папку - недостающее письмо берём с бэкенда.
-    try{const full=await window.tm?.getMessage(id);if(full?.meta)message={...full.meta};}catch(error){console.error('openMessageById',error);}
+    try{
+      const full=(await window.tm?.getLocalMessage?.(id))??await window.tm?.getMessage?.(id);if(full?.meta)message={...full.meta};
+    }catch(error){console.error('openMessageById',error);}
     if(!message){showToast(L('Письмо не найдено','Message not found'));return;}
     messages=[...messages,message];
   }

@@ -292,7 +292,25 @@ function filterTag(tag){window.setListLoading?.(false);tasksSectionOpen=false;cl
    тем дольше, чем больше дел. Строки дел помечены признаком источника и в
    списки папок, меток и умных папок не подмешиваются (S-050, S-051). */
 let tasksSectionOpen=false;
-async function openTasksSection(){window.setListLoading?.(true);clearMessageSelection();goMail();document.querySelectorAll('.navitem').forEach(item=>item.classList.remove('active'));document.getElementById('tasksNav')?.classList.add('active');currentTagName=null;currentFolderId=null;currentSmartIndex=null;tasksSectionOpen=true;try{let cursor=null,items=[],first=true;do{const page=await window.tm.listMessageTasks(100,cursor);items=items.concat(page.items);cursor=page.next_cursor;renderTaskSectionRows(items,first);first=false;}while(cursor&&tasksSectionOpen);}catch(error){showToast(error);}finally{window.setListLoading?.(false);}}
+let tasksViewGeneration=0;
+async function openTasksSection(){
+  const generation=++tasksViewGeneration;
+  const current=()=>tasksSectionOpen&&generation===tasksViewGeneration;
+  window.setListLoading?.(true);clearMessageSelection();goMail();
+  document.querySelectorAll('.navitem').forEach(item=>item.classList.remove('active'));
+  document.getElementById('tasksNav')?.classList.add('active');
+  currentTagName=null;currentFolderId=null;currentSmartIndex=null;tasksSectionOpen=true;
+  try{
+    let cursor=null,items=[],first=true;
+    do{
+      const page=await window.tm.listMessageTasks(100,cursor);
+      if(!current())return;
+      items=items.concat(page.items);cursor=page.next_cursor;
+      renderTaskSectionRows(items,first);first=false;
+    }while(cursor&&current());
+  }catch(error){if(current())showToast(error);}
+  finally{if(current())window.setListLoading?.(false);}
+}
 function renderTaskSectionRows(source,resetScroll){const items=flagDueDatesModel.sortTasks(flagDueDatesModel.visibleTasks(source)),rows=[],plain=[];let group=null;items.forEach(item=>{const nextGroup=flagDueDatesModel.taskGroup(item);if(nextGroup!==group){group=nextGroup;rows.push({kind:'task_separator',label:flagDueDatesModel.groupLabel(group,wizardLocale)});}const message={id:item.task.message_id,account_id:item.account_id,folder_id:item.folder_id,thread_id:null,uid:0,message_id:null,from:{name:item.sender_name,email:item.sender_address||''},to:[],cc:[],subject:item.subject||L('Без темы','No subject'),preview:flagDueDatesModel.taskRowText(item,wizardLocale),date:item.message_date,size:null,flags:{seen:true,flagged:item.task.state==='active'},has_attachments:false,auth:{},labels:[],pinned_at:null,task_due_at:item.task.due_at,task_state:item.task.state,snoozed_until:item.snoozed_until,_taskSource:true};rows.push(message);plain.push(message);});const known=new Set(messages.map(item=>item.id));messages=messages.concat(plain.filter(item=>!known.has(item.id)));renderMessageList(rows,L('Дела','Tasks'),resetScroll);}
 window.refreshTasksSection=()=>{if(tasksSectionOpen)openTasksSection();return tasksSectionOpen;};
 window.leaveTasksSection=()=>{tasksSectionOpen=false;};
@@ -349,7 +367,6 @@ function mailWebUrl(value){
 
 async function renderHtmlMessage(container,html,sender,stillCurrent){
   const normalizedSender=String(sender||'').trim().toLocaleLowerCase();
-  const allowRemote=Boolean(normalizedSender)&&await window.tm?.imageSenderTrusted(normalizedSender).catch(()=>false);
   if(stillCurrent&&!stillCurrent())return;
   const root=parseInert(html);
   let blocked=false;
@@ -401,7 +418,8 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
         if(mailRasterData.test(src))node.setAttribute('src',src);
         else {
           const address=mailWebUrl(src)||mailWebUrl(srcset.trim().split(/\s+|,/)[0]);
-          if(address&&allowRemote&&window.tm?.fetchMailImage&&external.length<12){
+          if(address&&normalizedSender&&window.tm?.fetchMailImage&&external.length<12){
+            blocked=true;
             node.dataset.mailImage=String(external.length);
             external.push(address.toString());
           }else if(src||srcset){
@@ -409,7 +427,7 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
             if(!node.getAttribute('alt'))node.setAttribute('alt',L('Внешнее изображение заблокировано','Remote image blocked'));
           }
         }
-        if(srcset&&!allowRemote)blocked=true;
+        if(srcset)blocked=true;
       }
       sanitize(node);
     }
@@ -417,8 +435,9 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
   sanitize(root);
   if(stillCurrent&&!stillCurrent())return;
   container.classList.add('html');
-  if(blocked&&!allowRemote&&normalizedSender){
-    const notice=document.createElement('div');notice.className='blocked';
+  let notice=null;
+  if(blocked&&normalizedSender){
+    notice=document.createElement('div');notice.className='blocked';
     const text=document.createElement('span');text.textContent=L('Внешние изображения заблокированы для защиты от отслеживания.','Remote images are blocked to prevent tracking.');
     const button=document.createElement('button');button.type='button';button.textContent=L('Показывать изображения этого отправителя','Always show images from this sender');
     button.onclick=async()=>{
@@ -437,12 +456,15 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
   frame.setAttribute('sandbox','allow-same-origin allow-popups');
   const styles='<style>html,body{margin:0;padding:0;max-width:100%;overflow-wrap:anywhere;color:#17181c;font:14px/1.55 Arial,sans-serif}*{box-sizing:border-box}img,table{max-width:100%}img{height:auto}a{color:#4b52c0}pre{white-space:pre-wrap}</style>';
   frame.srcdoc=`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">${styles}</head><body>${inertHtml(root)}</body></html>`;
-  frame.onload=()=>{
+  frame.onload=async()=>{
     try{
       const doc=frame.contentDocument;
       const resize=()=>{frame.style.height=`${Math.max(120,doc.documentElement.scrollHeight+8)}px`;};
       resize();bindFrameNavigationKeys(doc);bindExternalLinks(doc);
-      if(stillCurrent&&!stillCurrent())return;
+      if(!external.length||(stillCurrent&&!stillCurrent()))return;
+      const trusted=await window.tm?.imageSenderTrusted?.(normalizedSender).catch(()=>false);
+      if(!trusted||!frame.isConnected||(stillCurrent&&!stillCurrent()))return;
+      notice?.remove();
       for(const node of doc.querySelectorAll('img[data-mail-image]')){
         const url=external[Number(node.dataset.mailImage)];
         node.removeAttribute('data-mail-image');
@@ -825,6 +847,23 @@ function dropLabelFromCache(messageId,name){
   if(activeFullMessage?.meta?.id===messageId&&activeFullMessage.meta.labels)activeFullMessage.meta.labels=activeFullMessage.meta.labels.filter(label=>label!==name);
   renderMessageWindow(true);
 }
+function buildMessageHeader(meta,message){
+    const head=document.createElement('header');head.innerHTML=`<div class="mail-fromline">${L('От:','From:')} <b class="mail-from"></b> <span class="mail-address"></span></div>`;
+    const fromName=meta.from?.name||'',fromEmail=meta.from?.email||'';
+    head.querySelector('.mail-from').textContent=fromName||fromEmail;
+    head.querySelector('.mail-address').textContent=fromName&&fromEmail?`(${fromEmail})`:'';
+    // "Кому" и "Копия" строит одна функция: <=2 адресов - показываем всех без
+    // кнопки; 3+ - первые двое и "+N", раскрытие даёт полный список и кнопку
+    // "Свернуть". Состояния строк независимы.
+    const toLine=buildAddressLine('mail-toline',L('Кому: ','To: '),meta.to);if(toLine)head.appendChild(toLine);
+    const ccLine=buildAddressLine('mail-ccline',L('Копия: ','Cc: '),meta.cc);if(ccLine)head.appendChild(ccLine);
+    // Ящик, в который пришло письмо (message-mailbox-owner.md, S-001, S-003).
+    // Это не заголовок письма: у копии, забранной другим ящиком по POP3,
+    // строка "Кому" остаётся исходной, и без этой строки два ящика неразличимы.
+    const mailboxLine=buildMailboxLine(meta.account_id);if(mailboxLine)head.appendChild(mailboxLine);
+    const labelLine=buildLabelLine(meta,message);if(labelLine)head.appendChild(labelLine);
+    return head;
+}
 async function showMessage(message){
   const generation=++messageViewGeneration;
   // Отброшенный ответ пишем в журнал интерфейса: без записи разбирать жалобы
@@ -832,11 +871,15 @@ async function showMessage(message){
   // несколько, а событие одно.
   let discarded=false;
   const stillCurrent=()=>{const current=messageView.isCurrentView(generation,messageViewGeneration);if(!current&&!discarded){discarded=true;window.tm?.uiLog?.(`показ письма ${message.id} отброшен: поколение ${generation} против ${messageViewGeneration}`);}return current;};
-  activeMessage=message;
+  activeMessage=message;activeFullMessage=null;
   window.rememberShownLetter?.(message);
   window.refreshToolbarForMessage?.();
   document.getElementById('tSubject').textContent=message.subject||'';const body=document.getElementById('tbody');
-  body.innerHTML=`<div class="mail-loading">${L('Загрузка письма…','Loading message…')}</div>`;
+  const previewArticle=document.createElement('article');previewArticle.className='mail-content';
+  previewArticle.appendChild(buildMessageHeader(message,message));
+  const previewBody=document.createElement('div');previewBody.className='mail-body';
+  const preview=document.createElement('div');preview.className='mail-plain-text';preview.textContent=message.preview||'';
+  previewBody.appendChild(preview);previewArticle.appendChild(previewBody);body.replaceChildren(previewArticle);
   // Признак активной строки и остановка Tab идут вместе: сюда приходят и клик,
   // и навигация клавишами, а окно списка при этом не перестраивается (S-005).
   const rows=[...document.querySelectorAll('.msg[data-message-id]')];rows.forEach(row=>{const active=+row.dataset.messageId===message.id;row.classList.toggle('active',active);row.setAttribute('aria-selected',String(active));row.tabIndex=active?0:-1;});
@@ -844,12 +887,9 @@ async function showMessage(message){
   // прокручен в другое место) - тогда остановка Tab достаётся первой строке,
   // иначе список выпал бы из обхода целиком.
   if(rows.length&&!rows.some(row=>row.tabIndex===0))rows[0].tabIndex=0;
-  try{
-    const full=await window.tm?.getMessage(message.id);
-    // Пока ядро отвечало, пользователь мог выбрать другое письмо: ни тела, ни
-    // шапки, ни activeFullMessage от устаревшего запроса на экране быть не должно.
+  const paint=async(full,downloading=false)=>{
     if(!stillCurrent())return;
-    activeFullMessage=full;body.innerHTML='';const article=document.createElement('article');article.className='mail-content';
+    activeFullMessage=full;const article=document.createElement('article');article.className='mail-content';
     if(draftMessageModel.isDraftMessage(full?.meta,coreFolders)&&window.tm?.draftAlreadySubmitted){
       const submissionRevision=window.draftSubmissionRevisions?.get(message.id);
       Promise.resolve(window.tm.draftAlreadySubmitted(message.id)).then(submitted=>{
@@ -858,31 +898,18 @@ async function showMessage(message){
         if(submitted===false){window.sentDrafts?.delete(message.id);window.refreshToolbarForMessage?.();}
       }).catch(console.error);
     }
-    const head=document.createElement('header');head.innerHTML=`<div class="mail-fromline">${L('От:','From:')} <b class="mail-from"></b> <span class="mail-address"></span></div>`;
-    const fromName=full.meta.from?.name||'',fromEmail=full.meta.from?.email||'';
-    head.querySelector('.mail-from').textContent=fromName||fromEmail;
-    head.querySelector('.mail-address').textContent=fromName&&fromEmail?`(${fromEmail})`:'';
-    // "Кому" и "Копия" строит одна функция: <=2 адресов - показываем всех без
-    // кнопки; 3+ - первые двое и "+N", раскрытие даёт полный список и кнопку
-    // "Свернуть". Состояния строк независимы.
-    const toLine=buildAddressLine('mail-toline',L('Кому: ','To: '),full.meta.to);if(toLine)head.appendChild(toLine);
-    const ccLine=buildAddressLine('mail-ccline',L('Копия: ','Cc: '),full.meta.cc);if(ccLine)head.appendChild(ccLine);
-    // Ящик, в который пришло письмо (message-mailbox-owner.md, S-001, S-003).
-    // Это не заголовок письма: у копии, забранной другим ящиком по POP3,
-    // строка "Кому" остаётся исходной, и без этой строки два ящика неразличимы.
-    const mailboxLine=buildMailboxLine(full.meta.account_id);if(mailboxLine)head.appendChild(mailboxLine);
-    const labelLine=buildLabelLine(full.meta,message);if(labelLine)head.appendChild(labelLine);
+    const head=buildMessageHeader(full.meta,message);
     const content=document.createElement('div');content.className='mail-body';
     if(full.body_fetched===false){
       const notice=document.createElement('p');notice.className='mail-body-notice';notice.setAttribute('role','status');
       const hasSavedBody=Boolean(full.body_html||full.body_text);
-      notice.textContent=hasSavedBody
+      notice.textContent=downloading?L('Полное письмо скачивается…','Downloading the full message…'):hasSavedBody
         ? L('Показан сохранённый текст. Скачайте письмо, чтобы получить полное содержимое.','Saved text is shown. Download the message to retrieve the full contents.')
         : L('Содержимое письма не загружено. Проверьте подключение к почте и повторите попытку.','The message body is unavailable. Check your mail connection and try again.');
       const retry=document.createElement('button');retry.type='button';retry.className='btn sm';
       retry.textContent=L('Скачать письмо','Download message');
       retry.onclick=()=>{if(stillCurrent())showMessage(message);};
-      content.append(notice,retry);
+      content.appendChild(notice);if(!downloading)content.appendChild(retry);
       if(!full.body_html&&!full.body_text&&full.meta.preview){
         const preview=document.createElement('p');preview.className='mail-body-preview';
         preview.textContent=full.meta.preview;
@@ -900,15 +927,32 @@ async function showMessage(message){
     // это время выбор мог смениться - к панели и к отметке прочтения переходим
     // только для актуального письма (S-002, S-003).
     if(!stillCurrent())return;
-    article.append(head);if(full.attachments?.length){article.appendChild(buildAttachmentBar(full,message.id));}article.appendChild(content);body.appendChild(article);if(!message.flags?.seen){
+    article.append(head);if(full.attachments?.length){article.appendChild(buildAttachmentBar(full,message.id));}article.appendChild(content);body.replaceChildren(article);if(!message.flags?.seen&&!stickyReadIds.has(message.id)){
       // Признак и счётчики проставляет markMessagesSeen - вызываем её до того,
       // как трогать flags.seen, иначе она сочтёт письмо уже прочитанным и
       // дельта счётчика потеряется.
       stickyReadIds.add(message.id);document.querySelector(`.msg[data-message-id="${message.id}"]`)?.classList.remove('unread');
       window.markMessagesSeen?.(message,true).catch(console.error);
     }
-  // Ошибка устаревшего запроса на экран не идёт: там уже актуальное письмо (S-004).
-  }catch(error){if(!stillCurrent())return;body.innerHTML='';const err=document.createElement('div');err.className='mail-error';err.textContent=window.errorPresentation.presentError(error,{locale:wizardLocale,translations:wizardText}).text;body.appendChild(err);}
+  };
+  try{
+    const local=await window.tm?.getLocalMessage?.(message.id);
+    if(!stillCurrent())return;
+    if(local?.meta){
+      const downloading=local.body_fetched===false;
+      await paint(local,downloading);
+      if(!downloading||!stillCurrent())return;
+    }
+    const full=await window.tm?.getMessage(message.id);
+    if(stillCurrent()&&full?.meta)await paint(full);
+  }catch(error){
+    if(!stillCurrent())return;
+    const err=document.createElement('div');err.className='mail-error';err.setAttribute('role','status');
+    err.textContent=window.errorPresentation.presentError(error,{locale:wizardLocale,translations:wizardText}).text;
+    const retry=document.createElement('button');retry.type='button';retry.className='btn sm';retry.textContent=L('Повторить','Retry');
+    retry.onclick=()=>{if(stillCurrent())showMessage(message);};
+    err.appendChild(retry);body.querySelector('.mail-body-notice')?.remove();body.appendChild(err);
+  }
 }
 function smartMessageValue(message,field){const folder=coreFolders.find(item=>item.id===message.folder_id);switch(field){
   case 'sender':return `${message.from?.name||''} ${message.from?.email||''}`.trim();case 'recipient':return [...(message.to||[]),...(message.cc||[])].map(address=>`${address.name||''} ${address.email||''}`.trim()).join(' ');case 'subject':return message.subject||'';case 'body':return message.preview||'';case 'account':return coreAccounts.find(account=>account.id===message.account_id)?.email||'';case 'folder':return `${folder?.display_name||''} ${folder?.remote_path||''}`.trim();case 'folder_role':return folder?.role||'other';case 'read_state':return message.flags?.seen?'read':'unread';case 'importance':return message.flags?.flagged?'flagged':'normal';case 'reply_state':return message.flags?.answered?'answered':'unanswered';case 'draft_state':return message.flags?.draft?'draft':'not_draft';case 'attachment':return message.has_attachments?'has':'none';case 'size':return message.size;case 'label':return (message.labels||[]).join(' ');case 'date':return message.date||'';default:return '';}}

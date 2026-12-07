@@ -57,6 +57,7 @@ window.corePageSize = null;
     recordUiActivity: (record) => invoke("record_ui_activity", { record }),
     readUiActivity: (limit) => invoke("read_ui_activity", { limit }),
     getMessage: (messageId) => invoke("get_message", { messageId }),
+    getLocalMessage: (messageId) => invoke("get_local_message", { messageId }),
     messageRaw: (messageId) => invoke("message_raw", { messageId }),
     exportMessageEml: (messageId, destPath) => invoke("export_message_eml", { messageId, destPath }),
     unsubscribeOneClick: (url) => invoke("unsubscribe_one_click", { url }),
@@ -417,6 +418,12 @@ window.corePageSize = null;
     // объединённый перечень выше нужен только стартовому набору писем.
     await window.refreshPinnedForView?.(true);
   }
+  async function loadFirstMailPage(accounts) {
+    const folders = await Promise.all(accounts.map(account => window.tm.listFolders(account.id)));
+    const inboxes = folders.flat().filter(folder => folder.role === "inbox");
+    const pages = await Promise.all(inboxes.map(folder => window.tm.listMessagesPage(folder.id, null, null, window.corePageSize)));
+    window.renderCoreAccounts?.(accounts, folders, pages.flat());
+  }
   // Перезагрузки выстраиваем в очередь: reloadCoreData зовут и обработчик
   // событий, и модули после действий пользователя. Параллельные проходы
   // завершались бы в произвольном порядке, и более старый ответ мог перерисовать
@@ -458,17 +465,12 @@ window.corePageSize = null;
         if (window.showWizard) window.showWizard(1);
         return;
       }
-      const accounts = await window.tm.listAccounts();
-      // Пределы читаются до всего остального: список писем, правила и поля
-      // настроек берут из них свои числа, и до загрузки интерфейсу нечем
-      // решать, сколько писем показывать и что отклонять.
-      await window.reloadLimitSettings?.();
       // Все настройки разом. Перечислять ключи здесь нельзя: забытый ключ -
       // молча не восстановленная настройка (так терялись show_conversations,
       // preview_lines, contacts_view, notify_position).
-      const settings = await window.tm.allSettings();
-      await window.refreshKeybindings?.();
-      await window.reloadQuickSteps?.();
+      const [accounts, settings] = await Promise.all([
+        window.tm.listAccounts(), window.tm.allSettings(), window.reloadLimitSettings?.(),
+      ]);
       const onboardingCompleted = settings.onboarding_completed;
       // Выставляем до загрузки данных: renderCoreAccounts по этому флагу решает,
       // можно ли открывать композер для файлов из меню "Отправить".
@@ -476,10 +478,8 @@ window.corePageSize = null;
       const savedLocale = settings.locale;
       if (savedLocale && window.applyWizardLanguage) window.applyWizardLanguage(savedLocale, false);
       if (window.applyCoreSettings) window.applyCoreSettings(settings);
-      await window.reloadMailRules?.();
-      await window.reloadSenderSections?.();
-      await window.reloadQueueSections?.();
-      await window.loadUndoSendSetting?.();
+      if (onboardingCompleted === "true") showView("mailView");
+      else if (window.showWizard) window.showWizard(4);
       // undo-send.md S-034 - S-036: незакончившиеся окна отмены восстанавливаются
       // карточкой с фактически оставшимся временем, а письма с истёкшим окном
       // показываются одним сообщением, а не карточкой на каждое письмо.
@@ -490,7 +490,7 @@ window.corePageSize = null;
       // памяти при скрытом окне должно её дождаться, иначе очистка сработает
       // впустую и список тут же наполнится заново.
       else {
-        try { await loadCoreData(accounts); }
+        try { await loadFirstMailPage(accounts); }
         finally {
           // Запуск свёрнутым (автозагрузка в трей) или сворачивание прямо во
           // время стартовой загрузки: разметка успела построиться в скрытом окне,
@@ -498,8 +498,17 @@ window.corePageSize = null;
           if (document.hidden) { window.releaseHiddenMemory?.(); reloadPending = true; }
         }
       }
-      if (onboardingCompleted === "true") showView("mailView");
-      else if (window.showWizard) window.showWizard(4);
+      Promise.allSettled([
+        window.refreshKeybindings?.(),
+        window.reloadQuickSteps?.(),
+        window.reloadMailRules?.(),
+        window.reloadSenderSections?.(),
+        window.reloadQueueSections?.(),
+        window.loadUndoSendSetting?.(),
+        window.reloadCoreData(),
+      ]).then(results => results.forEach(result => {
+        if (result.status === "rejected") console.error(result.reason);
+      }));
       // Запуск из меню "Отправить": файлы ждали в ядре, пока грузился интерфейс.
       // Только на настроенной программе - в визарде композер открывать некуда,
       // поэтому очередь остаётся в ядре, а забирает её finishOnboarding.

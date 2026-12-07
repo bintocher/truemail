@@ -66,6 +66,8 @@ pub struct Db {
     /// и aux-sync дрались за блокировку и падали с "database is locked".
     pub write_pool: SqlitePool,
     pub blobs: BlobStore,
+    /// Расшифровка и разбор писем занимают отдельные потоки с ограничением.
+    message_parse_slots: Arc<tokio::sync::Semaphore>,
     crypto: Arc<StorageCrypto>,
     /// Выданные ключи подтверждения удаления навсегда: подтверждение
     /// одноразовое и живёт только до сохранения правила (S-048).
@@ -144,6 +146,7 @@ impl Db {
             pool,
             write_pool,
             blobs,
+            message_parse_slots: Arc::new(tokio::sync::Semaphore::new(readers as usize)),
             crypto,
             delete_confirmations: Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashSet::new(),
