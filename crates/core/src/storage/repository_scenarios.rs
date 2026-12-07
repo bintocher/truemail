@@ -821,8 +821,27 @@ async fn acknowledged_jmap_move_rebinds_retrying_flags_and_preserves_local_state
     }
 }
 
+#[derive(Clone, Copy)]
+enum DeferredJmapFlagState {
+    Retry,
+    ProcessingRetry,
+    ProcessingAck,
+    Failed,
+}
+
 #[tokio::test]
 async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_account() {
+    for mode in [
+        DeferredJmapFlagState::Retry,
+        DeferredJmapFlagState::ProcessingRetry,
+        DeferredJmapFlagState::ProcessingAck,
+        DeferredJmapFlagState::Failed,
+    ] {
+        check_deferred_jmap_flags(mode).await;
+    }
+}
+
+async fn check_deferred_jmap_flags(mode: DeferredJmapFlagState) {
     let db = open_test_db("deleted-jmap-folder-deferred-traits").await;
     let account = seed_account(&db, "folder-delete@example.test").await;
     let other_account = seed_account(&db, "other-folder-delete@example.test").await;
@@ -883,17 +902,56 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    db.fail_outbox_operation(flag, "Временный отказ")
-        .await
-        .unwrap();
-    let retry_at = "2026-01-01 10:00:00";
-    sqlx::query("UPDATE outbox_ops SET next_attempt_at=? WHERE id=?")
-        .bind(retry_at)
+    let retry_at = "2000-01-01 10:00:00";
+    let acquired = match mode {
+        DeferredJmapFlagState::Retry => {
+            db.fail_outbox_operation(flag, "Временный отказ")
+                .await
+                .unwrap();
+            sqlx::query("UPDATE outbox_ops SET next_attempt_at=? WHERE id=?")
+                .bind(retry_at)
+                .bind(flag)
+                .execute(&db.write_pool)
+                .await
+                .unwrap();
+            None
+        }
+        DeferredJmapFlagState::ProcessingRetry | DeferredJmapFlagState::ProcessingAck => Some(
+            db.claim_outbox_operations(account, 1)
+                .await
+                .unwrap()
+                .remove(0),
+        ),
+        DeferredJmapFlagState::Failed => {
+            db.reject_outbox_operation(flag, "Отказ сервера")
+                .await
+                .unwrap();
+            None
+        }
+    };
+    let flag_state = || {
+        sqlx::query_as::<_, (Option<i64>, String, i64, Option<String>)>(
+            "SELECT message_id,status,attempts,next_attempt_at FROM outbox_ops WHERE id=?",
+        )
         .bind(flag)
-        .execute(&db.write_pool)
-        .await
-        .unwrap();
+        .fetch_optional(&db.pool)
+    };
+    let mut previous = flag_state().await.unwrap().unwrap();
+    assert_eq!(previous.0, Some(source));
     db.delete_folder_local(source_folder).await.unwrap();
+    previous.0 = None;
+    assert_eq!(flag_state().await.unwrap(), Some(previous));
+    assert!(db.get_message_for_display(source).await.is_err());
+
+    if acquired.is_some() {
+        // Сервер ещё не ответил, а срок захвата уже истёк.
+        sqlx::query("UPDATE outbox_ops SET next_attempt_at=? WHERE id=?")
+            .bind(retry_at)
+            .bind(flag)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+    }
     assert!(!db.has_ready_mail_actions(account).await.unwrap());
     assert!(
         db.claim_outbox_operations(account, 10)
@@ -901,14 +959,41 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
             .unwrap()
             .is_empty()
     );
-    assert!(db.get_message_for_display(source).await.is_err());
+
+    match mode {
+        DeferredJmapFlagState::ProcessingRetry => db
+            .fail_outbox_operation(flag, "Обрыв после удаления папки")
+            .await
+            .unwrap(),
+        DeferredJmapFlagState::ProcessingAck => db
+            .complete_outbox_operation(&acquired.unwrap())
+            .await
+            .unwrap(),
+        DeferredJmapFlagState::Retry | DeferredJmapFlagState::Failed => {}
+    }
+    let parked = flag_state().await.unwrap();
+    let expected_status = match mode {
+        DeferredJmapFlagState::Retry | DeferredJmapFlagState::ProcessingRetry => Some("retry"),
+        DeferredJmapFlagState::ProcessingAck => None,
+        DeferredJmapFlagState::Failed => Some("failed"),
+    };
+    assert_eq!(
+        parked.as_ref().map(|(_, status, _, _)| status.as_str()),
+        expected_status
+    );
+    assert!(!db.has_ready_mail_actions(account).await.unwrap());
 
     db.save_discovered_messages(other_account, &[mail("Other", "exact", 7)], false)
         .await
         .unwrap();
     let foreign = id(other_folder).await.unwrap();
     let target_folder = seed_folder(&db, account, "Target", None).await;
-    db.save_discovered_messages(account, &[mail("Target", "exact", 7)], false)
+    let mut destination = mail("Target", "exact", 7);
+    if matches!(mode, DeferredJmapFlagState::ProcessingAck) {
+        destination.seen = true;
+        destination.flagged = true;
+    }
+    db.save_discovered_messages(account, &[destination], false)
         .await
         .unwrap();
     let target = id(target_folder).await.unwrap();
@@ -930,25 +1015,23 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
     assert_eq!(restored.state, "active");
     let flags = db.get_message_for_display(target).await.unwrap().meta.flags;
     assert!(flags.seen && flags.flagged);
-    let (message_id, status, attempts, next_attempt, payload): (i64, String, i64, String, String) =
-        sqlx::query_as(
-            "SELECT message_id,status,attempts,next_attempt_at,payload FROM outbox_ops WHERE id=?",
-        )
-        .bind(flag)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        (message_id, status.as_str(), attempts, next_attempt.as_str()),
-        (target, "retry", 1, retry_at)
-    );
-    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-    assert_eq!(payload["remote_id"], "exact");
-    assert_eq!(payload["folder_path"], "Target");
-    assert_eq!(payload["message_id"], target);
-    assert_eq!(payload["sets_seen"], true);
-    assert_eq!(payload["sets_flagged"], true);
-    assert!(payload.get("awaiting_jmap_projection").is_none());
+    let restored_state = parked
+        .map(|(_, status, attempts, next_attempt)| (Some(target), status, attempts, next_attempt));
+    assert_eq!(flag_state().await.unwrap(), restored_state);
+    if restored_state.is_some() {
+        let payload: String = sqlx::query_scalar("SELECT payload FROM outbox_ops WHERE id=?")
+            .bind(flag)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["remote_id"], "exact");
+        assert_eq!(payload["folder_path"], "Target");
+        assert_eq!(payload["message_id"], target);
+        assert_eq!(payload["sets_seen"], true);
+        assert_eq!(payload["sets_flagged"], true);
+        assert!(payload.get("awaiting_jmap_projection").is_none());
+    }
     let another_folder = seed_folder(&db, account, "Another", None).await;
     db.save_discovered_messages(account, &[mail("Another", "exact", 7)], false)
         .await
@@ -966,15 +1049,30 @@ async fn deleted_jmap_folder_defers_traits_to_the_first_exact_email_in_the_same_
         assert!(db.message_label_ids(id).await.unwrap().is_empty());
         assert!(db.get_message_task(id).await.unwrap().is_none());
     }
+    if matches!(mode, DeferredJmapFlagState::ProcessingRetry) {
+        sqlx::query("UPDATE outbox_ops SET next_attempt_at=? WHERE id=?")
+            .bind(retry_at)
+            .bind(flag)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+    }
     let replay = db.claim_outbox_operations(account, 10).await.unwrap();
-    assert_eq!(
-        replay
-            .iter()
-            .map(|operation| operation.id)
-            .collect::<Vec<_>>(),
-        [flag]
-    );
-    assert_eq!(replay[0].message_id, Some(target));
+    if matches!(
+        mode,
+        DeferredJmapFlagState::Retry | DeferredJmapFlagState::ProcessingRetry
+    ) {
+        assert_eq!(
+            replay
+                .iter()
+                .map(|operation| operation.id)
+                .collect::<Vec<_>>(),
+            [flag]
+        );
+        assert_eq!(replay[0].message_id, Some(target));
+    } else {
+        assert!(replay.is_empty());
+    }
     db.close().await;
 }
 

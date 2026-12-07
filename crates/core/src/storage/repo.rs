@@ -9340,11 +9340,13 @@ async fn preserve_message_traits_to(
         }
     };
     let pending_flag_ids = if defer_jmap && let Some(remote_id) = source.remote_id.as_deref() {
-        sqlx::query_scalar(
+        // Уже захваченная операция может завершиться после удаления папки.
+        // Оставляем запись работнику для подтверждения или записи повтора.
+        sqlx::query_scalar(concat!(
             "UPDATE outbox_ops SET message_id=NULL, payload=json_set(payload,'$.awaiting_jmap_projection',1)
-             WHERE message_id=? AND account_id=? AND op_kind='flag' AND status IN ('pending','retry')
-               AND coalesce(json_extract(payload,'$.remote_id'),?)=? RETURNING id",
-        ).bind(message_id).bind(source.account_id).bind(remote_id).bind(remote_id).fetch_all(&mut **tx).await?
+             WHERE message_id=? AND account_id=? AND op_kind='flag' AND status IN ", unfinished_flag_op_sql!(),
+            " AND coalesce(json_extract(payload,'$.remote_id'),?)=? RETURNING id",
+        )).bind(message_id).bind(source.account_id).bind(remote_id).bind(remote_id).fetch_all(&mut **tx).await?
     } else {
         Vec::new()
     };
