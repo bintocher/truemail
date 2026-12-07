@@ -1412,7 +1412,8 @@ impl Db {
                     display_name = excluded.display_name,
                     role = excluded.role, role_source = excluded.role_source,
                     parent_id = NULL,
-                    unread_count = excluded.unread_count, total_count = excluded.total_count,
+                    unread_count = CASE WHEN ? THEN excluded.unread_count ELSE folders.unread_count END,
+                    total_count = CASE WHEN ? THEN excluded.total_count ELSE folders.total_count END,
                     pending_uidvalidity = CASE WHEN excluded.pending_uidvalidity IS NULL
                         THEN folders.pending_uidvalidity
                         WHEN excluded.pending_uidvalidity IS NOT folders.uidvalidity
@@ -1431,6 +1432,8 @@ impl Db {
             .bind(folder.uidvalidity.map(i64::from))
             .bind(folder.uidnext.map(i64::from))
             .bind(folder.highestmodseq.map(|value| value as i64))
+            .bind(folder.counts_known)
+            .bind(folder.counts_known)
             .fetch_one(&mut *tx)
             .await?;
             folder_ids.insert(folder.remote_path.as_str(), id);

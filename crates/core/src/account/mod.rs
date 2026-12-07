@@ -3035,6 +3035,7 @@ impl AccountManager {
                 }
             };
             if let Err(error) = recorded {
+                deferred_messages.extend(operation.message_id);
                 tracing::warn!(
                     operation = operation.id,
                     error_kind = error.code(),
@@ -3969,6 +3970,19 @@ impl AccountManager {
         let mail_folders = match imap_result {
             Ok(mut imap) => {
                 self.limit_gmail_history_import(account, &mut imap).await?;
+                if matches!(
+                    mode,
+                    MailSyncMode::Manual {
+                        folder_path: Some(_)
+                    }
+                ) && imap.folders.iter().any(|folder| !folder.counts_known)
+                {
+                    warnings.push(SyncWarning::classified(
+                        ErrorKind::ServerUnavailable,
+                        "Письма проверены, некоторые счётчики папок пока не обновились",
+                        Some("imap-status"),
+                    ));
+                }
                 // Обрыв связи посреди обхода папок (imap-reconnect-resilience.md).
                 apply_skipped_folders(&imap.skipped_folders, imap.folders.len(), &mut warnings)?;
                 let saved = match self

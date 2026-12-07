@@ -592,6 +592,7 @@ window.setMessagesPinnedFromUi=setMessagesPinnedFromUi;
    отдельного перечня закреплённое письмо пропадает из умной папки, из списка
    метки и из стартового вида (S-009, S-010, S-014, S-038 - S-041). */
 let pinnedViewKey=null;
+let pendingPinnedViewKey=null;
 let pinnedViewVersion=0;
 window.pinnedViewMessages=[];
 function currentPinnedView(){
@@ -601,17 +602,18 @@ function currentPinnedView(){
   return smart?{kind:'smart',value:String(smart.id)}:{kind:'unified',value:null};
 }
 async function refreshPinnedForView(force=false){
-  if(!window.tm?.listPinnedMessages)return;
+  if(tasksSectionOpen||!window.tm?.listPinnedMessages)return;
   const view=currentPinnedView(),key=`${view.kind}:${view.value??''}`;
-  if(!force&&key===pinnedViewKey)return;
-  if(pinnedViewKey!==key)window.pinnedViewMessages=[];
-  pinnedViewKey=key;
+  if(!force&&(key===pinnedViewKey||key===pendingPinnedViewKey))return;
+  if(pinnedViewKey!==key){window.pinnedViewMessages=[];pinnedViewKey=null;}
+  pendingPinnedViewKey=key;
   const version=++pinnedViewVersion;
   try{
     const list=await window.tm.listPinnedMessages(view.kind,view.value??null);
     if(pinnedViewVersion!==version||tasksSectionOpen)return;
+    pinnedViewKey=key;
     const previousIds=new Set(window.pinnedViewMessages.map(message=>message.id));
-    messages=messages.filter(message=>!previousIds.has(message.id));
+    messages=messages.filter(message=>!message.pinned_at||!previousIds.has(message.id));
     window.pinnedViewMessages=list.messages||[];
     window.corePinnedMessages=window.pinnedViewMessages;
     const known=new Set(messages.map(item=>item.id));
@@ -620,7 +622,7 @@ async function refreshPinnedForView(force=false){
   }catch(error){
     // S-069: без закреплённой части список остаётся работоспособным.
     if(pinnedViewVersion===version)showToast(error);
-  }
+  }finally{if(pinnedViewVersion===version)pendingPinnedViewKey=null;}
 }
 window.refreshPinnedForView=refreshPinnedForView;
 /* Сроки собираются по всем выбранным письмам: подтверждение, построенное по
@@ -893,6 +895,7 @@ function buildMessageHeader(meta,message){
     return head;
 }
 async function showMessage(message){
+  readingNavigationVersion++;
   const generation=++messageViewGeneration;
   // Отброшенный ответ пишем в журнал интерфейса: без записи разбирать жалобы
   // "показалось не то письмо" нечем. Пишем один раз на запрос - проверок в пути
@@ -1180,7 +1183,7 @@ async function loadSmartCoveragePage(index,reset=false,serverBackfill=false){
 // resetScroll=true - пользователь сам открыл умную папку: разрешаем ей снова
 // сходить на сервер. resetScroll=false - это фоновая перезагрузка данных, она
 // только обновляет страницу из локальной базы.
-function filterSmart(index,resetScroll=true){window.setListLoading?.(false);tasksSectionOpen=false;currentSmartIndex=index;currentFolderId=null;currentTagName=null;const folder=smartFolders[index];if(resetScroll&&folder){smartServerExhausted.delete(folder.id);smartCircleFetched.delete(folder.id);smartBackfillVisited.delete(folder.id);smartBackfillCursor.clear();}applyListOptions(resetScroll,smartFolderTitle(smartFolders[index])||messagesTitle());loadSmartCoveragePage(index,true,resetScroll);}
+function filterSmart(index,resetScroll=true){if(resetScroll)readingNavigationVersion++;window.setListLoading?.(false);tasksSectionOpen=false;currentSmartIndex=index;currentFolderId=null;currentTagName=null;const folder=smartFolders[index];if(resetScroll&&folder){smartServerExhausted.delete(folder.id);smartCircleFetched.delete(folder.id);smartBackfillVisited.delete(folder.id);smartBackfillCursor.clear();}applyListOptions(resetScroll,smartFolderTitle(smartFolders[index])||messagesTitle());loadSmartCoveragePage(index,true,resetScroll);}
 
 // Признак состояния синхронизации почты рядом с заголовком аккаунта в боковой
 // панели (mail-sync-visible-state.md, S-006, S-007). Показывается только для
@@ -1234,7 +1237,7 @@ window.renderCoreContacts=function(contacts){
 };
 window.renderCoreCalendar=function(data){
   renderCalendarData(data);
-  renderAccountSettings(coreAccounts,coreAccounts.map(account=>coreFolders.filter(folder=>folder.account_id===account.id)),data.calendars||[]);
+  window.refreshAccountCalendarSettings?.(data.calendars||[]);
 };
 window.renderCoreSmartFolders=function(saved){
   if(!saved.length)return;
@@ -1283,7 +1286,7 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
     messages=messages.filter(message=>scope?!scope.folderIds.has(message.folder_id)||message.pinned_at:!refreshedAccounts.has(message.account_id));
     scope?.folderIds.forEach(id=>ordinaryPageCursors.delete(id));
   }
-  {const fresh=loadedMessages.map(applyPendingSeen).filter(message=>!message.pinned_at||refreshedAccounts.has(message.account_id)),merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh,pageSize:messageInitialPageSize()});messages=trimMessages(merged.pinned.concat(merged.normal),fresh.map(message=>message.id));window.seedOrdinaryPageCursors?.(messages);}
+  {const fresh=loadedMessages.map(applyPendingSeen).filter(message=>!message.pinned_at||refreshedAccounts.has(message.account_id)),merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh,pageSize:messageInitialPageSize(),folderIds:scope?.folderIds});messages=trimMessages(merged.pinned.concat(merged.normal),fresh.map(message=>message.id));window.seedOrdinaryPageCursors?.(messages);}
   if(!tasksSectionOpen){coreSmartRows.clear();smartHasMore.clear();}if(savedSmartFolders.length){const activeId=smartFolders[previousSmart]?.id;smartFolders.splice(0,smartFolders.length,...normalizedSmartFolders(savedSmartFolders.map(smartFolderFromCore)));if(activeId){const restored=smartFolders.findIndex(folder=>folder.id===activeId);if(restored>=0)previousSmart=restored;}renderSmartManagement();bindSmartNavigation();}
   // Счётчики умных папок пересчитываем после каждой перезагрузки данных: письма
   // могли прийти, уйти или стать прочитанными. Прежние числа возвращаем на

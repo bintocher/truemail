@@ -168,6 +168,25 @@ window.refreshAccountCacheStatus=id=>{
   if(panel?.open)panel.refreshCacheStatus?.();
 };
 
+function renderAccountCalendarSummary(card,folderCount,calendars){
+  card.querySelector('.account-stats').textContent=accountCards.accountStatsText(folderCount,calendars.length,wizardLocale);
+  const chips=card.querySelector('.account-calendars');
+  chips.replaceChildren();
+  for(const calendar of calendars.length?calendars:[{name:L('Календарь ещё синхронизируется','Calendar is still syncing')}]){
+    const chip=document.createElement('span');
+    chip.className='calendar-chip';chip.textContent=calendar.name;chips.appendChild(chip);
+  }
+  return chips;
+}
+window.refreshAccountCalendarSettings=calendars=>{
+  if(!lastAccountSettingsData)return;
+  lastAccountSettingsData.calendars=calendars;
+  const {accounts,foldersByAccount}=lastAccountSettingsData;
+  accounts.forEach((account,index)=>{
+    const card=document.querySelector(`.account-card[data-account-id="${account.id}"]`);
+    if(card)renderAccountCalendarSummary(card,(foldersByAccount[index]||[]).length,calendars.filter(calendar=>calendar.account_id===account.id));
+  });
+};
 function renderAccountSettings(accounts,foldersByAccount,calendars){
   lastAccountSettingsData={accounts,foldersByAccount,calendars};
   releaseAccountColorPickers();
@@ -177,11 +196,6 @@ function renderAccountSettings(accounts,foldersByAccount,calendars){
   // сжимает имя аккаунта и кнопки действий в шапке.
   const syncState=card.querySelector('.account-sync-state');
   card.querySelector('.ch').after(syncState);
-  card.querySelector('.account-stats').textContent=accountCards.accountStatsText(
-    folders.length,
-    accountCalendars.length,
-    wizardLocale,
-  );
   if(accountCards.isOAuthAccount(account.auth_kind)){
     const reconnect=card.querySelector('.account-reconnect');
     reconnect.lastChild.textContent=wt('accountOauthReauth');
@@ -189,7 +203,7 @@ function renderAccountSettings(accounts,foldersByAccount,calendars){
   // Аккордеон (S-002, S-006 accounts-accordion-password.md): переключение
   // только по выделенной кнопке и свободной области шапки, не по кнопкам действий.
   card.querySelector('.ch').addEventListener('click',event=>{if(event.target.closest('.account-actions'))return;setOpenAccountId(accountCards.nextOpenAccountId(openAccountId,account.id));});
-  const chips=card.querySelector('.account-calendars');(accountCalendars.length?accountCalendars:[{name:L('Календарь ещё синхронизируется','Calendar is still syncing')}]).forEach(cal=>{const chip=document.createElement('span');chip.className='calendar-chip';chip.textContent=cal.name;chips.appendChild(chip);});
+  const chips=renderAccountCalendarSummary(card,folders.length,accountCalendars);
   renderAccountColorPicker(card,account);
   if(account.backend_kind!=='jmap'&&['yandex','icloud','mailru','outlook','generic'].includes(account.provider)){
     const addresses=document.createElement('details');

@@ -100,6 +100,7 @@ async fn changed_uidvalidity_rebinds_failed_action_without_an_automatic_retry() 
         display_name: "INBOX".into(),
         role: Some(FolderRole::Inbox),
         role_inferred: false,
+        counts_known: true,
         parent_remote_path: None,
         unread_count: 1,
         total_count: 1,

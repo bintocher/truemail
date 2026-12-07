@@ -322,6 +322,7 @@ async fn folder_refresh_recalculates_parents_for_existing_rows() {
         display_name: "pending".into(),
         role: None,
         role_inferred: false,
+        counts_known: true,
         parent_remote_path: Some("Trash".into()),
         unread_count: 0,
         total_count: 0,
@@ -384,6 +385,7 @@ fn discovered_folder(path: &str, name: &str, parent: Option<&str>) -> Discovered
         display_name: name.into(),
         role: None,
         role_inferred: false,
+        counts_known: true,
         parent_remote_path: parent.map(str::to_owned),
         unread_count: 0,
         total_count: 0,
@@ -663,6 +665,7 @@ async fn discovery_prefers_a_manual_role_to_a_role_inferred_from_a_name() {
     let root = DiscoveredFolder {
         role: Some(FolderRole::Trash),
         role_inferred: true,
+        counts_known: true,
         ..discovered_folder("Trash", "Trash", None)
     };
     let parent = discovered_folder("Work", "Work", None);
@@ -959,6 +962,7 @@ async fn a_folder_sync_cursor_is_committed_only_after_the_pass() {
         display_name: "Inbox".into(),
         role: Some(FolderRole::Inbox),
         role_inferred: false,
+        counts_known: true,
         parent_remote_path: None,
         unread_count: 0,
         total_count: 2,

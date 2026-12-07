@@ -130,6 +130,45 @@ test('подпапка обновляет свой ящик, а умная па�
   assert.equal(button.disabled, true);
 });
 
+test('непустая страница одного ящика сохраняет открытое письмо другого ящика', async () => {
+  const {ui, savedFolders, pages, button} = await openMail();
+  savedFolders.push(folder(15, 1, 'Inbox', 'inbox'));
+  const reading = {...draft, id: 33, folder_id: 13, account_id: 2, subject: 'Письмо из второго ящика'};
+  pages.set(13, [reading]);
+  await ui.context.reloadCoreData();
+  openFolder(ui, 11);
+  ui.bridge.answer('refresh_mail_account', true);
+  await button.onclick();
+  pages.set(15, [{...draft, id: 55, folder_id: 15}]);
+  openFolder(ui, 13);
+  await ui.evaluate('showMessage(messages.find(message=>message.id===33))');
+  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 11, warnings: []});
+  assert.equal(ui.byId('tSubject').textContent, reading.subject);
+  assert.ok(ui.query('.msg[data-message-id="33"]'));
+});
+
+test('медленный ответ календаря сохраняет раскрытую форму кэша и выбранные папки', async () => {
+  const {ui} = await openMail();
+  ui.bridge.answer('account_cache_status', {
+    folder_ids: [11, 12], known_messages: 1, downloaded_messages: 1, large_missing_messages: 0,
+    estimated_message_bytes: 100, prefetch_max_bytes: 5242880,
+  });
+  const panel = ui.query('.account-card[data-account-id="1"] .account-cache-panel');
+  panel.open = true;
+  await panel.refreshCacheStatus();
+  const choice = panel.querySelector('.cache-folders input');
+  let release;
+  ui.bridge.answer('list_calendar_data', () => new Promise(resolve => { release = resolve; }));
+  const auxiliary = ui.context.reloadAuxiliaryData();
+  choice.checked = false;
+  release({calendars: [{id: 4, account_id: 1, name: 'Проект'}], events: []});
+  await auxiliary;
+  assert.equal(ui.query('.account-card[data-account-id="1"] .account-cache-panel'), panel);
+  assert.equal(panel.open, true);
+  assert.equal(choice.checked, false);
+  assert.equal(ui.query('.account-card[data-account-id="1"] .calendar-chip').textContent, 'Проект');
+});
+
 test('ручная проверка перечитывает уже загруженные страницы папки', async () => {
   const {ui, button} = await openMail();
   const deleted = {...draft, id: 20, subject: 'Удалённый черновик', date: '2026-09-19T08:00:00Z'};

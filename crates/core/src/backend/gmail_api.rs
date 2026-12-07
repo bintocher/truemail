@@ -677,6 +677,7 @@ pub async fn discover_folders(access_token: &str) -> Result<Vec<DiscoveredFolder
         .map(|label| DiscoveredFolder {
             role: role(&label.id),
             role_inferred: false,
+            counts_known: true,
             remote_path: label.id,
             display_name: label.name,
             parent_remote_path: None,
@@ -697,6 +698,7 @@ pub async fn discover_folders(access_token: &str) -> Result<Vec<DiscoveredFolder
             display_name: "All Mail".into(),
             role: Some(FolderRole::Archive),
             role_inferred: false,
+            counts_known: true,
             parent_remote_path: None,
             unread_count: 0,
             total_count: 0,

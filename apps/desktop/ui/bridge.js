@@ -326,6 +326,8 @@ window.corePageSize = null;
       if (full) await window.reloadCoreData();
       else if (ids.length) await window.reloadMailData(ids);
     } catch (error) {
+      if (full) reloadPending = true;
+      ids.forEach(id => changedMailAccounts.add(id));
       console.error(error);
     } finally {
       reloadRunning = false;
@@ -470,7 +472,11 @@ window.corePageSize = null;
     auxiliaryPending = document.hidden;
     if (auxiliaryPending) return Promise.resolve();
     const version = ++auxiliaryVersion, epoch = dataEpoch;
-    const current = () => version === auxiliaryVersion && epoch === dataEpoch && !document.hidden;
+    const current = () => {
+      if (version !== auxiliaryVersion || epoch !== dataEpoch) return false;
+      if (document.hidden) { auxiliaryPending = true; return false; }
+      return true;
+    };
     return Promise.allSettled([
       window.tm.listContacts().then(contacts => { if (current()) window.renderCoreContacts?.(contacts); }),
       window.tm.listCalendarData().then(data => { if (current()) window.renderCoreCalendar?.(data); }),
@@ -495,7 +501,9 @@ window.corePageSize = null;
   }
   window.reloadCoreData = async (accountIds = []) => {
     if (accountIds.length) { await window.reloadMailData(accountIds); return; }
-    await Promise.allSettled([window.reloadMailData(), reloadMailSettings(), window.reloadAuxiliaryData(), window.refreshTaskCount()]);
+    const auxiliary = Promise.allSettled([reloadMailSettings(), window.reloadAuxiliaryData(), window.refreshTaskCount()]);
+    try { await window.reloadMailData(); }
+    finally { await auxiliary; }
   };
 
   // Первичная загрузка только реальных данных из ядра.
@@ -517,6 +525,8 @@ window.corePageSize = null;
         window.tm.listAccounts(), window.tm.allSettings(),
       ]);
       const onboardingCompleted = settings.onboarding_completed;
+      const firstPageSize = Number(settings[window.limitsModel.KEYS.messageFirstPage]);
+      if (Number.isSafeInteger(firstPageSize) && firstPageSize > 0) window.corePageSize = firstPageSize;
       // Выставляем до загрузки данных: renderCoreAccounts по этому флагу решает,
       // можно ли открывать композер для файлов из меню "Отправить".
       window.tmOnboardingDone = onboardingCompleted === "true";

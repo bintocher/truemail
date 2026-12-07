@@ -72,7 +72,8 @@ document.querySelectorAll('[data-i]').forEach(e=>{const s=ic[e.dataset.i]; if(s)
    запись журнала событий (composer.js, specs/status-activity-log.md). */
 
 /* ---------- routing between top views ---------- */
-function showView(id){ document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===id));
+let readingNavigationVersion=0;
+function showView(id){ readingNavigationVersion++;document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===id));
   if(id==='settingsView')window.refreshStorageStatus?.();
   if(id==='composeView'){const m=document.getElementById('compEdit');if(m){m.focus();}} }
 document.getElementById('toSettings').onclick=()=>{showView('settingsView');};
@@ -452,7 +453,7 @@ async function readLocalFolderPage(folderId){
   try{
     const page=await window.tm.listMessagesPage(folderId,null,null,messageInitialPageSize());
     if(epoch!==mailPagingRefreshEpoch||currentFolderId!==folderId||tasksSectionOpen)return;
-    const merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh:page.map(applyPendingSeen),pageSize:messageInitialPageSize()});
+    const merged=pinMessageModel.mergeReloadedPages({pinned:messages.filter(message=>message.pinned_at),normal:messages.filter(message=>!message.pinned_at)},{fresh:page.map(applyPendingSeen),pageSize:messageInitialPageSize(),folderIds:[folderId]});
     messages=trimMessages(merged.pinned.concat(merged.normal),page.map(message=>message.id));
     ordinaryPageCursors.delete(folderId);
     seedOrdinaryPageCursors(messages.filter(message=>message.folder_id===folderId));

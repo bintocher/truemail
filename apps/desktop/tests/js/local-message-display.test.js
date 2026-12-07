@@ -24,3 +24,19 @@ test('превью видно сразу, поздняя докачка не з�
   assert.match(ui.byId('tbody').textContent,/Полный текст второго/);
   assert.doesNotMatch(ui.byId('tbody').textContent,/Позднее тело первого/);
 });
+
+test('запоздалое открытие из уведомления сохраняет письмо, которое пользователь выбрал после него',async()=>{
+  const first={id:1,subject:'Из уведомления',flags:{seen:true}};
+  const second={id:2,subject:'Выбрано вручную',flags:{seen:true}};
+  const local=(meta)=>({meta,body_text:meta.subject,body_fetched:true,attachments:[]});
+  let release;
+  const ui=createUiWindow({answers:{
+    getLocalMessage:id=>id===1?new Promise(resolve=>{release=resolve;}):local(second),
+  }});
+  await ui.clock.drain();
+  const notification=ui.context.openMessageById(1);
+  await ui.evaluate(`showMessage(${JSON.stringify(second)})`);
+  release(local(first));
+  await notification;
+  assert.equal(ui.byId('tSubject').textContent,second.subject);
+});

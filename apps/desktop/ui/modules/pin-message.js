@@ -133,6 +133,7 @@
     const oldNormal = uniqueMessages(state?.normal);
     const fresh = uniqueMessages(options.fresh || []);
     const freshIds = new Set(options.freshIds || fresh.map(message => message.id));
+    const refreshedFolders = options.folderIds == null ? null : new Set(options.folderIds);
     const pageSize = Number(options.pageSize) || 0;
     const counts = new Map();
     const edges = new Map();
@@ -143,13 +144,14 @@
     });
     const survived = oldNormal.filter(message => {
       if (freshIds.has(message.id)) return true;
+      if (refreshedFolders && !refreshedFolders.has(message.folder_id)) return true;
       const edge = edges.get(message.folder_id);
       if (edge) {
         if (pageSize && (counts.get(message.folder_id) || 0) < pageSize) return false;
         return compareMessages(message, edge, 'date-asc') < 0;
       }
       if (options.fullPageEdge != null) return String(message.date || '') < String(options.fullPageEdge);
-      return !freshIds.size;
+      return refreshedFolders ? false : !freshIds.size;
     });
     // Перечень закреплённых не только пополняется: письмо, пришедшее заново без
     // времени закрепления, из закреплённой части уходит, иначе откреплённое

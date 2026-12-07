@@ -20,6 +20,7 @@ pub struct DiscoveredFolder {
     pub display_name: String,
     pub role: Option<FolderRole>,
     pub role_inferred: bool,
+    pub counts_known: bool,
     /// The parent's remote path, if the provider reports a parent.
     pub parent_remote_path: Option<String>,
     pub unread_count: i64,
@@ -1360,22 +1361,89 @@ async fn list_oauth_folder_names(session: &mut OAuthSession) -> Result<Vec<Disco
     Ok(folders)
 }
 
+async fn read_folder_count<S>(
+    session: &mut async_imap::Session<S>,
+    folder: &mut DiscoveredFolder,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let status = session
+        .status(&folder.remote_path, "(MESSAGES UNSEEN)")
+        .await
+        .map_err(|error| Error::Backend {
+            backend: "imap-status".into(),
+            message: format!("{}: {error}", folder_label(&folder.remote_path)),
+        })?;
+    folder.unread_count = status.unseen.unwrap_or(0) as i64;
+    folder.total_count = status.exists as i64;
+    folder.counts_known = true;
+    Ok(())
+}
+
 async fn read_folder_counts(
     session: &mut OAuthSession,
     folders: &mut [DiscoveredFolder],
 ) -> Result<()> {
     for folder in folders {
-        let status = session
-            .status(&folder.remote_path, "(MESSAGES UNSEEN)")
-            .await
-            .map_err(|e| Error::Backend {
-                backend: "imap-status".into(),
-                message: format!("{}: {e}", folder_label(&folder.remote_path)),
-            })?;
-        folder.unread_count = status.unseen.unwrap_or(0) as i64;
-        folder.total_count = status.exists as i64;
+        read_folder_count(session, folder).await?;
     }
     Ok(())
+}
+
+async fn read_counts_after_manual_fetch<S>(
+    session: &mut async_imap::Session<S>,
+    folders: &mut [DiscoveredFolder],
+    selected: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let finish = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    // В первую очередь читаем счётчики папки, выбранной пользователем.
+    let index = folders
+        .iter()
+        .position(|folder| folder.remote_path == selected);
+    let order = index
+        .into_iter()
+        .chain((0..folders.len()).filter(|item| Some(*item) != index));
+    for position in order {
+        let folder = &mut folders[position];
+        let deadline = finish.min(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+        match tokio::time::timeout_at(deadline, read_folder_count(session, folder)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    error_kind = error.code(),
+                    "не удалось обновить счётчики папки IMAP"
+                );
+                if connection_lost(&error) {
+                    break;
+                }
+            }
+            Err(_) => {
+                // Ответ остался в сокете. Больше команд на этом соединении не посылаем.
+                break;
+            }
+        }
+    }
+}
+
+async fn manual_imap_read<T>(
+    deadline: Option<tokio::time::Instant>,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, operation)
+            .await
+            .map_err(|_| {
+                Error::classified_backend(
+                    "imap",
+                    ErrorKind::Timeout,
+                    "Сервер IMAP не ответил при проверке папки",
+                )
+            })?,
+        None => operation.await,
+    }
 }
 
 fn imap_list_folder(
@@ -1406,6 +1474,7 @@ fn imap_list_folder(
         display_name,
         role,
         role_inferred: role.is_some() && explicit_role.is_none(),
+        counts_known: false,
         parent_remote_path,
         unread_count: 0,
         total_count: 0,
@@ -2146,22 +2215,31 @@ async fn discover_with_auth(
     retention_days: i64,
 ) -> Result<ImapDiscovery> {
     let mut reconnects = 0usize;
-    let mut session = connect_with_reconnect(&auth, &mut reconnects).await?;
     let selected = cursors
         .iter()
         .find_map(|(path, cursor)| cursor.refresh_selected.then_some(path.as_str()));
+    let initial_deadline =
+        selected.map(|_| tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+    let mut session = manual_imap_read(
+        initial_deadline,
+        connect_with_reconnect(&auth, &mut reconnects),
+    )
+    .await?;
     let mut folders = if selected.is_some() {
-        list_oauth_folder_names(&mut session).await?
+        manual_imap_read(initial_deadline, list_oauth_folder_names(&mut session)).await?
     } else {
         list_folders_with_reconnect(&auth, &mut session, &mut reconnects).await?
     };
-    let capabilities = session
-        .capabilities()
-        .await
-        .map_err(|error| Error::Backend {
-            backend: "imap-capability".into(),
-            message: error.to_string(),
-        })?;
+    let capabilities = manual_imap_read(initial_deadline, async {
+        session
+            .capabilities()
+            .await
+            .map_err(|error| Error::Backend {
+                backend: "imap-capability".into(),
+                message: error.to_string(),
+            })
+    })
+    .await?;
     let qresync = capabilities.has_str("QRESYNC");
     let condstore = qresync || capabilities.has_str("CONDSTORE");
     tracing::debug!(qresync, condstore, "IMAP incremental capabilities");
@@ -2182,15 +2260,20 @@ async fn discover_with_auth(
         // курсор должен остаться прежним: иначе следующий проход счёл бы папку
         // уже сверенной и не прочитал бы её ещё сутки.
         let before_read = folder.clone();
-        match fetch_folder_with_reconnect(
-            &auth,
-            &mut session,
-            folder,
-            cursors.get(&path),
-            Some(retention_days),
-            condstore,
-            qresync,
-            &mut reconnects,
+        let deadline =
+            selected.map(|_| tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        match manual_imap_read(
+            deadline,
+            fetch_folder_with_reconnect(
+                &auth,
+                &mut session,
+                folder,
+                cursors.get(&path),
+                Some(retention_days),
+                condstore,
+                qresync,
+                &mut reconnects,
+            ),
         )
         .await
         {
@@ -2240,6 +2323,7 @@ async fn discover_with_auth(
                     reset_folders.push(path);
                 }
             }
+            Err(error) if selected.is_some() => return Err(error),
             Err(error) => {
                 tracing::warn!(folder = %folder.remote_path, %error, "IMAP: папка пропущена");
                 // Возвращаем курсор к состоянию до чтения (S-006): пропущенная
@@ -2249,8 +2333,10 @@ async fn discover_with_auth(
             }
         }
     }
-    if selected.is_some() {
-        read_folder_counts(&mut session, &mut folders).await?;
+    if let Some(selected) = selected {
+        read_counts_after_manual_fetch(&mut session, &mut folders, selected).await;
+    } else {
+        let _ = session.logout().await;
     }
     if !skipped_folders.is_empty() {
         tracing::warn!(
@@ -2259,7 +2345,6 @@ async fn discover_with_auth(
             "IMAP: проход завершён с пропущенными папками"
         );
     }
-    let _ = session.logout().await;
     Ok(ImapDiscovery {
         folders,
         messages,
@@ -2852,6 +2937,85 @@ fn encode_modified_utf7(value: &str) -> String {
 mod manual_refresh_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn manual_fetch_survives_a_rejected_status_and_preserves_old_counts() {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK Test IMAP\r\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let (tag, command) = line.split_once(' ').unwrap();
+                let response = match command {
+                    command if command.starts_with("LOGIN ") => format!("{tag} OK Done\r\n"),
+                    "SELECT \"Archive\"" => format!(
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] Valid\r\n* OK [UIDNEXT 8] Next\r\n{tag} OK Done\r\n"
+                    ),
+                    "UID SEARCH ALL" => format!("* SEARCH 7\r\n{tag} OK Done\r\n"),
+                    command if command.starts_with("UID FETCH 7 ") => {
+                        let raw = "Subject: selected message\r\n\r\nbody";
+                        format!(
+                            "* 1 FETCH (UID 7 FLAGS () BODY[] {{{}}}\r\n{raw})\r\n{tag} OK Done\r\n",
+                            raw.len()
+                        )
+                    }
+                    "STATUS \"Archive\" (MESSAGES UNSEEN)" => {
+                        format!("* STATUS \"Archive\" (MESSAGES 1 UNSEEN 1)\r\n{tag} OK Done\r\n")
+                    }
+                    "STATUS \"Other\" (MESSAGES UNSEEN)" => {
+                        format!("{tag} NO Status unavailable\r\n")
+                    }
+                    _ => panic!("Unexpected IMAP command: {command}"),
+                };
+                write.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client);
+        client.read_response().await.unwrap();
+        let mut session = client.login("me", "test").await.unwrap();
+        let mut folders = vec![
+            imap_list_folder("Other".into(), None, None),
+            imap_list_folder("Archive".into(), None, None),
+        ];
+        let (messages, _, _, _, _, _) = fetch_incremental_messages(
+            &mut session,
+            &mut folders[1],
+            None,
+            10,
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        read_counts_after_manual_fetch(&mut session, &mut folders, "Archive").await;
+        assert_eq!(messages.len(), 1);
+        assert!(!folders[0].counts_known);
+        assert!(folders[1].counts_known);
+        assert_eq!(folders[1].unread_count, 1);
+        drop(session);
+        server.await.unwrap();
+
+        let db = crate::storage::repo::test_storage::open_test_db("imap-partial-status").await;
+        let account: i64 = sqlx::query_scalar("INSERT INTO accounts(uuid,email,provider,backend_kind,auth_kind) VALUES('manual-status','test@example.test','generic','imap','password') RETURNING id")
+            .fetch_one(&db.write_pool).await.unwrap();
+        sqlx::query("INSERT INTO folders(account_id,remote_path,display_name,unread_count,total_count) VALUES(?,'Other','Other',8,12)")
+            .bind(account).execute(&db.write_pool).await.unwrap();
+        db.save_discovered_folders(account, &folders).await.unwrap();
+        db.save_discovered_messages(account, &messages, false)
+            .await
+            .unwrap();
+        let counts: (i64, i64) = sqlx::query_as("SELECT unread_count,total_count FROM folders WHERE account_id=? AND remote_path='Other'").bind(account).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(counts, (8, 12));
+        let subject: String = sqlx::query_scalar("SELECT subject FROM messages WHERE account_id=?")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(subject, "selected message");
+        db.close().await;
+    }
 
     #[tokio::test]
     async fn manual_refresh_reads_current_uids_and_flags_on_basic_imap() {

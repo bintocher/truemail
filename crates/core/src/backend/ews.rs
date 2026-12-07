@@ -1619,6 +1619,7 @@ fn parse_folders(xml: &str) -> Result<Vec<DiscoveredFolder>> {
             display_name: name.to_owned(),
             role: infer_folder_role(name, name),
             role_inferred: true,
+            counts_known: true,
             parent_remote_path,
             unread_count: unread,
             total_count: total,

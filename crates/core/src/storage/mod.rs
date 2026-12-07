@@ -1490,6 +1490,7 @@ mod tests {
             display_name: "Inbox".into(),
             role: Some(FolderRole::Inbox),
             role_inferred: false,
+            counts_known: true,
             parent_remote_path: None,
             unread_count: 0,
             total_count: 2,

@@ -34,12 +34,17 @@ function goMail(){const a=document.getElementById('app');a.classList.remove('cal
 // поэтому переключаем список на папку письма, а не полагаемся на текущий вид.
 window.openMessageById=async function(id){
   goMail();
+  const navigation=readingNavigationVersion;
   let message=messages.find(item=>item.id===id);
   if(!message){
     // В messages лежит лишь по странице писем на папку - недостающее письмо берём с бэкенда.
     try{
-      const full=(await window.tm?.getLocalMessage?.(id))??await window.tm?.getMessage?.(id);if(full?.meta)message={...full.meta};
+      const local=await window.tm?.getLocalMessage?.(id);
+      if(navigation!==readingNavigationVersion)return;
+      const full=local??await window.tm?.getMessage?.(id);
+      if(full?.meta)message={...full.meta};
     }catch(error){console.error('openMessageById',error);}
+    if(navigation!==readingNavigationVersion)return;
     if(!message){showToast(L('Письмо не найдено','Message not found'));return;}
     messages=[...messages,message];
   }
