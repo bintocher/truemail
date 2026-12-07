@@ -250,6 +250,7 @@ pub struct ImapDiscovery {
     /// Папки, пропущенные из-за обрыва соединения (S-006 imap-reconnect-resilience.md).
     /// Пустой вектор означает, что проход обошёл все папки.
     pub skipped_folders: Vec<String>,
+    pub retain_folder_paths: Vec<String>,
 }
 
 struct OAuth2<'a> {
@@ -2007,6 +2008,7 @@ async fn discover_inbox(
             .into_iter()
             .collect(),
         skipped_folders: Vec::new(),
+        retain_folder_paths: Vec::new(),
     })
 }
 
@@ -2463,6 +2465,7 @@ async fn discover_with_auth(
         flag_updates,
         deleted_uids,
         skipped_folders,
+        retain_folder_paths: Vec::new(),
     })
 }
 

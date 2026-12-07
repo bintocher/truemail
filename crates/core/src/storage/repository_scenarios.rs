@@ -182,6 +182,19 @@ async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
         .await
         .unwrap()
         .unwrap();
+    db.save_discovered_messages(account, std::slice::from_ref(&message), false)
+        .await
+        .unwrap();
+    // В этот момент выход оставил бы две долговечные копии, включая старое
+    // закрепление. Удалять прежнюю строку можно лишь после этой записи.
+    assert!(
+        db.get_message_for_display(original)
+            .await
+            .unwrap()
+            .meta
+            .pinned_at
+            .is_some()
+    );
     db.reconcile_exact_remote_projections(
         account,
         std::slice::from_ref(&message),
@@ -191,9 +204,6 @@ async fn moved_projection_keeps_its_downloaded_mime_and_local_pin() {
     )
     .await
     .unwrap();
-    db.save_discovered_messages(account, &[message], false)
-        .await
-        .unwrap();
     let id: i64 = sqlx::query_scalar("SELECT id FROM messages WHERE folder_id=?")
         .bind(archive)
         .fetch_one(&db.pool)

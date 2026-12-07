@@ -1668,12 +1668,23 @@ impl Db {
         account_id: i64,
         folders: &[crate::backend::DiscoveredFolder],
     ) -> Result<usize> {
+        self.reconcile_discovered_folders_retaining(account_id, folders, &[])
+            .await
+    }
+
+    pub(crate) async fn reconcile_discovered_folders_retaining(
+        &self,
+        account_id: i64,
+        folders: &[crate::backend::DiscoveredFolder],
+        retain: &[String],
+    ) -> Result<usize> {
         if folders.is_empty() {
             return Ok(0);
         }
         let active = folders
             .iter()
             .map(|folder| folder.remote_path.as_str())
+            .chain(retain.iter().map(String::as_str))
             .collect::<std::collections::HashSet<_>>();
         let limits = self.limit_set();
         let mut tx = self.begin_write().await?;
@@ -1786,21 +1797,20 @@ impl Db {
                 },
             )
             .collect::<std::collections::HashMap<_, _>>();
-        let known_uid_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT f.remote_path, m.uid
-             FROM messages m JOIN folders f ON f.id=m.folder_id
+        let identities: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT f.remote_path, m.uid, CASE WHEN a.backend_kind='jmap' THEN m.remote_id END
+             FROM messages m JOIN folders f ON f.id=m.folder_id JOIN accounts a ON a.id=f.account_id
              WHERE f.account_id=? AND f.pending_uidvalidity IS NULL
                AND (m.imap_uidvalidity IS NULL OR f.uidvalidity IS NULL OR m.imap_uidvalidity=f.uidvalidity)
              ORDER BY f.remote_path, m.uid",
-        )
-        .bind(account_id)
-        .fetch_all(&self.pool)
-        .await?;
-        for (path, uid) in known_uid_rows {
-            if let Some(cursor) = cursors.get_mut(&path)
-                && let Ok(uid) = u32::try_from(uid)
-            {
-                cursor.known_uids.push(uid);
+        ).bind(account_id).fetch_all(&self.pool).await?;
+        for (path, uid, remote_id) in identities {
+            if let Some(cursor) = cursors.get_mut(&path) {
+                if let Some(remote_id) = remote_id {
+                    cursor.known_remote_ids.push(remote_id);
+                } else if let Ok(uid) = u32::try_from(uid) {
+                    cursor.known_uids.push(uid);
+                }
             }
         }
         Ok(cursors)

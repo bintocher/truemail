@@ -1179,6 +1179,7 @@ pub async fn discover(
         flag_updates: Vec::new(),
         deleted_uids: Vec::new(),
         skipped_folders: Vec::new(),
+        retain_folder_paths: Vec::new(),
     })
 }
 

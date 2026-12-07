@@ -1677,6 +1677,12 @@ impl AccountManager {
         self.db
             .save_discovered_folders(account.id, &discovery.folders)
             .await?;
+        let save_before_reconcile = account.backend_kind == BackendKind::Jmap;
+        if save_before_reconcile {
+            self.db
+                .save_discovered_messages(account.id, &discovery.messages, false)
+                .await?;
+        }
         if self
             .db
             .reconcile_imap_folder_renames(account.id, &discovery, &cursors)
@@ -1695,7 +1701,11 @@ impl AccountManager {
         // поднимать ли перезагрузку данных в интерфейсе.
         let folders_reconciled = self
             .db
-            .reconcile_discovered_folders(account.id, &discovery.folders)
+            .reconcile_discovered_folders_retaining(
+                account.id,
+                &discovery.folders,
+                &discovery.retain_folder_paths,
+            )
             .await?;
         let vanished = self
             .db
@@ -1715,9 +1725,11 @@ impl AccountManager {
                 &discovery.server_remote_ids,
             )
             .await?;
-        self.db
-            .save_discovered_messages(account.id, &discovery.messages, false)
-            .await?;
+        if !save_before_reconcile {
+            self.db
+                .save_discovered_messages(account.id, &discovery.messages, false)
+                .await?;
+        }
         self.db
             .save_folder_sync_tokens(account.id, &discovery.folders)
             .await?;
@@ -4016,21 +4028,6 @@ impl AccountManager {
                 let selected = cursors.entry(path.to_owned()).or_default();
                 selected.force_imap_snapshot = true;
                 selected.refresh_selected = true;
-                if account.backend_kind == BackendKind::Jmap
-                    && let Some(folder) = self
-                        .db
-                        .list_folders(account.id)
-                        .await?
-                        .into_iter()
-                        .find(|folder| folder.remote_path == path)
-                {
-                    selected.known_remote_ids = self
-                        .db
-                        .folder_remote_message_ids(folder.id)
-                        .await?
-                        .into_iter()
-                        .collect();
-                }
             }
         }
         let mut warnings = Vec::new();
@@ -4100,123 +4097,41 @@ impl AccountManager {
                 }
                 // Обрыв связи посреди обхода папок (imap-reconnect-resilience.md).
                 apply_skipped_folders(&imap.skipped_folders, imap.folders.len(), &mut warnings)?;
-                let saved = match self
-                    .db
-                    .save_discovered_folders(account.id, &imap.folders)
-                    .await
-                {
-                    Ok(()) => {
-                        if self
-                            .db
-                            .reconcile_imap_folder_renames(account.id, &imap, &cursors)
-                            .await?
-                        {
-                            self.db
-                                .save_discovered_folders(account.id, &imap.folders)
-                                .await?;
-                        }
-                        match self
-                            .db
-                            .reconcile_imap_snapshot(
-                                account.id,
-                                &imap.server_uids,
-                                &imap.reset_folders,
-                            )
-                            .await
-                        {
-                            Ok(_) => {
-                                if let Err(error) = self
-                                    .db
-                                    .reconcile_discovered_folders(account.id, &imap.folders)
-                                    .await
-                                {
-                                    warnings.push(SyncWarning::from_error(
-                                        "Удалённые папки не очищены",
-                                        &error,
-                                        None,
-                                    ));
-                                }
-                                if let Err(error) = self
-                                    .db
-                                    .apply_imap_vanished(account.id, &imap.deleted_uids)
-                                    .await
-                                {
-                                    warnings.push(SyncWarning::from_error(
-                                        "Удаления IMAP не сохранились",
-                                        &error,
-                                        None,
-                                    ));
-                                }
-                                if let Err(error) = self
-                                    .db
-                                    .apply_imap_flag_updates(account.id, &imap.flag_updates)
-                                    .await
-                                {
-                                    warnings.push(SyncWarning::from_error(
-                                        "Флаги писем не сохранились",
-                                        &error,
-                                        None,
-                                    ));
-                                }
-                                match self
-                                    .db
-                                    .reconcile_exact_remote_projections(
-                                        account.id,
-                                        &imap.messages,
-                                        &imap.changed_remote_ids,
-                                        imap.remote_snapshot.as_deref(),
-                                        &imap.server_remote_ids,
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => {
-                                        match self
-                                            .db
-                                            .save_discovered_messages(
-                                                account.id,
-                                                &imap.messages,
-                                                false,
-                                            )
-                                            .await
-                                        {
-                                            Ok(()) => {
-                                                match self
-                                                    .db
-                                                    .save_folder_sync_tokens(
-                                                        account.id,
-                                                        &imap.folders,
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(()) => {
-                                                        self.db
-                                                            .rebind_stale_imap_operations(
-                                                                account.id,
-                                                            )
-                                                            .await?;
-                                                        if let Err(error) = self
-                                                            .db
-                                                            .process_sync_batch_stages()
-                                                            .await
-                                                        {
-                                                            tracing::warn!(%error, "правила обработки будут повторены при следующей синхронизации");
-                                                        }
-                                                        Ok(())
-                                                    }
-                                                    Err(error) => Err(error),
-                                                }
-                                            }
-                                            Err(error) => Err(error),
-                                        }
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            Err(error) => Err(error),
-                        }
+                let save_before_reconcile = account.backend_kind == BackendKind::Jmap;
+                let saved: Result<()> = async {
+                    self.db.save_discovered_folders(account.id, &imap.folders).await?;
+                    if save_before_reconcile {
+                        self.db.save_discovered_messages(account.id, &imap.messages, false).await?;
                     }
-                    Err(error) => Err(error),
-                };
+                    if self.db.reconcile_imap_folder_renames(account.id, &imap, &cursors).await? {
+                        self.db.save_discovered_folders(account.id, &imap.folders).await?;
+                    }
+                    self.db.reconcile_imap_snapshot(account.id, &imap.server_uids, &imap.reset_folders).await?;
+                    if let Err(error) = self.db.reconcile_discovered_folders_retaining(
+                        account.id, &imap.folders, &imap.retain_folder_paths,
+                    ).await {
+                        warnings.push(SyncWarning::from_error("Удалённые папки не очищены", &error, None));
+                    }
+                    if let Err(error) = self.db.apply_imap_vanished(account.id, &imap.deleted_uids).await {
+                        warnings.push(SyncWarning::from_error("Удаления IMAP не сохранились", &error, None));
+                    }
+                    if let Err(error) = self.db.apply_imap_flag_updates(account.id, &imap.flag_updates).await {
+                        warnings.push(SyncWarning::from_error("Флаги писем не сохранились", &error, None));
+                    }
+                    self.db.reconcile_exact_remote_projections(
+                        account.id, &imap.messages, &imap.changed_remote_ids,
+                        imap.remote_snapshot.as_deref(), &imap.server_remote_ids,
+                    ).await?;
+                    if !save_before_reconcile {
+                        self.db.save_discovered_messages(account.id, &imap.messages, false).await?;
+                    }
+                    self.db.save_folder_sync_tokens(account.id, &imap.folders).await?;
+                    self.db.rebind_stale_imap_operations(account.id).await?;
+                    if let Err(error) = self.db.process_sync_batch_stages().await {
+                        tracing::warn!(%error, "правила обработки будут повторены при следующей синхронизации");
+                    }
+                    Ok(())
+                }.await;
                 match saved {
                     Ok(()) => imap.folders.len(),
                     Err(error) if matches!(mode, MailSyncMode::Manual { .. }) => return Err(error),

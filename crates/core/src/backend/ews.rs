@@ -1113,6 +1113,7 @@ impl EwsBackend {
             flag_updates: Vec::new(),
             deleted_uids: Vec::new(),
             skipped_folders,
+            retain_folder_paths: Vec::new(),
         })
     }
 
@@ -1147,6 +1148,7 @@ impl EwsBackend {
                 flag_updates: Vec::new(),
                 deleted_uids: Vec::new(),
                 skipped_folders: Vec::new(),
+                retain_folder_paths: Vec::new(),
             });
         }
         let folder_xml = format!(r#"<t:FolderId Id="{}"/>"#, escape(&folder.remote_path));
@@ -1180,6 +1182,7 @@ impl EwsBackend {
             flag_updates: Vec::new(),
             deleted_uids: Vec::new(),
             skipped_folders: Vec::new(),
+            retain_folder_paths: Vec::new(),
         })
     }
 
