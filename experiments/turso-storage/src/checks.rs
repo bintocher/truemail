@@ -51,7 +51,11 @@ pub async fn migration_probe(path: &Path) -> Result<()> {
             event(json!({"check":"unmodified_migrations","engine":"turso-wal",
                 "applied":applied,"first_failure":script.file_name().to_string_lossy(),
                 "error":format!("{error:#}")}));
-            break;
+            if script.file_name() == "0008_search.sql" {
+                known_limitation(Engine::TursoWal, Err(error), "no such module: fts5")?;
+                break;
+            }
+            return Err(error.context("unexpected Turso migration error"));
         }
         conn.batch("COMMIT").await?;
         applied += 1;
@@ -223,7 +227,7 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
         checks?;
         let files = scan_files(dir.path(), CANARY)?;
         ensure!(
-            files.iter().all(|file| file["marker_visible"] == false),
+            !files.is_empty() && files.iter().all(|file| file["marker_visible"] == false),
             "plaintext test marker in encrypted storage"
         );
         event(json!({"check":"encryption_canary","engine":engine.name(),"while_open":files}));
@@ -246,7 +250,7 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
     let files = scan_files(dir.path(), CANARY)?;
     event(json!({"check":"encryption_canary","engine":engine.name(),"after_close":files}));
     ensure!(
-        files.iter().all(|file| file["marker_visible"] == false),
+        !files.is_empty() && files.iter().all(|file| file["marker_visible"] == false),
         "plaintext test marker in encrypted storage after close"
     );
     Ok(())
@@ -337,9 +341,11 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
         )
         .await;
     let compatibility = shape(engine, "without_rowid_composite_key", no_rowid);
-    if engine == Engine::SqlCipher {
-        compatibility?;
-    }
+    known_limitation(
+        engine,
+        compatibility,
+        "WITHOUT ROWID tables are an experimental feature",
+    )?;
     let no_rowid_unique = conn
         .batch(
             "CREATE TABLE fixture_unique(id INTEGER PRIMARY KEY,
@@ -347,9 +353,11 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
         )
         .await;
     let compatibility = shape(engine, "without_rowid_secondary_unique", no_rowid_unique);
-    if engine == Engine::SqlCipher {
-        compatibility?;
-    }
+    known_limitation(
+        engine,
+        compatibility,
+        "secondary UNIQUE constraints on WITHOUT ROWID tables are not supported",
+    )?;
     let fk_check = async {
         conn.batch("PRAGMA foreign_keys=OFF; INSERT INTO child VALUES(90,999);")
             .await?;
@@ -361,9 +369,7 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
     }
     .await;
     let compatibility = shape(engine, "foreign_key_check", fk_check);
-    if engine == Engine::SqlCipher {
-        compatibility?;
-    }
+    known_limitation(engine, compatibility, "orphan was not reported")?;
     Ok(())
 }
 
@@ -373,6 +379,13 @@ fn shape(engine: Engine, check: &str, result: Result<()>) -> Result<()> {
         "pass":result.is_ok(),"error":result.as_ref().err().map(|error|format!("{error:#}"))}),
     );
     result
+}
+
+fn known_limitation(engine: Engine, result: Result<()>, detail: &str) -> Result<()> {
+    match result {
+        Err(error) if engine != Engine::SqlCipher && error.to_string().contains(detail) => Ok(()),
+        result => result,
+    }
 }
 
 pub async fn concurrent(engine: Engine) -> Result<()> {
@@ -544,6 +557,7 @@ pub async fn crash(engine: Engine) -> Result<()> {
             ensure!(response.status.success(), "key probe child failed");
             Ok(serde_json::from_slice(&response.stdout)?)
         };
+        let after_kill = scan_files(dir.path(), NEW_CANARY)?;
         let correct_key = key_report("correct-key")?;
         let wrong_key = key_report("wrong-key")?;
         let no_key = key_report("no-key")?;
@@ -576,12 +590,17 @@ pub async fn crash(engine: Engine) -> Result<()> {
             json!({"check":"crash_recovery","case":mode,"engine":engine.name(),
             "committed_state_correct":state == expected,"index_correct":index_correct,
             "correct_key":correct_key, "wrong_key":wrong_key, "no_key":no_key,
-            "before_kill":files}),
+            "before_kill":files,"after_kill":after_kill}),
         );
         ensure!(
             state == expected
                 && index_correct
+                && !files.is_empty()
                 && files.iter().all(|file| file["marker_visible"] == false)
+                && !after_kill.is_empty()
+                && after_kill
+                    .iter()
+                    .all(|file| file["marker_visible"] == false)
                 && correct_key["readable"] == true
                 && wrong_key["readable"] == false
                 && no_key["readable"] == false

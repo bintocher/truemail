@@ -176,7 +176,7 @@ fn digest_part(digest: &mut Sha256, data: &[u8]) {
     digest.update(data);
 }
 
-pub async fn benchmark(engine: Engine, dir: &Path) -> Result<()> {
+pub async fn benchmark(engine: Engine, dir: &Path, order: &str) -> Result<()> {
     let store = Database::create(engine, &dir.join(format!("{}.db", engine.name()))).await?;
     let mut writer = store.connect().await?;
     seed(&mut writer).await?;
@@ -264,7 +264,7 @@ pub async fn benchmark(engine: Engine, dir: &Path) -> Result<()> {
             }
         };
         event(
-            json!({"check":"latency_ms","engine":engine.name(),"round":round,"samples":TRIALS,
+            json!({"check":"latency_ms","engine":engine.name(),"round":round,"samples":TRIALS,"order":order,
             "folder":percentiles(mailbox),"body":percentiles(message),"search":percentiles(search),
             "writer_commit":percentiles(commits), "heartbeat_ticks":ticks,
             "max_heartbeat_gap_ms":longest_gap.as_secs_f64()*1000.}),

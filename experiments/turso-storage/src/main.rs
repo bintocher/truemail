@@ -54,13 +54,16 @@ async fn main() -> Result<()> {
             let dir = tempfile::tempdir()?;
             let mut failed = 0;
             let mut engines = [Engine::SqlCipher, Engine::TursoWal, Engine::TursoMvcc];
-            match args.next().as_deref() {
-                Some("--reverse") => engines.reverse(),
-                None => {}
+            let order = match args.next().as_deref() {
+                Some("--reverse") => {
+                    engines.reverse();
+                    "reverse"
+                }
+                None => "forward",
                 _ => anyhow::bail!("usage: bench [--reverse]"),
-            }
+            };
             for engine in engines {
-                if let Err(error) = archive::benchmark(engine, dir.path()).await {
+                if let Err(error) = archive::benchmark(engine, dir.path(), order).await {
                     failed += 1;
                     event(
                         json!({"check":"latency_ms","engine":engine.name(),"pass":false,"error":format!("{error:#}")}),
