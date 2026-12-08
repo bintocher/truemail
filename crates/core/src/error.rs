@@ -7,12 +7,14 @@ pub enum ErrorKind {
     NeedsReauth,
     RateLimited,
     Timeout,
+    MailQueueBusy,
     NetworkUnavailable,
     CertificateError,
     ServerUnavailable,
     Forbidden,
     AccountConfig,
     StorageError,
+    StorageBusy,
     SecretStoreError,
     CryptoError,
     Unknown,
@@ -25,12 +27,14 @@ impl ErrorKind {
             Self::NeedsReauth => "needs_reauth",
             Self::RateLimited => "rate_limited",
             Self::Timeout => "timeout",
+            Self::MailQueueBusy => "mail_queue_busy",
             Self::NetworkUnavailable => "network_unavailable",
             Self::CertificateError => "certificate_error",
             Self::ServerUnavailable => "server_unavailable",
             Self::Forbidden => "forbidden",
             Self::AccountConfig => "account_config",
             Self::StorageError => "storage_error",
+            Self::StorageBusy => "storage_busy",
             Self::SecretStoreError => "secret_store_error",
             Self::CryptoError => "crypto_error",
             Self::Unknown => "unknown",
@@ -208,7 +212,9 @@ impl Error {
 
     pub fn kind(&self) -> ErrorKind {
         match self {
+            Self::Db(sqlx::Error::PoolTimedOut) => ErrorKind::StorageBusy,
             Self::Db(_) => ErrorKind::StorageError,
+            Self::AccountWorkBusy => ErrorKind::MailQueueBusy,
             Self::Io(error) => match error.kind() {
                 std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
                 std::io::ErrorKind::ConnectionAborted
@@ -224,7 +230,6 @@ impl Error {
             },
             Self::Json(_)
             | Self::Other(_)
-            | Self::AccountWorkBusy
             | Self::ImapMessageIdentityChanged
             | Self::SmtpRejected(_) => ErrorKind::Unknown,
             Self::Backend { message, .. } => classify_backend_message(message),
@@ -581,6 +586,7 @@ mod tests {
     fn every_general_error_has_a_stable_code() {
         let cases = [
             (Error::Db(sqlx::Error::RowNotFound), "storage_error"),
+            (Error::Db(sqlx::Error::PoolTimedOut), "storage_busy"),
             (
                 Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "x")),
                 "timeout",

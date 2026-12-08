@@ -168,6 +168,17 @@ fn event_payload(line: &[u8]) -> Option<&str> {
 }
 
 #[tauri::command]
+pub async fn activity_storage_ready(state: State<'_, AppState>) -> CmdResult<bool> {
+    let active = core(&state).await?;
+    for pool in [&active.db.pool, &active.db.write_pool] {
+        if pool.acquire().await.is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(std::sync::Arc::ptr_eq(&active, &core(&state).await?))
+}
+
+#[tauri::command]
 pub async fn read_ui_activity(
     state: State<'_, AppState>,
     limit: usize,

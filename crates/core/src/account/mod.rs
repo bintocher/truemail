@@ -1123,6 +1123,11 @@ pub enum ImapReconciliation {
     Completed,
 }
 
+pub enum MailActionProgress {
+    Reconciliation(ImapReconciliation),
+    SentCopySettled,
+}
+
 /// Структурированное предупреждение частично успешного прохода. Вид ошибки
 /// нужен интерфейсу для общей таблицы текста, а исходная причина остаётся
 /// только в подробностях.
@@ -2960,7 +2965,7 @@ impl AccountManager {
     pub async fn process_mail_outbox_with_reconciliation(
         &self,
         account: &Account,
-        report_reconciliation: impl FnMut(ImapReconciliation),
+        mut report_reconciliation: impl FnMut(ImapReconciliation),
     ) -> Result<usize> {
         let mut completed = 0;
         while let Some(count) = self.process_next_send(account).await? {
@@ -2968,7 +2973,11 @@ impl AccountManager {
         }
         Ok(completed
             + self
-                .process_mail_actions(account, report_reconciliation)
+                .process_mail_actions(account, |progress| {
+                    if let MailActionProgress::Reconciliation(reconciliation) = progress {
+                        report_reconciliation(reconciliation);
+                    }
+                })
                 .await?)
     }
 
@@ -2996,7 +3005,7 @@ impl AccountManager {
     pub async fn process_mail_actions(
         &self,
         account: &Account,
-        mut report_reconciliation: impl FnMut(ImapReconciliation),
+        mut report: impl FnMut(MailActionProgress),
     ) -> Result<usize> {
         let work = self.sync_registry.account(account.id).await;
         let Ok(_actions) = work.actions.try_lock() else {
@@ -3032,12 +3041,17 @@ impl AccountManager {
         let mut user_action_stopped = false;
         let mut delete_unavailable = false;
         let mut deferred_messages = std::collections::HashSet::new();
+        let mut dependent_release = Ok(());
+        let mut sent_copy_settled = false;
         for operation in operations {
             if operation
                 .message_id
                 .is_some_and(|id| deferred_messages.contains(&id))
             {
-                self.db.release_dependent_action(operation.id).await?;
+                dependent_release = self.db.release_dependent_action(operation.id).await;
+                if dependent_release.is_err() {
+                    break;
+                }
                 continue;
             }
             let applied = if operation.op_kind == "append_sent" {
@@ -3126,19 +3140,29 @@ impl AccountManager {
                     error_kind = error.code(),
                     "не удалось записать итог операции с письмом"
                 );
+            } else if operation.op_kind == "append_sent" {
+                sent_copy_settled = true;
             }
         }
+        if sent_copy_settled {
+            report(MailActionProgress::SentCopySettled);
+        }
+        dependent_release?;
         if stale_identity {
             tracing::info!(
                 account_id = account.id,
                 "действия IMAP остановлены, начата сверка папок"
             );
-            report_reconciliation(ImapReconciliation::Required {
-                user_action_stopped,
-            });
+            report(MailActionProgress::Reconciliation(
+                ImapReconciliation::Required {
+                    user_action_stopped,
+                },
+            ));
             match self.reconcile_outbox_imap(account).await {
                 Ok(result) if result.warnings.is_empty() => {
-                    report_reconciliation(ImapReconciliation::Completed);
+                    report(MailActionProgress::Reconciliation(
+                        ImapReconciliation::Completed,
+                    ));
                 }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(
@@ -3935,13 +3959,7 @@ impl AccountManager {
                 Ok::<_, crate::Error>((lifecycle, permit))
             })
             .await
-            .map_err(|_| {
-                crate::Error::classified_backend(
-                    "mail-queue",
-                    ErrorKind::Timeout,
-                    "Предыдущая работа с ящиком ещё выполняется",
-                )
-            })??;
+            .map_err(|_| crate::Error::AccountWorkBusy)??;
         self.sync_mail_account_inner(account, MailSyncMode::Manual { folder_path })
             .await
     }

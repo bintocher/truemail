@@ -457,7 +457,7 @@ test('успешная сверка IMAP сохраняет итог остан�
   assert.equal(entries(app)[0].querySelector('.activity-count'),null);
   await app.settle(3);
   assert.deepEqual(app.calls.filter(call=>call.command==='recordUiActivity').map(call=>call.args[0].kind),
-    ['imap_action_failed','imap_action_failed']);
+    ['imap_action_failed']);
 });
 
 test('журнал скрывает сохранённые старой версией сообщения об устранённых сбоях', async () => {
@@ -466,6 +466,9 @@ test('журнал скрывает сохранённые старой верс
     {id:'old/1',time,level:'info',kind:'notice',text:'Действие с письмом остановлено. Сервер изменил номера писем. Обновите папку и проверьте письмо перед повтором.',count:83},
     {id:'old/2',time,level:'error',kind:'network_unavailable',text:'Нет соединения с сетью.',actionStatus:'Синхронизация восстановлена.',count:1},
     {id:'old/3',time,level:'error',kind:'invalid_credentials',text:'Требуется вход.',count:1},
+    {id:'old/4',time,level:'error',kind:'storage_error',details:'хранилище: pool timed out while waiting for an open connection'},
+    {id:'old/5',time,level:'error',kind:'timeout',details:'Предыдущая проверка почтового ящика ещё выполняется'},
+    {id:'old/6',time,level:'info',kind:'notice',text:'Итог отправки неизвестен для 1 писем.'},
   ]}});
   app.document.getElementById('statusbarText').click();
   await app.settle(3);
@@ -498,14 +501,90 @@ test('после общего сбоя почта и календарь восс
   assert.equal(statusText(app), '');
 });
 
-test('сообщение о двух неподтверждённых отправках открывает исходящие', async () => {
-  const app = await errorApp({bridge:{startupSendState:()=>({pending:[],expired:0,uncertain:2})}});
-  await app.sandbox.window.restoreUndoWindows();
+test('предупреждение о неподтверждённой отправке обновляется по всей очереди', async () => {
+  let count=2;
+  let copies=0;
+  const app = await errorApp({bridge:{uncertainSendCounts:()=>({send:count,sent_copy:copies})}});
+  await app.sandbox.window.reloadQueueSections();
+  assert.match(statusText(app), /2.*Отправленные/);
+  app.applyLimits({limit_activity_log_entries:1});
+  app.sandbox.window.showToast('Письмо перемещено в корзину');
+  assert.equal(entries(app).length,1);
   assert.match(statusText(app), /2.*Отправленные/);
   app.document.querySelector('#statusbarText .statusbar-entry-action').click();
   await app.settle(3);
   assert.ok(app.document.getElementById('set-outbox').classList.contains('active'));
   assert.ok(app.document.getElementById('settingsView').classList.contains('active'));
+  assert.ok(entries(app)[0].querySelector('.activity-entry-action'));
+  count=1;
+  await app.sandbox.window.reloadQueueSections();
+  assert.equal(entries(app).length,1);
+  assert.match(statusText(app), /1.*Отправленные/);
+  assert.equal(entries(app)[0].querySelector('.activity-count'),null);
+  count=0;
+  copies=1;
+  await app.sandbox.window.reloadQueueSections();
+  assert.equal(entries(app).length,1);
+  assert.match(statusText(app),/Сохранение копии не подтверждено/);
+  copies=0;
+  await app.sandbox.window.reloadQueueSections();
+  assert.equal(entries(app).length,0);
+  assert.equal(app.calls.some(call=>call.command==='recordUiActivity'&&call.args[0]?.kind==='send_uncertain'),false);
+});
+
+test('одно предупреждение о занятых соединениях удаляется после проверки обоих пулов', async () => {
+  let ready=false;
+  const app=await errorApp({bridge:{activityStorageReady:()=>ready}});
+  const show=app.sandbox.window.showApiError;
+  show({kind:'storage_busy',account_id:1});
+  show({kind:'storage_busy',account_id:2});
+  assert.equal(entries(app).length,1);
+  assert.equal(entries(app)[0].querySelector('.activity-count'),null);
+  await app.advanceTimers(5000);
+  assert.equal(entries(app).length,1);
+  show({kind:'storage_error',message:'Другая ошибка базы'});
+  ready=true;
+  await app.advanceTimers(5000);
+  assert.deepEqual(entries(app).map(entry=>entry.querySelector('pre').textContent),
+    ['Причина транспорта: Другая ошибка базы']);
+});
+
+test('ручная проверка очищает предупреждение только для повторно проверенной папки', async () => {
+  const app=await errorApp();
+  const report=app.sandbox.window.reportManualRefreshActivity;
+  const failure={kind:'mail_queue_busy',account_id:1};
+  report('1:7',[failure]);
+  report('1:7',[failure]);
+  report('1:8',[failure]);
+  assert.equal(entries(app).length,2);
+  assert.match(statusText(app),/проверка почтового ящика ещё выполняется/i);
+  const sync=app.sandbox.window.handleSyncState;
+  sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:-1});
+  assert.equal(entries(app).length,2);
+  report('1:7',[]);
+  assert.equal(entries(app).length,1);
+  report('1:8',[]);
+  assert.equal(entries(app).length,0);
+  sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:200});
+  report('1:7',[failure],undefined,100);
+  assert.equal(entries(app).length,0);
+});
+
+test('частичный успех удаляет прежнюю причину и сохраняет действующее предупреждение', async () => {
+  const app=await errorApp();
+  const sync=app.sandbox.window.handleSyncState;
+  sync({account_id:1,scope:'mail',status:'error',error_kind:'needs_reauth',mail_finished_at:100});
+  assert.match(statusText(app),/снова войти/);
+  const ready={account_id:1,scope:'mail',status:'ready',mail_finished_at:200,
+    warnings:[{kind:'certificate_error'}]};
+  sync(ready);
+  assert.equal(entries(app).length,1);
+  assert.match(statusText(app),/сертификат/);
+  sync({...ready,mail_finished_at:300});
+  assert.equal(entries(app).length,1);
+  assert.equal(entries(app)[0].querySelector('.activity-count'),null);
+  sync({...ready,mail_finished_at:400,warnings:[]});
+  assert.equal(entries(app).length,0);
 });
 
 test('S-008: повтор той же ошибки показывает счётчик, а не вторую запись', async () => {

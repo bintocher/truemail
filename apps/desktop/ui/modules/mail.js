@@ -202,20 +202,18 @@ function updateFolderRefreshButton(){
   refreshFolderButton.disabled=busy||!accounts.length;
   refreshFolderButton.setAttribute('aria-busy',String(busy));
 }
-window.finishManualMailRefresh=async function({account_id,folder_id,warnings,error}){
+window.finishManualMailRefresh=async function({account_id,folder_id,warnings,error,finished_at}){
   const key=mailRefreshKey(account_id,folder_id);
   const pending=pendingManualMailRefresh.get(key);
   if(!pending)return;
-  if(error)showToast({...error,message:error?.message||String(error),account_id});
-  for(const warning of warnings||[])showToast({...warning,account_id});
+  const failures=(warnings||[]).map(warning=>({...warning,account_id}));
+  if(error)failures.push({...error,message:error?.message||String(error),account_id});
+  window.reportManualRefreshActivity(key,failures,()=>startManualMailRefresh([account_id],folder_id),finished_at);
   try{await window.reloadCoreData([account_id]);}
   catch(error){showToast(error);}
   finally{if(pendingManualMailRefresh.get(key)===pending)pendingManualMailRefresh.delete(key);updateFolderRefreshButton();}
 };
-refreshFolderButton.onclick=async()=>{
-  if(tasksSectionOpen)return;
-  const folderId=currentFolderId;
-  const accountIds=folderRefreshAccounts().map(account=>account.id);
+async function startManualMailRefresh(accountIds,folderId){
   if(!accountIds.length||accountIds.some(id=>pendingManualMailRefresh.has(mailRefreshKey(id,folderId))))return;
   const pending={};
   accountIds.forEach(id=>pendingManualMailRefresh.set(mailRefreshKey(id,folderId),pending));
@@ -228,6 +226,10 @@ refreshFolderButton.onclick=async()=>{
       if(pendingManualMailRefresh.get(mailRefreshKey(accountId,folderId))===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,error});
     }
   }));
+}
+refreshFolderButton.onclick=()=>{
+  if(tasksSectionOpen)return;
+  return startManualMailRefresh(folderRefreshAccounts().map(account=>account.id),currentFolderId);
 };
 // Раздел тегов: список меток в навигации, клик - письма с этим тегом.
 // Счётчик метки берём из базы: по загруженным в память письмам он показывал

@@ -11,16 +11,12 @@
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.activityLogModel = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function() {
-  const temporarySyncKinds = new Set(['network_unavailable', 'server_unavailable', 'timeout']);
-
-  function isTemporarySyncKind(kind) {
-    return temporarySyncKinds.has(kind);
-  }
-
   function isObsoleteHistoryEntry(entry) {
     // Старые версии сохраняли эти записи без признака временного уведомления.
-    if (isTemporarySyncKind(entry.kind) &&
-        ['Синхронизация восстановлена.', 'Sync recovered.'].includes(entry.actionStatus)) return true;
+    if (['Синхронизация восстановлена.', 'Sync recovered.'].includes(entry.actionStatus)) return true;
+    if (entry.kind === 'timeout' && /Предыдущая проверка почтового ящика ещё выполняется|транспорт \(mail-queue\):/.test(entry.details || '')) return true;
+    if (entry.kind === 'storage_error' && entry.details?.includes('pool timed out while waiting for an open connection')) return true;
+    if (entry.kind === 'notice' && /^(Итог отправки неизвестен для |Sending outcome unknown for )/.test(entry.text)) return true;
     return entry.kind === 'notice' && [
       'Действие с письмом остановлено. Сервер изменил номера писем. Обновите папку и проверьте письмо перед повтором.',
       'An action was stopped because the server changed message identifiers. Refresh the folder and check the message before retrying.',
@@ -40,7 +36,7 @@
       item.level || 'info',
       item.kind || 'notice',
       item.accountId ?? null,
-      item.kind === 'imap_reconciliation' || item.kind === 'imap_action_failed' ? '' : item.text || '',
+      item.countRepeats === false && item.kind !== 'unknown' ? '' : item.text || '',
       item.action || '',
       item.key ?? null,
       item.syncScope ?? null,
@@ -66,10 +62,17 @@
     };
   }
 
-  function trim(entries, capacity) {
+  function limitEntries(entries, capacity, now = Date.now()) {
     const limit = Number(capacity);
-    if (!Number.isFinite(limit) || limit < 1) return entries;
-    return entries.slice(0, limit);
+    if (!Number.isFinite(limit) || limit < 1 || entries.length <= limit) return entries;
+    const undo = entries.filter(entry => entry.hasAction && entry.actionUntil > now);
+    const active = entries.filter(entry => entry.transient && !undo.includes(entry));
+    const kept = new Set([...undo, ...active].slice(0, limit));
+    for (const entry of entries) {
+      if (kept.size >= limit) break;
+      kept.add(entry);
+    }
+    return entries.filter(entry => kept.has(entry));
   }
 
   // Добавить запись. Новая запись встаёт первой. Повтор уже записанной
@@ -77,12 +80,16 @@
   // ящика того же вида дописывается в уже висящую запись (G3 из
   // error-kinds-and-messages.md), а не заводит вторую.
   function addEntry(log, item, now, capacity, formatAccounts) {
-    const entries = (log?.entries || []).map(entry => ({...entry}));
+    const entries = log?.entries || [];
     const unseenError = Boolean(log?.unseenError) || item.level === 'error';
     let sequence = log?.sequence || 0;
+    function keepEntry(entry,merged) {
+      const rest = entries.filter(previous => previous.id !== entry.id);
+      return {log: {entries: limitEntries([entry, ...rest], capacity, now), sequence, unseenError}, id: entry.id, entry, merged};
+    }
     const grouped = item.groupByKind && item.accountId != null
       ? entries.find(entry => entry.groupByKind && entry.kind === item.kind &&
-          entry.syncScope === item.syncScope && !entry.resolved)
+          entry.syncScope === item.syncScope)
       : null;
     if (grouped) {
       const accounts = [...(grouped.accounts || [])];
@@ -116,11 +123,10 @@
       if (item.syncScope && merged.activeSyncIds.length < merged.accountIds.length) {
         merged.actionStatus = grouped.actionStatus;
       }
-      const rest = entries.filter(entry => entry.id !== grouped.id);
-      return {log: {entries: trim([merged, ...rest], capacity), sequence, unseenError}, id: merged.id, merged: true};
+      return keepEntry(merged, true);
     }
     const print = fingerprint(item);
-    const repeated = entries.find(entry => entry.fingerprint === print && !entry.resolved);
+    const repeated = entries.find(entry => entry.fingerprint === print);
     if (repeated) {
       const merged = {
         ...repeated,
@@ -130,8 +136,7 @@
         time: Math.max(repeated.time, now),
         ...repeatAction(repeated, item, (item.callbacks || [item.callback]).filter(Boolean)),
       };
-      const rest = entries.filter(entry => entry.id !== repeated.id);
-      return {log: {entries: trim([merged, ...rest], capacity), sequence, unseenError}, id: merged.id, merged: true};
+      return keepEntry(merged, true);
     }
     sequence += 1;
     const entry = {
@@ -149,11 +154,11 @@
       actionStatus: '',
     };
     delete entry.callback;
-    return {log: {entries: trim([entry, ...entries], capacity), sequence, unseenError}, id: entry.id, merged: false};
+    return keepEntry(entry, false);
   }
 
   function mapEntry(log, id, change) {
-    return {...log, entries: (log?.entries || []).map(entry => entry.id === id ? change({...entry}) : {...entry})};
+    return {...log, entries: (log?.entries || []).map(entry => entry.id === id ? change({...entry}) : entry)};
   }
 
   // Поправить запись на месте, не поднимая её: так идёт обратный отсчёт окна
@@ -165,7 +170,7 @@
   // Действие доступно, пока оно есть у записи и не вышел его срок. Истёкшая
   // отмена остаётся в журнале просто строкой истории.
   function actionAvailable(entry, now) {
-    if (!entry?.hasAction || entry.resolved || !(entry.callbacks || []).length) return false;
+    if (!entry?.hasAction || !(entry.callbacks || []).length) return false;
     if (entry.actionUntil != null && Number(entry.actionUntil) <= now) return false;
     if (entry.action === 'wait') {
       const until = entry.retryAt ? Date.parse(entry.retryAt) : 0;
@@ -183,8 +188,7 @@
   // собственным действием.
   function finishAction(log, id, outcome, now) {
     const next = mapEntry(log, id, entry => {
-      if (entry.syncScope) {
-        if (entry.resolved) return entry;
+      if (entry.transient) {
         return outcome.ok
           ? {...entry, actionState: '', actionStatus: ''}
           : {...entry, actionState: 'failed', actionStatus: outcome.item?.text || ''};
@@ -219,28 +223,33 @@
     return {...createLog(), sequence: log?.sequence || 0};
   }
 
-  function resolveSync(log, accountId, scope, text, partialText) {
-    const entries = log.entries.map(entry => {
+  function withEntries(log, entries) {
+    return {...log, entries, unseenError: log.unseenError && entries.some(entry => entry.level === 'error')};
+  }
+
+  function removeEntries(log, predicate) {
+    return withEntries(log, log.entries.filter(entry => !predicate(entry)));
+  }
+
+  function resolveSync(log, accountId, scope, finishedAt, unresolvedKinds) {
+    const entries = log.entries.flatMap(entry => {
+      if (unresolvedKinds.has(entry.kind)) return entry;
+      if (scope === 'mail' && entry.kind === 'mail_queue_busy' && Number(entry.accountId) === Number(accountId) &&
+          entry.time <= finishedAt) return [];
       if (entry.syncScope !== scope || !entry.activeSyncIds?.includes(Number(accountId))) return entry;
       const activeSyncIds = entry.activeSyncIds.filter(id => id !== Number(accountId));
-      return activeSyncIds.length ? {...entry, activeSyncIds,
-        actionStatus: partialText(entry.accountIds.map(Number).filter(id => !activeSyncIds.includes(id))),
-      } : {
-        ...entry, activeSyncIds, resolved: true, hasAction: false,
-        actionState: 'success', actionStatus: text,
-      };
-    }).filter(entry => !entry.transient || !entry.resolved);
-    return {...log, entries, unseenError: log.unseenError && entries.some(entry => entry.level === 'error' && !entry.resolved)};
+      return activeSyncIds.length ? {...entry, activeSyncIds} : [];
+    });
+    return withEntries(log, entries);
   }
 
   function resolveImapReconciliation(log, accountId, finishedAt) {
-    const entries = log.entries.filter(entry => entry.kind !== 'imap_reconciliation' ||
-      entry.accountId !== accountId || entry.time > finishedAt);
-    return {...log, entries};
+    return removeEntries(log, entry => entry.kind === 'imap_reconciliation' &&
+      entry.accountId === accountId && entry.time <= finishedAt);
   }
 
   function latestEntry(log) {
-    return log?.entries?.find(entry => !entry.resolved && !entry.historyOnly) || null;
+    return log?.entries?.find(entry => !entry.historyOnly) || null;
   }
 
   return {
@@ -251,10 +260,11 @@
     actionAvailable,
     beginAction,
     finishAction,
-    isTemporarySyncKind,
     isObsoleteHistoryEntry,
     markSeen,
     clearLog,
+    limitEntries,
+    removeEntries,
     resolveSync,
     resolveImapReconciliation,
     latestEntry,

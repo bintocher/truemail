@@ -171,15 +171,26 @@ function activityTime(time,history=false){
   });
 }
 function activityAccountsText(baseText,accounts,item){return window.errorPresentation.formatAccountErrorText(baseText,accounts,item.locale,item.translations);}
+function activityRecordId(entry){
+  return entry.kind==='imap_action_failed'?`imap-action-failed/${entry.accountId}`:`${activitySession}/${entry.id}`;
+}
 function recordActivity(entry){
   if(entry?.transient||!window.tm?.recordUiActivity)return;
   const record=entry?{
-    id:`${activitySession}/${entry.id}`,time:entry.time,level:entry.level,kind:entry.kind||'notice',
+    id:activityRecordId(entry),time:entry.time,level:entry.level,kind:entry.kind||'notice',
     text:entry.text||'',details:entry.details||'',count:entry.count,actionStatus:entry.actionStatus||'',
   }:null;
   activityWrite=activityWrite.then(()=>window.tm.recordUiActivity(record)).catch(console.error);
 }
-function logActivity(item,time=Date.now()){const result=activityModel.addEntry(activityLog,item,time,activityLimit(window.limitsModel?.KEYS.activityLogEntries),activityAccountsText);activityLog=result.log;recordActivity(activityLog.entries.find(entry=>entry.id===result.id));renderActivity();return result;}
+function logActivity(item,time=Date.now()){
+  const result=activityModel.addEntry(activityLog,item,time,activityLimit(window.limitsModel?.KEYS.activityLogEntries),activityAccountsText);
+  const entry=result.entry;
+  const previous=activityLog.entries.find(entry=>entry.id===result.id);
+  activityLog=result.log;
+  if(item.countRepeats!==false||previous?.time!==entry.time)recordActivity(entry);
+  renderActivity();
+  return result;
+}
 async function loadActivityHistory(){
   if(activityHistoryLoading||!window.tm?.readUiActivity)return;
   activityHistoryLoading=true;
@@ -199,7 +210,7 @@ function activitySyncText(entry){
   return activityAccountsText(entry.baseText,accounts,entry);
 }
 function activityActionButton(entry,className){
-  if(!entry.hasAction||entry.resolved||(entry.actionUntil!=null&&Number(entry.actionUntil)<=Date.now()))return null;
+  if(!entry.hasAction||(entry.actionUntil!=null&&Number(entry.actionUntil)<=Date.now()))return null;
   const button=document.createElement('button');button.type='button';button.className=className;
   button.textContent=entry.actionState==='pending'?wt('errorActionPending'):entry.actionLabel;
   button.disabled=!activityModel.actionAvailable(entry,Date.now());
@@ -262,15 +273,26 @@ function renderActivityPanel(){
   const cutoff=new Date();
   cutoff.setUTCHours(0,0,0,0);
   cutoff.setUTCDate(cutoff.getUTCDate()-6);
-  const liveIds=new Set(activityLog.entries.map(entry=>`${activitySession}/${entry.id}`));
-  const entries=[...activityLog.entries,...activityHistory.filter(entry=>!liveIds.has(entry.id))]
-    .filter(entry=>entry.time>=cutoff.getTime()).slice(0,capacity??Infinity);
+  const liveIds=new Set(activityLog.entries.map(activityRecordId));
+  // В старой истории у остановки IMAP ещё не было постоянного ID ящика.
+  const imapTexts=new Set([...activityLog.entries,...activityHistory]
+    .filter(entry=>entry.kind==='imap_action_failed'&&(entry.accountId!=null||entry.id.startsWith('imap-action-failed/')))
+    .map(entry=>entry.text));
+  const history=activityHistory.filter(entry=>{
+    if(liveIds.has(entry.id))return false;
+    if(entry.kind!=='imap_action_failed'||entry.id.startsWith('imap-action-failed/'))return true;
+    if(imapTexts.has(entry.text))return false;
+    imapTexts.add(entry.text);
+    return true;
+  });
+  const entries=activityModel.limitEntries([...activityLog.entries,...history]
+    .filter(entry=>entry.transient||entry.time>=cutoff.getTime()),capacity);
   if(!entries.length){const empty=document.createElement('div');empty.className='activity-empty';empty.textContent=wt('activityLogEmpty');list.appendChild(empty);return;}
   entries.forEach(entry=>{
     const row=document.createElement('div');row.className='activity-entry';row.dataset.level=entry.level;row.dataset.activityId=entry.id;
     const head=document.createElement('div');head.className='activity-entry-head';
     const time=document.createElement('span');time.className='activity-entry-time';time.textContent=activityTime(entry.time,true);
-    const text=document.createElement('span');text.className='activity-entry-text';text.textContent=entry.resolved?entry.text:activitySyncText(entry);
+    const text=document.createElement('span');text.className='activity-entry-text';text.textContent=activitySyncText(entry);
     head.append(time,text);
     if(entry.count>1){const count=document.createElement('span');count.className='activity-count';count.textContent=`x${entry.count}`;head.appendChild(count);}
     const button=activityActionButton(entry,'activity-entry-action');if(button)head.appendChild(button);
@@ -283,10 +305,10 @@ function renderActivityPanel(){
 }
 function renderActivity(){
   const capacity=activityLimit(window.limitsModel?.KEYS.activityLogEntries);
-  if(capacity&&activityLog.entries.length>capacity)activityLog={...activityLog,entries:activityLog.entries.slice(0,capacity)};
+  activityLog={...activityLog,entries:activityModel.limitEntries(activityLog.entries,capacity)};
   renderActivityStatus();renderActivityPanel();scheduleActivityRefresh();
 }
-function setActivityPanel(open){activityPanelOpen=open;if(open){activityLog=activityModel.markSeen(activityLog);void loadActivityHistory();}document.getElementById('statusbarText')?.setAttribute('aria-expanded',String(open));renderActivity();}
+function setActivityPanel(open){activityPanelOpen=open;if(open){activityLog=activityModel.markSeen(activityLog);void loadActivityHistory();void window.refreshUncertainSendActivity?.();}document.getElementById('statusbarText')?.setAttribute('aria-expanded',String(open));renderActivity();}
 window.renderActivityStatus=renderActivityStatus;
 window.renderActivity=renderActivity;
 window.logActivity=logActivity;
@@ -311,8 +333,51 @@ window.logActivity=logActivity;
   });
   renderActivity();
 })();
-function errorToastItem(error,context={}){const account=coreAccounts.find(item=>item.id===Number(error?.account_id));const translations=errorTranslations();const presented=window.errorPresentation.presentError(error,{locale:wizardLocale,translations,connected:context.connected,account});return {level:'error',kind:presented.kind,accountId:presented.accountId,accounts:presented.accounts,baseText:presented.baseText,text:presented.text,details:presented.details,action:presented.action,actionLabel:presented.actionLabel,retryAt:presented.retryAt,hasAction:true,callback:errorAction(presented,context),groupByKind:presented.accountId!=null,syncScope:context.syncScope,transient:Boolean(context.syncScope)&&activityModel.isTemporarySyncKind(presented.kind),locale:presented.locale,translations};}
+let activityStorageCheck=null;
+function scheduleActivityStorageCheck(){
+  if(activityStorageCheck!==null||!window.tm?.activityStorageReady)return;
+  activityStorageCheck=setTimeout(async()=>{
+    const entry=activityLog.entries.find(item=>item.kind==='storage_busy');
+    try{
+      if(entry&&await window.tm.activityStorageReady()&&activityLog.entries.includes(entry)){
+        // Пока шла проверка, могла поступить более свежая ошибка хранилища.
+        activityLog=activityModel.removeEntries(activityLog,item=>item===entry);
+        renderActivity();
+        void window.refreshUncertainSendActivity?.();
+      }
+    }catch(error){console.error(error);}
+    finally{
+      activityStorageCheck=null;
+      if(activityLog.entries.some(item=>item.kind==='storage_busy'))scheduleActivityStorageCheck();
+    }
+  },5000);
+}
+function errorToastItem(error,context={}){
+  const storageBusy=error?.kind==='storage_busy';
+  const mailQueueBusy=error?.kind==='mail_queue_busy';
+  const account=storageBusy?undefined:coreAccounts.find(item=>item.id===Number(error?.account_id));
+  const translations=errorTranslations();
+  const presented=window.errorPresentation.presentError(error,{locale:wizardLocale,translations,connected:context.connected,account});
+  const accountId=storageBusy?null:presented.accountId;
+  if(storageBusy)scheduleActivityStorageCheck();
+  return {level:'error',kind:presented.kind,accountId,accounts:presented.accounts,baseText:presented.baseText,
+    text:presented.text,details:presented.details,action:presented.action,actionLabel:presented.actionLabel,
+    retryAt:presented.retryAt,hasAction:true,callback:errorAction(presented,context),groupByKind:accountId!=null&&!context.key,
+    key:storageBusy?null:context.key,syncScope:context.syncScope,
+    transient:storageBusy||mailQueueBusy||Boolean(context.syncScope||context.key),
+    countRepeats:storageBusy||mailQueueBusy||context.key?false:undefined,
+    locale:presented.locale,translations};
+}
 function showApiError(error,context={}){return logActivity(errorToastItem(error,context));}
+window.reportManualRefreshActivity=function(key,failures,retry,finishedAt=Date.now()){
+  const items=failures.filter(failure=>failure.kind!=='mail_queue_busy'||
+    finishedAt>=(syncOutcomes.get(`mail:${failure.account_id}`)??-Infinity))
+    .map(failure=>errorToastItem(failure,{key,retry}));
+  const kinds=new Set(items.map(item=>item.kind));
+  activityLog=activityModel.removeEntries(activityLog,entry=>entry.key===key&&!kinds.has(entry.kind));
+  for(const item of items)logActivity(item,finishedAt);
+  if(!items.length)renderActivity();
+};
 // Сообщение с действием - это отдельная операция со своим обработчиком: два
 // переноса с одинаковым текстом дают две отмены, а не одну. Поэтому у него
 // собственный ключ предмета, и склеиваются только сообщения без действия.
@@ -369,33 +434,24 @@ window.handleImapReconciliation=function({account_id:accountId,pending,time,user
     }
     const message=L('Требуется сверка папок с сервером после изменения номеров писем.',
       'The folders need to be checked after the server changed message identifiers.');
-    logActivity({kind:'imap_reconciliation',accountId,text:label?`${label}. ${message}`:message,transient:true},time);
+    logActivity({kind:'imap_reconciliation',accountId,text:label?`${label}. ${message}`:message,transient:true,countRepeats:false},time);
     return;
   }
   activityLog=activityModel.resolveImapReconciliation(activityLog,accountId,time);
   renderActivity();
 };
-function currentSyncOutcome(state,scope){
-  if(state.account_id==null)return true;
+function currentSyncOutcomeTime(state,scope){
   const time=state[`${scope}_finished_at`]??Date.parse(state.attempted_at);
   const finishedAt=Number.isFinite(time)?time:Date.now();
   const key=`${scope}:${state.account_id}`;
-  if((syncOutcomes.get(key)??-Infinity)>finishedAt)return false;
-  syncOutcomes.set(key,finishedAt);
-  return true;
+  if((syncOutcomes.get(key)??-Infinity)>finishedAt)return null;
+  if(state.account_id!=null)syncOutcomes.set(key,finishedAt);
+  return finishedAt;
 }
-function resolveActivitySync(scope,state){
+function resolveActivitySync(scope,state,finishedAt,unresolvedKinds){
   if(state.account_id==null)return;
-  rememberSyncToast(scope,{account_id:state.account_id,status:'ready'});
-  const previous=new Set(activityLog.entries);
-  activityLog=activityModel.resolveSync(activityLog,state.account_id,scope,
-    L('Синхронизация восстановлена.','Sync recovered.'),
-    ids=>{
-      const labels=coreAccounts.filter(account=>ids.includes(Number(account.id)))
-        .map(account=>account.display_name||account.email).filter(Boolean).join(', ');
-      return labels?L(`Синхронизация восстановлена для ${labels}.`,`Sync recovered for ${labels}.`):'';
-    });
-  activityLog.entries.forEach(entry=>{if(!previous.has(entry))recordActivity(entry);});
+  rememberSyncToast(scope,{account_id:state.account_id,status:'ready',unresolvedKinds});
+  activityLog=activityModel.resolveSync(activityLog,state.account_id,scope,finishedAt,unresolvedKinds);
 }
 window.handleSyncState=function(state){
   if(!state)return;
@@ -423,19 +479,20 @@ window.handleSyncState=function(state){
       : [scope]
     : [];
   for(const completedScope of completed){
-    if(!currentSyncOutcome(state,completedScope))continue;
-    settleSyncAction(state,completedScope);
-    resolveActivitySync(completedScope,state);
-  }
-  if(state.scope==='all'&&completed.includes('mail')&&Number.isFinite(state.mail_finished_at)&&
-     !failures.some(failure=>activitySyncScope(failure.sync_scope)==='mail')){
-    activityLog=activityModel.resolveImapReconciliation(activityLog,state.account_id,state.mail_finished_at);
+    const finishedAt=currentSyncOutcomeTime(state,completedScope);
+    if(finishedAt===null)continue;
+    const outstanding=failures.filter(failure=>activitySyncScope(failure.sync_scope)===completedScope);
+    settleSyncAction(state,completedScope,outstanding[0]);
+    resolveActivitySync(completedScope,state,finishedAt,new Set(outstanding.map(failure=>failure.kind)));
+    if(state.scope==='all'&&completedScope==='mail'&&!outstanding.length&&Number.isFinite(state.mail_finished_at)){
+      activityLog=activityModel.resolveImapReconciliation(activityLog,state.account_id,state.mail_finished_at);
+    }
   }
   for(const failure of failures){
     failure.account_id=state.account_id;
     failure.retries_exhausted=state.retries_exhausted;
     const failedScope=activitySyncScope(failure.sync_scope);
-    if(!currentSyncOutcome(state,failedScope))continue;
+    if(currentSyncOutcomeTime(state,failedScope)===null)continue;
     if(state.status!=='retrying'&&!completed.includes(failedScope))settleSyncAction(state,failedScope,failure);
     if(window.errorPresentation.shouldShowSyncToast(failure)&&rememberSyncToast(failedScope,failure)){
       showApiError(failure,{connected:true,syncScope:state.account_id==null?undefined:failedScope});
@@ -914,7 +971,9 @@ function showUndoSendCard(queued,request){
       // Окно отмены вышло: запись остаётся в журнале историей, без действия.
       clearInterval(timer);
       activityLog=activityModel.updateEntry(activityLog,entryId,{text:L('Письмо передано на отправку','The message was handed over for sending'),hasAction:false});
-      renderActivity();return;
+      renderActivity();
+      void window.refreshUncertainSendActivity?.();
+      return;
     }
     activityLog=activityModel.updateEntry(activityLog,entryId,{text:window.outboxModel.undoCardText(request,left,composerLang())});
     renderActivity();
@@ -970,18 +1029,42 @@ async function restoreUndoWindows(){
     showUndoSendCard({...queued,origin:'ordinary'},{subject:entry?.subject||'',to:entry?.to||[]});
   });
   if(state.expired>0)showToast(window.outboxModel.expiredWindowsText(state.expired,lang));
-  if(state.uncertain>0){
-    showToast(L(`Итог отправки неизвестен для ${state.uncertain} писем. Перед повтором проверьте папку "Отправленные".`,
-      `Sending outcome unknown for ${state.uncertain} messages. Check Sent before retrying.`),
-    L('Открыть исходящие','Open Outbox'),()=>{
+}
+let uncertainSendRead=0;
+window.refreshUncertainSendActivity=async()=>{
+  if(!window.tm?.uncertainSendCounts)return;
+  const read=++uncertainSendRead;
+  let counts;
+  try{counts=await window.tm.uncertainSendCounts();}
+  catch(error){
+    if(read===uncertainSendRead&&error?.kind==='storage_busy')showApiError(error);
+    else console.error(error);
+    return;
+  }
+  if(read!==uncertainSendRead||!counts)return;
+  const {send,sent_copy:sentCopy}=counts;
+  const kind='send_uncertain';
+  const current=activityLog.entries.find(entry=>entry.kind===kind);
+  if(!send&&!sentCopy){
+    if(current){activityLog=activityModel.removeEntries(activityLog,entry=>entry===current);renderActivity();}
+    return;
+  }
+  const notices=[];
+  if(send)notices.push(L(`Итог отправки неизвестен. Писем: ${send}.`,`Sending outcome unknown. Messages: ${send}.`));
+  if(sentCopy)notices.push(L(`Сохранение копии не подтверждено. Писем: ${sentCopy}.`,
+    `Saving a sent copy was not confirmed. Messages: ${sentCopy}.`));
+  notices.push(L('Перед повтором проверьте папку "Отправленные".','Check Sent before retrying.'));
+  const text=notices.join(' ');
+  if(current?.text===text)return;
+  logActivity({kind,text,action:'open_outbox',actionLabel:L('Открыть исходящие','Open Outbox'),
+    hasAction:true,transient:true,countRepeats:false,callback:()=>{
       const accounts=document.getElementById('outboxAccount');
       if(accounts)accounts.value='';
       setActivityPanel(false);
       showView('settingsView');setSection('outbox');
       return window.reloadQueueSections?.();
-    });
-  }
-}
+    }});
+};
 /* Список очереди, прочитанный разделом "Исходящие": карточка окна отмены берёт
    из него тему и адресатов восстановленного письма. */
 let outboxEntriesForCard=[];

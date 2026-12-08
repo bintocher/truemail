@@ -456,6 +456,8 @@ async fn delayed_sent_copy_keeps_its_owner_past_the_normal_retry_time() {
             .await
             .unwrap();
     assert_eq!(status, ("append_sent".to_owned(), "uncertain".to_owned()));
+    let counts = db.uncertain_send_counts().await.unwrap();
+    assert_eq!((counts.send, counts.sent_copy), (0, 1));
     assert!(
         db.claim_outbox_operations(account, 10)
             .await
@@ -463,6 +465,8 @@ async fn delayed_sent_copy_keeps_its_owner_past_the_normal_retry_time() {
             .is_empty()
     );
     db.retry_send_operation(account, current.id).await.unwrap();
+    let counts = db.uncertain_send_counts().await.unwrap();
+    assert_eq!((counts.send, counts.sent_copy), (0, 0));
     let mailbox = db
         .list_accounts()
         .await

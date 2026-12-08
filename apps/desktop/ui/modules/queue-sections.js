@@ -209,8 +209,9 @@ function renderHistoryList(){
 
 /* ---------- Общая перезагрузка разделов ---------- */
 
-async function reloadQueueSections(){
+async function reloadQueueSections({refreshActivity=true}={}){
   if(!window.tm)return;
+  const activity=refreshActivity?window.refreshUncertainSendActivity?.():null;
   fillQueueAccountSelect(document.getElementById('outboxAccount'),true);
   fillQueueAccountSelect(document.getElementById('absenceAccount'),false);
   fillQueueAccountSelect(document.getElementById('historyAccount'),false);
@@ -228,6 +229,7 @@ async function reloadQueueSections(){
   }else historyEntries=[];
   window.setOutboxEntriesForCard?.(outboxEntries);
   renderOutboxList();renderAbsenceSection();renderHistoryList();
+  await activity;
 }
 window.reloadQueueSections=reloadQueueSections;
 /* Смена языка перерисовывает уже прочитанные записи, не обращаясь к ядру

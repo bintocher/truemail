@@ -4710,6 +4710,7 @@ async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64,
             return;
         };
         let result = refresh_mail_folder(&state, account_id, folder_id).await;
+        let finished_at = chrono::Utc::now().timestamp_millis();
         let mut pending = state.manual_mail_refresh.lock().await;
         let folders = pending
             .get_mut(&key)
@@ -4732,7 +4733,8 @@ async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64,
                 let _ = app.emit(
                     "truemail-mail-refresh-finished",
                     serde_json::json!({
-                        "account_id": account_id, "folder_id": folder_id, "warnings": warnings
+                        "account_id": account_id, "folder_id": folder_id, "warnings": warnings,
+                        "finished_at": finished_at
                     }),
                 );
             }
@@ -4740,7 +4742,8 @@ async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64,
                 let _ = app.emit(
                     "truemail-mail-refresh-finished",
                     serde_json::json!({
-                        "account_id": account_id, "folder_id": folder_id, "error": error
+                        "account_id": account_id, "folder_id": folder_id, "error": error,
+                        "finished_at": finished_at
                     }),
                 );
             }
@@ -5312,6 +5315,13 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
     Ok(())
 }
 
+fn emit_send_settled(app: &AppHandle, account_id: i64, accepted: bool) {
+    let _ = app.emit(
+        "truemail-send-settled",
+        serde_json::json!({"account_id": account_id, "accepted": accepted}),
+    );
+}
+
 fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, generation: u64) {
     tokio::spawn(async move {
         let state: State<'_, AppState> = app.state();
@@ -5329,12 +5339,7 @@ fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, gene
             wakeup_signal.as_mut().enable();
             match core.accounts.process_next_send(&account).await {
                 Ok(Some(count)) => {
-                    let _ = app.emit(
-                        "truemail-send-settled",
-                        serde_json::json!({
-                            "account_id": account.id, "accepted": count > 0
-                        }),
-                    );
+                    emit_send_settled(&app, account.id, count > 0);
                     emit_account_data(&app, account.id, "mail");
                     drop(work);
                     tokio::task::yield_now().await;
@@ -5390,8 +5395,12 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, gene
             let result = core
                 .accounts
                 .process_mail_actions(&account, |progress| {
-                    use truemail_core::account::ImapReconciliation;
-                    let (pending, user_action_stopped) = match progress {
+                    use truemail_core::account::{ImapReconciliation, MailActionProgress};
+                    let MailActionProgress::Reconciliation(reconciliation) = progress else {
+                        emit_send_settled(&app, account.id, false);
+                        return;
+                    };
+                    let (pending, user_action_stopped) = match reconciliation {
                         ImapReconciliation::Required {
                             user_action_stopped,
                         } => {
@@ -5748,13 +5757,19 @@ pub async fn retry_send(
     Ok(())
 }
 
-/// Состояние очереди отправки на запуске: незакончившиеся окна отмены, число
-/// писем с истёкшим окном и число неопределённых итогов (S-034 - S-036).
+/// Состояние окон отмены отправки на запуске (S-034 - S-036).
 #[tauri::command]
 pub async fn startup_send_state(
     state: State<'_, AppState>,
 ) -> CmdResult<truemail_core::model::StartupSendState> {
     Ok(core(&state).await?.db.startup_send_state().await?)
+}
+
+#[tauri::command]
+pub async fn uncertain_send_counts(
+    state: State<'_, AppState>,
+) -> CmdResult<truemail_core::model::UncertainSendCounts> {
+    Ok(core(&state).await?.db.uncertain_send_counts().await?)
 }
 
 /// Отпустить письма, ждущие окна отмены: пользователь выбрал отправить их перед

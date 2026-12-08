@@ -7,12 +7,14 @@ const ERROR_KINDS = Object.freeze({
   needs_reauth: {messageKey:'errorNeedsReauth', connectedAction:'reconnect', initialAction:'check_and_retry'},
   rate_limited: {messageKey:'errorRateLimited', action:'wait'},
   timeout: {messageKey:'errorTimeout', action:'retry'},
+  mail_queue_busy: {messageKey:'errorMailQueueBusy', action:'retry'},
   network_unavailable: {messageKey:'errorNetworkUnavailable', action:'retry'},
   certificate_error: {messageKey:'errorCertificate', action:'diagnostics'},
   server_unavailable: {messageKey:'errorServerUnavailable', action:'retry'},
   forbidden: {messageKey:'errorForbidden', action:'diagnostics'},
   account_config: {messageKey:'errorAccountConfig', action:'settings'},
   storage_error: {messageKey:'errorStorage', action:'diagnostics'},
+  storage_busy: {messageKey:'errorStorageBusy', action:'diagnostics'},
   secret_store_error: {messageKey:'errorSecretStore', action:'diagnostics'},
   crypto_error: {messageKey:'errorCrypto', action:'diagnostics'},
   connect_in_progress: {messageKey:'errorConnectInProgress', action:'wait'},
@@ -48,12 +50,14 @@ const FALLBACK = Object.freeze({
     errorNeedsReauth:'Нужно снова войти в аккаунт.',
     errorRateLimited:'Сервер временно ограничил запросы. Повторите позже.',
     errorTimeout:'Сервер не ответил вовремя.',
+    errorMailQueueBusy:'Проверка почтового ящика ещё выполняется.',
     errorNetworkUnavailable:'Нет соединения с сетью.',
     errorCertificate:'Не удалось проверить сертификат сервера.',
     errorServerUnavailable:'Почтовый сервер временно недоступен.',
     errorForbidden:'Сервер запретил это действие.',
     errorAccountConfig:'Проверьте настройки аккаунта.',
     errorStorage:'Не удалось обратиться к локальному хранилищу.',
+    errorStorageBusy:'Локальное хранилище занято. Проверяем доступ.',
     errorSecretStore:'Не удалось обратиться к системному хранилищу секретов.',
     errorCrypto:'Не удалось расшифровать локальные данные.',
     errorConnectInProgress:'Этот адрес уже подключается в другом окне. Дождитесь завершения.',
@@ -79,12 +83,14 @@ const FALLBACK = Object.freeze({
     errorNeedsReauth:'Sign in to the account again.',
     errorRateLimited:'The server temporarily limited requests. Try again later.',
     errorTimeout:'The server did not respond in time.',
+    errorMailQueueBusy:'A mailbox check is still running.',
     errorNetworkUnavailable:'There is no network connection.',
     errorCertificate:'The server certificate could not be verified.',
     errorServerUnavailable:'The mail server is temporarily unavailable.',
     errorForbidden:'The server did not allow this action.',
     errorAccountConfig:'Check the account settings.',
     errorStorage:'Local storage could not be accessed.',
+    errorStorageBusy:'Local storage is busy. Checking availability.',
     errorSecretStore:'The system secret store could not be accessed.',
     errorCrypto:'Local data could not be decrypted.',
     errorConnectInProgress:'This address is already being connected in another window. Wait for it to finish.',
@@ -209,14 +215,16 @@ function nextSyncToastMemo(memo, state) {
   if (accountId == null) return {memo: next, show: true};
   const kind = state?.kind || state?.error_kind || null;
   const healthy = !kind && ['ready', 'syncing'].includes(state?.status);
+  const told = next[accountId] || [];
   if (healthy) {
-    delete next[accountId];
+    const remaining = told.filter(value=>state.unresolvedKinds?.has(value));
+    if(remaining.length)next[accountId]=remaining;
+    else delete next[accountId];
     return {memo: next, show: false};
   }
   if (!kind) return {memo: next, show: false};
-  const told = next[accountId];
-  if (told === kind) return {memo: next, show: false};
-  next[accountId] = kind;
+  if (told.includes(kind)) return {memo: next, show: false};
+  next[accountId] = [...told,kind];
   return {memo: next, show: true};
 }
 

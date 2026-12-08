@@ -594,6 +594,7 @@ fn run() -> anyhow::Result<()> {
             commands::ui_log,
             activity::record_ui_activity,
             activity::read_ui_activity,
+            activity::activity_storage_ready,
             commands::message_raw,
             commands::export_message_eml,
             commands::unsubscribe_one_click,
@@ -674,6 +675,7 @@ fn run() -> anyhow::Result<()> {
             commands::delete_send,
             commands::retry_send,
             commands::startup_send_state,
+            commands::uncertain_send_counts,
             commands::release_undo_windows,
             commands::out_of_office,
             commands::save_out_of_office,
@@ -907,6 +909,7 @@ mod command_contract_tests {
             "delete_send",
             "retry_send",
             "startup_send_state",
+            "uncertain_send_counts",
             "release_undo_windows",
             // out-of-office.md S-397: чтение, сохранение и отключение
             // автоответа вместе с перечнем уже отправленных ответов.

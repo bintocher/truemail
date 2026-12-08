@@ -788,25 +788,31 @@ impl Db {
             .map(|seconds| seconds.ceil().max(0.0) as i64))
     }
 
-    /// Состояние очереди отправки на запуске программы: сколько писем дождалось
-    /// конца окна отмены, пока программа не работала, и сколько операций ждёт
-    /// решения пользователя (S-034 - S-036).
+    pub async fn uncertain_send_counts(&self) -> Result<crate::model::UncertainSendCounts> {
+        let (send, sent_copy) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE op_kind='send'),
+                    count(*) FILTER (WHERE op_kind='append_sent')
+               FROM outbox_ops
+              WHERE status='uncertain' AND op_kind IN ('send','append_sent')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(crate::model::UncertainSendCounts { send, sent_copy })
+    }
+
+    /// Состояние окон отмены отправки на запуске программы (S-034 - S-036).
     pub async fn startup_send_state(&self) -> Result<StartupSendState> {
         // S-036: число истёкших окон отмены считается по письмам, у которых
         // это окно вообще было. Отложенная, служебная и внешняя отправка окна
         // отмены не получают, и в этом числе им не место.
-        let (expired, uncertain): (i64, i64) = sqlx::query_as(
-            "SELECT
-               sum(CASE WHEN op_kind='send' AND status IN ('pending','retry')
-                         AND send_origin='ordinary'
-                         AND coalesce(cancel_until, created_at) <= datetime('now')
-                        THEN 1 ELSE 0 END),
-               sum(CASE WHEN status='uncertain' THEN 1 ELSE 0 END)
-             FROM outbox_ops WHERE op_kind IN ('send','append_sent')",
+        let expired = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox_ops
+              WHERE op_kind='send' AND status IN ('pending','retry')
+                AND send_origin='ordinary'
+                AND coalesce(cancel_until, created_at) <= datetime('now')",
         )
-        .fetch_optional(&self.pool)
-        .await?
-        .unwrap_or((0, 0));
+        .fetch_one(&self.pool)
+        .await?;
         // Незакончившиеся окна отмены восстанавливаются карточкой с фактически
         // оставшимся временем (S-034).
         let rows: Vec<(i64, i64, String, String, bool, bool)> = sqlx::query_as(
@@ -828,7 +834,6 @@ impl Db {
         .await?;
         Ok(StartupSendState {
             expired,
-            uncertain,
             draft_cleanup_warnings,
             pending: rows
                 .into_iter()

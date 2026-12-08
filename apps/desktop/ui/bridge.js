@@ -58,6 +58,7 @@ window.corePageSize = null;
     uiLog: (message) => invoke("ui_log", { message }).catch(() => {}),
     recordUiActivity: (record) => invoke("record_ui_activity", { record }),
     readUiActivity: (limit) => invoke("read_ui_activity", { limit }),
+    activityStorageReady: () => invoke("activity_storage_ready"),
     getMessage: (messageId) => invoke("get_message", { messageId }),
     getLocalMessage: (messageId) => invoke("get_local_message", { messageId }),
     messageRaw: (messageId) => invoke("message_raw", { messageId }),
@@ -126,6 +127,7 @@ window.corePageSize = null;
     deleteSend: (accountId, operationId) => invoke("delete_send", { accountId, operationId }),
     retrySend: (accountId, operationId) => invoke("retry_send", { accountId, operationId }),
     startupSendState: () => invoke("startup_send_state"),
+    uncertainSendCounts: () => invoke("uncertain_send_counts"),
     releaseUndoWindows: () => invoke("release_undo_windows"),
     // Автоответ "нет на месте" (specs/out-of-office.md).
     outOfOffice: (accountId) => invoke("out_of_office", { accountId }),
@@ -546,6 +548,7 @@ window.corePageSize = null;
       // карточкой с фактически оставшимся временем, а письма с истёкшим окном
       // показываются одним сообщением, а не карточкой на каждое письмо.
       window.restoreUndoWindows?.().catch(console.error);
+      void window.refreshUncertainSendActivity?.();
       console.info("truemail: подключено к ядру, аккаунтов:", accounts.length);
       if (accounts.length === 0 && window.showEmptyMailbox) window.showEmptyMailbox();
       // Стартовая загрузка тоже наполняет список: пока она идёт, освобождение
@@ -565,7 +568,7 @@ window.corePageSize = null;
         window.reloadQuickSteps?.(),
         window.reloadMailRules?.(),
         window.reloadSenderSections?.(),
-        window.reloadQueueSections?.(),
+        window.reloadQueueSections?.({refreshActivity:false}),
         window.loadUndoSendSetting?.(),
         window.reloadLimitSettings?.(),
         reloadMailSettings(),
