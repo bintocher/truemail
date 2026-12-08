@@ -55,12 +55,34 @@ let composerTextMissing=false;
 // The account the From list shows for the letter in the editor. It is kept
 // apart from the list: the list is rebuilt on every refresh of the data.
 let composerFromAccount=null;
+let composerSignatureBaseline=null;
 window.rememberComposerFrom=()=>{composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;};
 window.composerFromValue=()=>composerFromAccount==null?'':String(composerFromAccount);
-function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';composerNeedsDeliveryReview=false;composerAttemptedRequestKey='';draftBeingSent=null;composerTextMissing=false;composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('compSendAt').classList.add('hidden');}
+function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';composerNeedsDeliveryReview=false;composerAttemptedRequestKey='';draftBeingSent=null;composerTextMissing=false;composerSignatureBaseline=null;composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('compSendAt').classList.add('hidden');}
 const signatureCache=new Map();let composerSignatureKind='new';
 async function accountSignatures(accountId,refresh=false){if(!refresh&&signatureCache.has(accountId))return signatureCache.get(accountId);const values=await window.tm.listSignatures(accountId);signatureCache.set(accountId,values);return values;}
-async function applyComposerSignature(kind=composerSignatureKind){composerSignatureKind=kind;compEditEl.querySelector('.composer-signature')?.remove();const accountId=Number(document.querySelector('.from-sel')?.value);if(!accountId)return;try{const signature=(await accountSignatures(accountId)).find(item=>item.kind===kind&&item.enabled&&item.body_html.trim());if(!signature)return;const node=document.createElement('div');node.className='composer-signature';node.innerHTML=editorSafeHtml(signature.body_html);const quote=compEditEl.querySelector('.mail-quote-head');if(quote)compEditEl.insertBefore(node,quote);else compEditEl.appendChild(node);scheduleDraftSave();}catch(error){console.error(error);}}
+async function applyComposerSignature(kind=composerSignatureKind){
+  composerSignatureKind=kind;
+  const previous=compEditEl.querySelector('.composer-signature');
+  if(previous&&previous.innerHTML!==composerSignatureBaseline)return;
+  previous?.remove();
+  composerSignatureBaseline=null;
+  const generation=composerGeneration;
+  const accountId=Number(document.querySelector('.from-sel')?.value);
+  if(!accountId)return;
+  try{
+    const signature=(await accountSignatures(accountId)).find(item=>item.kind===kind&&item.enabled&&item.body_html.trim());
+    if(!signature||generation!==composerGeneration||accountId!==Number(document.querySelector('.from-sel')?.value))return;
+    const node=document.createElement('div');
+    node.className='composer-signature';
+    node.innerHTML=editorSafeHtml(signature.body_html);
+    composerSignatureBaseline=node.innerHTML;
+    const quote=compEditEl.querySelector('.mail-quote-head');
+    if(quote)compEditEl.insertBefore(node,quote);
+    else compEditEl.appendChild(node);
+    scheduleDraftSave();
+  }catch(error){console.error(error);}
+}
 async function openComposerForMessage(action){
   const message=activeMessage;
   if(!message||keepOpenComposer())return;
@@ -629,7 +651,9 @@ function composerHasContent(){
   if(composerAttachments.length)return true;
   if(['compTo','compCc','compBcc'].some(id=>recipientModel[id].length||document.getElementById(id).value.trim()))return true;
   if(document.getElementById('compSubj').value.trim())return true;
-  const body=compEditEl.cloneNode(true);body.querySelector('.composer-signature')?.remove();
+  const body=compEditEl.cloneNode(true);
+  const signature=body.querySelector('.composer-signature');
+  if(signature&&signature.innerHTML===composerSignatureBaseline)signature.remove();
   return Boolean(body.textContent.trim())||composerBody.htmlHasImageTag(body.innerHTML);
 }
 /* "Отправить -> truemail" в проводнике. Написанное не трогаем: сброс уничтожил
@@ -1516,11 +1540,21 @@ function showSubmittedEditorNotice(){
 }
 function keepOpenComposer(){
   const savingOrRetrying=composerSavingGeneration===composerGeneration||composerRetryGeneration===composerGeneration;
-  if(!composerNeedsDeliveryReview&&!savingOrRetrying&&(!composerHasContent()||letterHandedOver(composerGeneration)))return false;
+  const handedOverVersion=letterHandedOver(composerGeneration)&&composerRequestKey!==''&&composerRequestKey===composerAttemptedRequestKey;
+  if(!composerNeedsDeliveryReview&&!savingOrRetrying&&(!composerHasContent()||handedOverVersion))return false;
   showView('composeView');
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
-  else if(!savingOrRetrying)showToast(L('В редакторе уже есть письмо. Чтобы начать новое, отправьте или удалите текущее.','A letter is already open. Send or delete it before starting another.'));
+  else if(savingOrRetrying)document.getElementById('composeStatus').textContent=L('Подождите, пока завершится запись письма.','Wait for the message to finish saving.');
+  else showToast(L('В редакторе уже есть письмо. Чтобы начать новое, отправьте или удалите текущее.','A letter is already open. Send or delete it before starting another.'));
   return true;
+}
+async function openNewComposer(recipients=[]){
+  if(keepOpenComposer())return;
+  resetComposer();
+  if(recipients.length)setRecipients('compTo',recipients);
+  document.getElementById('compTitle').textContent=L('Новое письмо','New message');
+  showView('composeView');
+  await applyComposerSignature('new');
 }
 async function saveComposerSendAttempt(generation,key){
   const previousAttempt=composerAttemptedRequestKey;

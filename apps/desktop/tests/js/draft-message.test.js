@@ -749,6 +749,54 @@ test('a late reply cannot replace an open letter after its automatic save fails'
   assert.match(notices(ui).join(' '), /В редакторе уже есть письмо/);
 });
 
+test('a late reply keeps edits that are not part of the submitted letter', async () => {
+  let releaseReply;
+  let acknowledge;
+  const ui = await openMail({
+    getMessage: id => new Promise(resolve => { releaseReply = () => resolve(fullOf(id)); }),
+    sendMessage: () => new Promise(resolve => { acknowledge = resolve; }),
+    setSetting: (key, value) => {
+      if (key === 'composer_draft' && value && JSON.parse(value).subject === 'Правки') {
+        throw new Error('Не удалось сохранить черновик');
+      }
+    },
+  });
+  ui.evaluate("activeMessage=messages.find(message=>message.id===11);activeFullMessage=null");
+  const opening = ui.evaluate("openComposerForMessage('reply')");
+  await settle();
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо'");
+  const sending = ui.byId('compSend').onclick();
+  await settle();
+  ui.evaluate("document.getElementById('compSubj').value='Правки';scheduleDraftSave()");
+  await ui.evaluate('saveDraftNow().catch(()=>{})');
+  releaseReply();
+  await opening;
+  acknowledge({account_id: 1, operation_id: 502, cancel_until: null});
+  await sending;
+  assert.equal(ui.byId('compSubj').value, 'Правки');
+});
+
+test('a late reply cannot replace text edited inside an automatic signature', async () => {
+  let releaseReply;
+  const ui = await openMail({
+    getMessage: id => new Promise(resolve => { releaseReply = () => resolve(fullOf(id)); }),
+    listSignatures: () => [{kind: 'new', enabled: true, body_html: '<p>Подпись</p>'}],
+    setSetting: key => {
+      if (key === 'composer_draft') throw new Error('Не удалось сохранить черновик');
+    },
+  });
+  ui.evaluate("document.querySelector('.from-sel').innerHTML='<option value=\"1\">me@example.test</option>';document.querySelector('.from-sel').value='1'");
+  await ui.byId('composeBtn').onclick();
+  ui.evaluate("activeMessage=messages.find(message=>message.id===11);activeFullMessage=null");
+  const opening = ui.evaluate("openComposerForMessage('reply')");
+  await settle();
+  ui.evaluate("compEditEl.querySelector('.composer-signature').innerHTML='<p>Текст пользователя</p>';scheduleDraftSave()");
+  await ui.evaluate('saveDraftNow().catch(()=>{})');
+  releaseReply();
+  await opening;
+  assert.match(ui.byId('compEdit').innerHTML, /Текст пользователя/);
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),

@@ -78,10 +78,7 @@ function showView(id){ readingNavigationVersion++;document.querySelectorAll('.vi
   if(id==='composeView'){const m=document.getElementById('compEdit');if(m){m.focus();}} }
 document.getElementById('toSettings').onclick=()=>{showView('settingsView');};
 document.getElementById('backToMail').onclick=()=>showView('mailView');
-document.getElementById('composeBtn').onclick=async()=>{
-  if(keepOpenComposer())return;
-  resetComposer();document.getElementById('compTitle').textContent=L('Новое письмо','New message');showView('composeView');await applyComposerSignature('new');
-};
+document.getElementById('composeBtn').onclick=()=>openNewComposer();
 document.getElementById('compClose').onclick=()=>showView('mailView');
 
 /* settings section switching */
