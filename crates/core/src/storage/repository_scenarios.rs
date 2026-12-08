@@ -2998,6 +2998,7 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
     let account = seed_account(&db, "repo@example.test").await;
     let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
     let message = seed_message(&db, account, folder, 1, "Договор").await;
+    let newer = seed_message(&db, account, folder, 2, "Второе письмо").await;
     sqlx::query("UPDATE messages SET body_fetched=0, raw_blob_ref=NULL WHERE id=?")
         .bind(message)
         .execute(&db.write_pool)
@@ -3094,6 +3095,31 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
         .await
         .unwrap();
     assert_eq!(cached["body_fetched"], false);
+    for (offset, expected) in [(0, newer), (1, message)] {
+        let rows: serde_json::Value = http
+            .post(format!("{base}/v1/tools/list_messages"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"folder_id": folder, "limit": 1, "offset": offset}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], expected);
+    }
+    let oversized = http
+        .post(format!("{base}/v1/tools/send"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(" ".repeat(2 * 1024 * 1024 + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
     let denied = http
         .post(format!("{base}/v1/tools/fetch_message_body"))
         .bearer_auth(token)
@@ -3243,6 +3269,28 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
         .await
         .unwrap();
 
+    let mut limited = false;
+    for _ in 0..120 {
+        let response = http
+            .get(format!("{base}/v1/tools"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .unwrap();
+            let seconds = retry.to_str().unwrap().parse::<u64>().unwrap();
+            assert!((1..=60).contains(&seconds));
+            limited = true;
+            break;
+        }
+        assert!(response.status().is_success());
+    }
+    assert!(limited);
+
     let client = crate::api::list_clients(&journal)
         .await
         .unwrap()
@@ -3264,7 +3312,13 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
     );
     server.stop().await;
 
-    let entries = crate::api::list_audit(&journal, db.limit(LIMIT_MESSAGE_PAGE))
+    sqlx::query(
+        "INSERT INTO api_audit (action, at) VALUES ('old-test', datetime('now', '-31 days'))",
+    )
+    .execute(&db.write_pool)
+    .await
+    .unwrap();
+    let entries = crate::api::list_audit(&journal, 500)
         .await
         .expect("прочитать журнал доступа");
     for action in [
@@ -3294,6 +3348,8 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
             .as_ref()
             .is_none_or(|detail| !detail.contains(token) && !detail.contains("example.test"))
     }));
+    assert!(!entries.iter().any(|entry| entry.action == "old-test"));
+    assert_eq!(crate::api::prune_audit(&journal).await.unwrap(), 1);
     assert_eq!(
         crate::api::clear_audit(&journal).await.unwrap(),
         entries.len() as u64

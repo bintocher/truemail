@@ -1288,11 +1288,22 @@ impl Db {
     // ---------- Папки ----------
 
     pub async fn list_folders(&self, account_id: i64) -> Result<Vec<Folder>> {
+        self.list_folders_slice(account_id, -1, 0).await
+    }
+
+    pub(crate) async fn list_folders_slice(
+        &self,
+        account_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Folder>> {
         let rows = sqlx::query_as::<_, FolderRow>(
             "SELECT id, account_id, remote_path, display_name, role, parent_id, unread_count, total_count
-             FROM folders WHERE account_id = ? ORDER BY id",
+             FROM folders WHERE account_id = ? ORDER BY id LIMIT ? OFFSET ?",
         )
         .bind(account_id)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Into::into).collect())
@@ -3528,7 +3539,17 @@ impl Db {
     /// показывалось дважды в окне программы, и стоит только в запросах страниц
     /// списка (pin-message.md, S-012).
     pub async fn list_messages(&self, folder_id: i64, limit: i64) -> Result<Vec<MessageMeta>> {
-        self.list_folder_messages(folder_id, limit, false).await
+        self.list_messages_slice(folder_id, limit, 0).await
+    }
+
+    pub(crate) async fn list_messages_slice(
+        &self,
+        folder_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MessageMeta>> {
+        self.list_folder_messages(folder_id, limit, offset, false)
+            .await
     }
 
     /// Первая страница списка папки: закреплённые письма приходят отдельным
@@ -3538,13 +3559,14 @@ impl Db {
         folder_id: i64,
         limit: i64,
     ) -> Result<Vec<MessageMeta>> {
-        self.list_folder_messages(folder_id, limit, true).await
+        self.list_folder_messages(folder_id, limit, 0, true).await
     }
 
     async fn list_folder_messages(
         &self,
         folder_id: i64,
         limit: i64,
+        offset: i64,
         skip_pinned: bool,
     ) -> Result<Vec<MessageMeta>> {
         let rows = sqlx::query_as::<_, MessageRow>(
@@ -3560,11 +3582,12 @@ impl Db {
                   WHERE o.message_id=messages.id AND o.op_kind IN ('move','delete')
                     AND o.status IN ('pending','processing','retry')
                )
-             ORDER BY date DESC, id DESC LIMIT ?",
+             ORDER BY date DESC, id DESC LIMIT ? OFFSET ?",
         )
         .bind(folder_id)
         .bind(i64::from(skip_pinned))
         .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
         // Порядок тот же, что у курсорных страниц: (date DESC, id DESC). Сортировка
@@ -5238,10 +5261,21 @@ impl Db {
     }
 
     pub async fn list_calendars_and_events(&self) -> Result<(Vec<CalendarSummary>, Vec<Event>)> {
+        self.list_calendars_and_event_slice(-1, 0).await
+    }
+
+    pub(crate) async fn list_calendars_and_event_slice(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<CalendarSummary>, Vec<Event>)> {
+        const PAGE: &str =
+            "WITH event_page AS (SELECT * FROM events ORDER BY dtstart, id LIMIT ? OFFSET ?)";
+        let mut read = self.pool.begin().await?;
         let calendar_rows: Vec<(i64, i64, String, Option<String>, i64, i64)> = sqlx::query_as(
             "SELECT id, account_id, name, color, visible, read_only FROM calendars ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read)
         .await?;
         let calendars: Vec<CalendarSummary> = calendar_rows
             .into_iter()
@@ -5254,13 +5288,15 @@ impl Db {
                 read_only: row.5 != 0,
             })
             .collect();
-        let rows: Vec<EventRow> = sqlx::query_as(
-            "SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
+        let rows: Vec<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "{PAGE} SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
                     categories, url, organizer, sequence, remote_url
-             FROM events ORDER BY dtstart",
-        )
-        .fetch_all(&self.pool)
+             FROM event_page ORDER BY dtstart, id",
+        )))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *read)
         .await?;
         let mut events: Vec<Event> = rows.into_iter().map(Into::into).collect();
         let indexes: std::collections::HashMap<i64, usize> = events
@@ -5268,11 +5304,13 @@ impl Db {
             .enumerate()
             .filter_map(|(index, event)| event.id.map(|id| (id, index)))
             .collect();
-        let attendee_rows: Vec<EventAttendeeRow> = sqlx::query_as(
-            "SELECT event_id, email, name, role, partstat, rsvp
-             FROM event_attendees ORDER BY id",
-        )
-        .fetch_all(&self.pool)
+        let attendee_rows: Vec<EventAttendeeRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "{PAGE} SELECT a.event_id, a.email, a.name, a.role, a.partstat, a.rsvp
+             FROM event_attendees a JOIN event_page e ON e.id=a.event_id ORDER BY a.id",
+        )))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *read)
         .await?;
         for attendee in attendee_rows {
             if let Some(index) = indexes.get(&attendee.event_id) {
@@ -5285,10 +5323,13 @@ impl Db {
                 });
             }
         }
-        let alarm_rows: Vec<EventAlarmRow> = sqlx::query_as(
-            "SELECT event_id, trigger_minutes, action FROM event_alarms ORDER BY id",
-        )
-        .fetch_all(&self.pool)
+        let alarm_rows: Vec<EventAlarmRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "{PAGE} SELECT a.event_id, a.trigger_minutes, a.action
+             FROM event_alarms a JOIN event_page e ON e.id=a.event_id ORDER BY a.id",
+        )))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *read)
         .await?;
         for alarm in alarm_rows {
             if let Some(index) = indexes.get(&alarm.event_id) {
@@ -5303,10 +5344,11 @@ impl Db {
         // календарь события (через calendar_id -> account_id -> accounts.email).
         let account_emails: std::collections::HashMap<i64, String> =
             sqlx::query_as::<_, (i64, String)>("SELECT id, email FROM accounts")
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *read)
                 .await?
                 .into_iter()
                 .collect();
+        read.commit().await?;
         let calendar_accounts: std::collections::HashMap<i64, i64> =
             calendars.iter().map(|c| (c.id, c.account_id)).collect();
         for event in events.iter_mut() {
@@ -8063,15 +8105,28 @@ impl Db {
     /// тремя запросами независимо от числа контактов, и ограничивать выдачу
     /// больше незачем.
     pub async fn list_contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+        self.list_contacts_slice(query, -1, 0).await
+    }
+
+    pub(crate) async fn list_contacts_slice(
+        &self,
+        query: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Contact>> {
         use std::collections::HashMap;
 
+        const PAGE: &str = "WITH contact_page AS (SELECT * FROM contacts
+            WHERE hidden=0 AND display_name LIKE ? ORDER BY display_name, id LIMIT ? OFFSET ?)";
+        let mut read = self.pool.begin().await?;
         let like = format!("%{}%", query.unwrap_or(""));
-        let rows = sqlx::query_as::<_, ContactRow>(
-            "SELECT id, account_id, uid, display_name, first_name, last_name, organization, is_favorite, remote_url
-             FROM contacts WHERE hidden=0 AND display_name LIKE ? ORDER BY display_name",
-        )
+        let rows = sqlx::query_as::<_, ContactRow>(AssertSqlSafe(format!(
+            "{PAGE} SELECT id, account_id, uid, display_name, first_name, last_name, organization, is_favorite, remote_url
+             FROM contact_page ORDER BY display_name, id",
+        )))
         .bind(&like)
-        .fetch_all(&self.pool)
+        .bind(limit).bind(offset)
+        .fetch_all(&mut *read)
         .await?;
         let mut contacts: Vec<Contact> = rows.into_iter().map(Into::into).collect();
         // Позиция контакта по его id: раскладывать почты и телефоны по владельцам
@@ -8085,17 +8140,14 @@ impl Db {
         if positions.is_empty() {
             return Ok(contacts);
         }
-        // Условие по hidden повторяет выборку выше: без него в выдачу попали бы
-        // адреса скрытых контактов, а с JOIN по contacts это дешевле, чем
-        // перечислять сотни id в IN (...).
-        let email_rows = sqlx::query_as::<_, ContactEmailRow>(
-            "SELECT e.contact_id, e.email, e.kind
-             FROM contact_emails e JOIN contacts c ON c.id = e.contact_id
-             WHERE c.hidden=0 AND c.display_name LIKE ?
-             ORDER BY e.id",
-        )
+        let email_rows = sqlx::query_as::<_, ContactEmailRow>(AssertSqlSafe(format!(
+            "{PAGE} SELECT e.contact_id, e.email, e.kind
+             FROM contact_emails e JOIN contact_page c ON c.id=e.contact_id ORDER BY e.id",
+        )))
         .bind(&like)
-        .fetch_all(&self.pool)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *read)
         .await?;
         for row in email_rows {
             if let Some(index) = positions.get(&row.contact_id) {
@@ -8105,14 +8157,14 @@ impl Db {
                 });
             }
         }
-        let phone_rows = sqlx::query_as::<_, ContactPhoneRow>(
-            "SELECT p.contact_id, p.number, p.kind, p.extension
-             FROM contact_phones p JOIN contacts c ON c.id = p.contact_id
-             WHERE c.hidden=0 AND c.display_name LIKE ?
-             ORDER BY p.id",
-        )
+        let phone_rows = sqlx::query_as::<_, ContactPhoneRow>(AssertSqlSafe(format!(
+            "{PAGE} SELECT p.contact_id, p.number, p.kind, p.extension
+             FROM contact_phones p JOIN contact_page c ON c.id=p.contact_id ORDER BY p.id",
+        )))
         .bind(&like)
-        .fetch_all(&self.pool)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *read)
         .await?;
         for row in phone_rows {
             if let Some(index) = positions.get(&row.contact_id) {
@@ -8123,15 +8175,15 @@ impl Db {
                 });
             }
         }
-        let address_rows = sqlx::query_as::<_, ContactAddressRow>(
-            "SELECT a.contact_id, a.kind, a.street, a.city, a.region, a.postal_code, a.country
-             FROM contact_addresses a JOIN contacts c ON c.id = a.contact_id
-             WHERE c.hidden=0 AND c.display_name LIKE ?
-             ORDER BY a.id",
-        )
+        let address_rows = sqlx::query_as::<_, ContactAddressRow>(AssertSqlSafe(format!(
+            "{PAGE} SELECT a.contact_id, a.kind, a.street, a.city, a.region, a.postal_code, a.country
+             FROM contact_addresses a JOIN contact_page c ON c.id=a.contact_id ORDER BY a.id",
+        )))
         .bind(&like)
-        .fetch_all(&self.pool)
+        .bind(limit).bind(offset)
+        .fetch_all(&mut *read)
         .await?;
+        read.commit().await?;
         for row in address_rows {
             if let Some(index) = positions.get(&row.contact_id) {
                 contacts[*index].addresses.push(ContactAddress {

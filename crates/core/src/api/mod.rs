@@ -4,17 +4,24 @@
 use crate::backend::{OutgoingAttachment, OutgoingMessage};
 use crate::{Core, Error, Result};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router, middleware};
 use base64::Engine as _;
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_API_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const REQUESTS_PER_MINUTE: u16 = 120;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const AUDIT_RETENTION: &str = "-30 days";
 
 type AuditRow = (
     i64,
@@ -243,8 +250,10 @@ pub async fn list_audit(core: &Core, limit: i64) -> Result<Vec<ApiAuditEntry>> {
     let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT a.id, a.client_id, c.name, a.action, a.detail, a.at
              FROM api_audit a LEFT JOIN api_clients c ON c.id=a.client_id
+             WHERE a.at >= datetime('now', ?)
              ORDER BY a.id DESC LIMIT ?",
     )
+    .bind(AUDIT_RETENTION)
     .bind(limit.clamp(1, 500))
     .fetch_all(&core.db.pool)
     .await?;
@@ -268,6 +277,28 @@ pub async fn clear_audit(core: &Core) -> Result<u64> {
         .execute(&core.db.write_pool)
         .await?
         .rows_affected())
+}
+
+pub async fn prune_audit(core: &Core) -> Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM api_audit WHERE at < datetime('now', ?)")
+            .bind(AUDIT_RETENTION)
+            .execute(&core.db.write_pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
+async fn maintain_audit(core: &Core) {
+    loop {
+        if let Err(error) = prune_audit(core).await {
+            tracing::warn!(
+                code = error.code(),
+                "не удалось удалить старые записи журнала API"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+    }
 }
 
 struct AuthenticatedClient {
@@ -406,20 +437,20 @@ async fn execute_tool(
         "list_folders" => {
             let account_id = required_i64(&arguments, "account_id")?;
             require_api_account(core, account_id).await?;
+            let (limit, offset) = list_bounds(&arguments, -1);
             Ok(serde_json::to_value(
-                core.db.list_folders(account_id).await?,
+                core.db
+                    .list_folders_slice(account_id, limit, offset)
+                    .await?,
             )?)
         }
         "list_messages" => {
             let folder_id = required_i64(&arguments, "folder_id")?;
             core.db.folder(folder_id).await?;
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_i64)
-                .unwrap_or(100);
+            let (limit, offset) = list_bounds(&arguments, 100);
             Ok(serde_json::to_value(
                 core.db
-                    .list_messages(folder_id, limit.clamp(1, 1000))
+                    .list_messages_slice(folder_id, limit, offset)
                     .await?,
             )?)
         }
@@ -478,17 +509,39 @@ async fn execute_tool(
             Ok(json!({"updated": true}))
         }
         "list_events" => {
-            let (calendars, events) = core.db.list_calendars_and_events().await?;
+            let (limit, offset) = list_bounds(&arguments, -1);
+            let (calendars, events) = core
+                .db
+                .list_calendars_and_event_slice(limit, offset)
+                .await?;
             Ok(json!({"calendars": calendars, "events": events}))
         }
         "list_contacts" => {
             let query = arguments.get("query").and_then(Value::as_str);
-            Ok(serde_json::to_value(core.db.list_contacts(query).await?)?)
+            let (limit, offset) = list_bounds(&arguments, -1);
+            Ok(serde_json::to_value(
+                core.db.list_contacts_slice(query, limit, offset).await?,
+            )?)
         }
         _ => Err(Error::AccountConfig(format!(
             "неизвестный инструмент: {name}"
         ))),
     }
+}
+
+fn list_bounds(arguments: &Value, full_list_limit: i64) -> (i64, i64) {
+    let offset = arguments["offset"].as_i64();
+    let limit = arguments["limit"]
+        .as_i64()
+        .map(|limit| limit.clamp(1, 1000));
+    (
+        limit.unwrap_or(if offset.is_some() {
+            100
+        } else {
+            full_list_limit
+        }),
+        offset.unwrap_or_default(),
+    )
 }
 
 fn required_i64(arguments: &Value, key: &str) -> Result<i64> {
@@ -629,6 +682,56 @@ async fn call_authorized(
 #[derive(Clone)]
 struct ApiState {
     core: Arc<Core>,
+    rates: Arc<std::sync::Mutex<RequestRates>>,
+}
+
+struct RequestRates {
+    last_cleanup: Instant,
+    clients: HashMap<String, (Instant, u16)>,
+}
+
+impl RequestRates {
+    fn check(&mut self, fingerprint: &str, now: Instant) -> std::result::Result<(), u64> {
+        if now.duration_since(self.last_cleanup) >= RATE_WINDOW {
+            self.clients
+                .retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
+            self.last_cleanup = now;
+        }
+        let (start, count) = self
+            .clients
+            .entry(fingerprint.to_owned())
+            .or_insert((now, 0));
+        let elapsed = now.duration_since(*start);
+        if elapsed >= RATE_WINDOW {
+            (*start, *count) = (now, 0);
+        } else if *count >= REQUESTS_PER_MINUTE {
+            let remaining = RATE_WINDOW - elapsed;
+            return Err(remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
+async fn authorize_api_request(
+    State(state): State<ApiState>,
+    mut request: Request,
+    next: middleware::Next,
+) -> std::result::Result<Response, HttpError> {
+    let client = client_from_headers(&state.core, request.headers()).await?;
+    let allowed = state
+        .rates
+        .lock()
+        .map_err(|_| HttpError::internal())?
+        .check(&client.token_fingerprint, Instant::now());
+    if let Err(seconds) = allowed {
+        let error = HttpError::rate_limited(seconds);
+        return Err(
+            audit_rejection(&state.core, Some(client.profile.id), "rate:denied", error).await,
+        );
+    }
+    request.extensions_mut().insert(Arc::new(client));
+    Ok(next.run(request).await)
 }
 
 pub struct RunningApiServer {
@@ -659,21 +762,36 @@ impl PreparedApiServer {
 
     pub fn start(self, core: Arc<Core>) -> RunningApiServer {
         let Self { listener, port } = self;
+        let state = ApiState {
+            core: core.clone(),
+            rates: Arc::new(std::sync::Mutex::new(RequestRates {
+                last_cleanup: Instant::now(),
+                clients: HashMap::new(),
+            })),
+        };
         let router = Router::new()
-            .route("/health", get(health))
             .route("/v1/tools", get(rest_tools))
             .route("/v1/tools/{name}", post(rest_call))
             .route("/mcp", post(mcp))
-            .with_state(ApiState { core });
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                authorize_api_request,
+            ))
+            .layer(DefaultBodyLimit::max(MAX_API_REQUEST_BYTES))
+            .route("/health", get(health))
+            .with_state(state);
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-            {
-                tracing::error!(%error, "локальный API остановлен с ошибкой");
+            let server = axum::serve(listener, router).with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            });
+            tokio::select! {
+                result = std::future::IntoFuture::into_future(server) => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "локальный API остановлен с ошибкой");
+                    }
+                }
+                () = maintain_audit(&core) => {}
             }
         });
         RunningApiServer {
@@ -700,9 +818,8 @@ async fn health() -> Json<Value> {
 
 async fn rest_tools(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    Extension(client): Extension<Arc<AuthenticatedClient>>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let client = client_from_headers(&state.core, &headers).await?;
     let tools = permitted_tools(&client)
         .map(|tool| {
             json!({"name": tool.name, "description": tool.description,
@@ -722,10 +839,9 @@ async fn rest_tools(
 async fn rest_call(
     State(state): State<ApiState>,
     Path(name): Path<String>,
-    headers: HeaderMap,
+    Extension(client): Extension<Arc<AuthenticatedClient>>,
     arguments: std::result::Result<Json<Value>, JsonRejection>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let client = client_from_headers(&state.core, &headers).await?;
     let Json(arguments) = match arguments {
         Ok(arguments) => arguments,
         Err(error) => {
@@ -753,10 +869,9 @@ async fn rest_call(
 
 async fn mcp(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    Extension(client): Extension<Arc<AuthenticatedClient>>,
     request: std::result::Result<Json<Value>, JsonRejection>,
 ) -> std::result::Result<Response, HttpError> {
-    let client = client_from_headers(&state.core, &headers).await?;
     let client_id = Some(client.profile.id);
     let Json(request) = match request {
         Ok(request) => request,
@@ -922,12 +1037,12 @@ fn tool_schema(name: &str) -> Value {
         "get_message" | "fetch_message_body" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"}},"required":["message_id"]})
         }
-        "list_folders" => {
-            json!({"type":"object","properties":{"account_id":{"type":"integer"}},"required":["account_id"]})
-        }
-        "list_messages" => {
-            json!({"type":"object","properties":{"folder_id":{"type":"integer"},"limit":{"type":"integer"}},"required":["folder_id"]})
-        }
+        "list_folders" => schema_with_page(
+            json!({"type":"object","properties":{"account_id":{"type":"integer"}},"required":["account_id"]}),
+        ),
+        "list_messages" => schema_with_page(
+            json!({"type":"object","properties":{"folder_id":{"type":"integer"}},"required":["folder_id"]}),
+        ),
         "send" => {
             json!({"type":"object","required":["account_id","to"],"properties":{
                 "account_id":{"type":"integer"},"to":{"type":"array","items":{"type":"string"}},
@@ -942,9 +1057,18 @@ fn tool_schema(name: &str) -> Value {
         "label" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"},"label_id":{"type":"integer"},"on":{"type":"boolean"}},"required":["message_id","label_id"]})
         }
-        "list_contacts" => json!({"type":"object","properties":{"query":{"type":"string"}}}),
+        "list_contacts" => {
+            schema_with_page(json!({"type":"object","properties":{"query":{"type":"string"}}}))
+        }
+        "list_events" => schema_with_page(json!({"type":"object","properties":{}})),
         _ => json!({"type":"object","properties":{}}),
     }
+}
+
+fn schema_with_page(mut schema: Value) -> Value {
+    schema["properties"]["limit"] = json!({"type":"integer"});
+    schema["properties"]["offset"] = json!({"type":"integer","minimum":0});
+    schema
 }
 
 async fn client_from_headers(
@@ -1004,6 +1128,7 @@ struct HttpError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    retry_after: Option<u64>,
 }
 
 impl HttpError {
@@ -1012,6 +1137,7 @@ impl HttpError {
             status,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -1021,6 +1147,24 @@ impl HttpError {
             "audit_unavailable",
             "Журнал доступа API недоступен",
         )
+    }
+
+    fn internal() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Не удалось выполнить операцию",
+        )
+    }
+
+    fn rate_limited(seconds: u64) -> Self {
+        let mut error = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Повторите запрос позже",
+        );
+        error.retry_after = Some(seconds);
+        error
     }
 
     fn json_rejection(error: &JsonRejection) -> Self {
@@ -1082,10 +1226,16 @@ impl From<serde_json::Error> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(json!({"error": self.message, "code": self.code})),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
