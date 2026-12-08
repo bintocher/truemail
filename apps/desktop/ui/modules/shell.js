@@ -79,6 +79,7 @@ function showView(id){ readingNavigationVersion++;document.querySelectorAll('.vi
 document.getElementById('toSettings').onclick=()=>{showView('settingsView');};
 document.getElementById('backToMail').onclick=()=>showView('mailView');
 document.getElementById('composeBtn').onclick=async()=>{
+  if(showEditorAwaitingDeliveryReview())return;
   if(composerHasContent()&&!letterHandedOver(composerGeneration)){
     showView('composeView');
     showToast(L('В редакторе уже есть письмо. Чтобы начать новое, отправьте или удалите текущее.','A letter is already open. Send or delete it before starting another.'));

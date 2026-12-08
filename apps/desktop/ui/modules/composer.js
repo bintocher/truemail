@@ -71,6 +71,7 @@ async function openComposerForMessage(action){
     // Another letter took the editor while this one was being read.
     if(generation!==composerGeneration)return;
   }
+  if(showEditorAwaitingDeliveryReview())return;
   resetComposer();
   // Отвечаем/пересылаем с того ящика, на который пришло письмо.
   const fromSel=document.querySelector('.from-sel');if(fromSel&&message.account_id&&[...fromSel.options].some(opt=>opt.value===String(message.account_id))){fromSel.value=String(message.account_id);window.rememberComposerFrom?.();}
@@ -1427,6 +1428,7 @@ async function sendDraftMessage(message=activeMessage){
         // A letter the core refuses to take (an address, the size) is finished in
         // the editor; any other refusal is only reported, the draft stays untouched.
         if(error?.kind==='send_operation_removed'){
+          if(composerHasContent()&&draftBeingSent!==message.id){showToast(error);return;}
           finishDraftInEditor(message,letter.request,refusalText(error),letter.textMissing===true);
           if(draftBeingSent===message.id)keepEditorAfterRemovedOperation(error,composerGeneration);
         }
@@ -1504,6 +1506,12 @@ function showSubmittedEditorNotice(){
     :L('Этот черновик уже поставлен в очередь. Чтобы отправить правки отдельным письмом, сохраните их как новое письмо.','This draft is already queued. Save your edits as a new message to send them separately.');
   status.dataset.kind='error';
   document.getElementById('compCopySubmitted')?.classList.remove('hidden');
+}
+function showEditorAwaitingDeliveryReview(){
+  if(!composerNeedsDeliveryReview)return false;
+  showView('composeView');
+  showSubmittedEditorNotice();
+  return true;
 }
 document.getElementById('compCopySubmitted').onclick=()=>{
   draftBeingSent=null;

@@ -629,6 +629,11 @@ test('an uncertain removed send cannot be sent again before the user creates a n
   await ui.byId('compSendLater').onclick();
   assert.equal(submissions, 1);
   assert.match(ui.byId('composeStatus').textContent, /Отправленные/);
+  await openLetter(ui, 11);
+  await ui.evaluate("openComposerForMessage('reply')");
+  ui.byId('composeBtn').onclick();
+  assert.equal(ui.byId('compSubj').value, 'Проверка');
+  assert.match(ui.byId('composeStatus').textContent, /Отправленные/);
   ui.byId('compCopySubmitted').onclick();
   await ui.byId('compSend').onclick();
   assert.equal(submissions, 2);
@@ -646,6 +651,18 @@ test('a removed send opened from Drafts also requires confirmation in the editor
   assert.match(ui.byId('composeStatus').textContent, /Отправленные/);
   await ui.byId('compSend').onclick();
   assert.equal(ui.callsOf('sendMessage').length, 1);
+});
+
+test('a removed send still warns about delivery when another letter occupies the editor', async () => {
+  const ui = await openMail({
+    sendMessage: () => Promise.reject({kind: 'send_operation_removed', message: 'Проверьте папку Отправленные'}),
+  });
+  ui.evaluate("resetComposer();document.getElementById('compSubj').value='Другое письмо'");
+  await openLetter(ui, 21);
+  ui.byId('threadSendDraft').onclick();
+  await settle();
+  assert.equal(ui.byId('compSubj').value, 'Другое письмо');
+  assert.match(notices(ui).join(' '), /Проверьте папку Отправленные/);
 });
 
 test('S-022: a size the core already knows is checked before the file is read', async () => {

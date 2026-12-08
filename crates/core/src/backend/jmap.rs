@@ -528,16 +528,19 @@ impl JmapBackend {
             return Ok((Vec::new(), HashSet::new()));
         }
         let (values, _, not_found) = self.get_emails(session, password, account_id, ids).await?;
-        if policy.is_none()
-            && (values.len() + not_found.len() != ids.len()
-                || values.iter().any(|message| {
-                    !message["mailboxIds"].as_object().is_some_and(|mailboxes| {
-                        mailboxes
-                            .values()
-                            .all(|member| member.as_bool() == Some(true))
-                    })
-                }))
-        {
+        if values.iter().any(|message| {
+            !message["mailboxIds"].as_object().is_some_and(|mailboxes| {
+                mailboxes
+                    .values()
+                    .all(|member| member.as_bool() == Some(true))
+            })
+        }) {
+            return Err(backend_error(
+                "emails",
+                "Email/get вернул неверный список папок письма",
+            ));
+        }
+        if policy.is_none() && values.len() + not_found.len() != ids.len() {
             return Err(backend_error(
                 "archive",
                 "Email/get не вернул часть запрошенных писем",

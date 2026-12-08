@@ -359,9 +359,10 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
                 sqlx::query(
-                    "INSERT OR IGNORE INTO exchange_calendar_cursor_before_0075
+                    "INSERT INTO exchange_calendar_cursor_before_0075
                        SELECT id,sync_token FROM calendars
-                        WHERE url='ews-calendar:calendar' AND sync_token IS NOT NULL",
+                        WHERE url='ews-calendar:calendar' AND sync_token IS NOT NULL
+                       ON CONFLICT(calendar_id) DO UPDATE SET sync_token=excluded.sync_token",
                 )
                 .execute(&mut *tx)
                 .await?;
