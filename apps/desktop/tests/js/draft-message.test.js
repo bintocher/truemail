@@ -730,6 +730,25 @@ test('a failed draft save does not count as a submission to the send queue', asy
   await sending;
 });
 
+test('a late reply cannot replace an open letter after its automatic save fails', async () => {
+  let releaseReply;
+  const ui = await openMail({
+    getMessage: id => new Promise(resolve => { releaseReply = () => resolve(fullOf(id)); }),
+    setSetting: key => {
+      if (key === 'composer_draft') throw new Error('Не удалось сохранить черновик');
+    },
+  });
+  ui.evaluate("activeMessage=messages.find(message=>message.id===11);activeFullMessage=null");
+  const opening = ui.evaluate("openComposerForMessage('reply')");
+  await settle();
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Мой черновик'");
+  await ui.evaluate('saveDraftNow().catch(()=>{})');
+  releaseReply();
+  await opening;
+  assert.equal(ui.byId('compSubj').value, 'Мой черновик');
+  assert.match(notices(ui).join(' '), /В редакторе уже есть письмо/);
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),

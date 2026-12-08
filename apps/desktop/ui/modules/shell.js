@@ -79,12 +79,7 @@ function showView(id){ readingNavigationVersion++;document.querySelectorAll('.vi
 document.getElementById('toSettings').onclick=()=>{showView('settingsView');};
 document.getElementById('backToMail').onclick=()=>showView('mailView');
 document.getElementById('composeBtn').onclick=async()=>{
-  if(showEditorAwaitingDeliveryReview())return;
-  if(composerHasContent()&&!letterHandedOver(composerGeneration)){
-    showView('composeView');
-    showToast(L('В редакторе уже есть письмо. Чтобы начать новое, отправьте или удалите текущее.','A letter is already open. Send or delete it before starting another.'));
-    return;
-  }
+  if(keepOpenComposer())return;
   resetComposer();document.getElementById('compTitle').textContent=L('Новое письмо','New message');showView('composeView');await applyComposerSignature('new');
 };
 document.getElementById('compClose').onclick=()=>showView('mailView');

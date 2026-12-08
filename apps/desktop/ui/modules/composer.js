@@ -63,19 +63,17 @@ async function accountSignatures(accountId,refresh=false){if(!refresh&&signature
 async function applyComposerSignature(kind=composerSignatureKind){composerSignatureKind=kind;compEditEl.querySelector('.composer-signature')?.remove();const accountId=Number(document.querySelector('.from-sel')?.value);if(!accountId)return;try{const signature=(await accountSignatures(accountId)).find(item=>item.kind===kind&&item.enabled&&item.body_html.trim());if(!signature)return;const node=document.createElement('div');node.className='composer-signature';node.innerHTML=editorSafeHtml(signature.body_html);const quote=compEditEl.querySelector('.mail-quote-head');if(quote)compEditEl.insertBefore(node,quote);else compEditEl.appendChild(node);scheduleDraftSave();}catch(error){console.error(error);}}
 async function openComposerForMessage(action){
   const message=activeMessage;
-  if(!message||showEditorAwaitingDeliveryReview())return;
+  if(!message||keepOpenComposer())return;
   // The letter of the command is the letter that goes to the editor. When the
   // command comes from the list menu of another letter, its full letter is read first.
   let full=activeFullMessage?.meta?.id===message.id?activeFullMessage:null;
   if(!full){
     const generation=composerGeneration;
-    const savedDraft=draftSaveChain;
     try{full=await window.tm.getMessage(message.id);}
     catch(error){full=null;}
     // Another letter took the editor while this one was being read.
-    if(generation!==composerGeneration||savedDraft!==draftSaveChain)return;
+    if(generation!==composerGeneration||keepOpenComposer())return;
   }
-  if(showEditorAwaitingDeliveryReview())return;
   resetComposer();
   // Отвечаем/пересылаем с того ящика, на который пришло письмо.
   const fromSel=document.querySelector('.from-sel');if(fromSel&&message.account_id&&[...fromSel.options].some(opt=>opt.value===String(message.account_id))){fromSel.value=String(message.account_id);window.rememberComposerFrom?.();}
@@ -1516,10 +1514,12 @@ function showSubmittedEditorNotice(){
   status.dataset.kind='error';
   document.getElementById('compCopySubmitted')?.classList.remove('hidden');
 }
-function showEditorAwaitingDeliveryReview(){
-  if(!composerNeedsDeliveryReview&&composerRetryGeneration!==composerGeneration&&composerSavingGeneration!==composerGeneration)return false;
+function keepOpenComposer(){
+  const savingOrRetrying=composerSavingGeneration===composerGeneration||composerRetryGeneration===composerGeneration;
+  if(!composerNeedsDeliveryReview&&!savingOrRetrying&&(!composerHasContent()||letterHandedOver(composerGeneration)))return false;
   showView('composeView');
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
+  else if(!savingOrRetrying)showToast(L('В редакторе уже есть письмо. Чтобы начать новое, отправьте или удалите текущее.','A letter is already open. Send or delete it before starting another.'));
   return true;
 }
 async function saveComposerSendAttempt(generation,key){
