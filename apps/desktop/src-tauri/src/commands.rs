@@ -60,6 +60,7 @@ pub struct AppState {
     pub outbox_work: Arc<tokio::sync::RwLock<()>>,
     pub api_server: Arc<tokio::sync::Mutex<Option<truemail_core::api::RunningApiServer>>>,
     pub shortcut_actions: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    pub shortcut_settings: tokio::sync::Mutex<()>,
     // Выход или перезапуск уже начался.
     pub quitting: Arc<std::sync::atomic::AtomicBool>,
     pub quit_draft_receipt: tokio::sync::Mutex<Option<QuitDraftReceipt>>,
@@ -205,30 +206,85 @@ pub fn default_keybindings() -> Vec<Keybinding> {
     .collect()
 }
 
-pub fn register_global_shortcuts(app: &AppHandle, bindings: &[Keybinding]) -> anyhow::Result<()> {
+fn global_shortcut_action(binding: &Keybinding) -> Option<&'static str> {
+    if binding.scope != "global" || binding.combo.trim().is_empty() {
+        return None;
+    }
+    match binding.action.as_str() {
+        "toggle_window" => Some("toggle"),
+        "compose_global" => Some("compose"),
+        "quick_search" => Some("search"),
+        _ => None,
+    }
+}
+
+fn collect_global_shortcuts(
+    bindings: &[Keybinding],
+    mut register: impl FnMut(Shortcut) -> anyhow::Result<()>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut actions = HashMap::new();
+    let mut failures = HashMap::new();
+    for (binding, emitted) in bindings
+        .iter()
+        .filter_map(|binding| Some((binding, global_shortcut_action(binding)?)))
+    {
+        let registered = Shortcut::from_str(&binding.combo)
+            .map_err(anyhow::Error::from)
+            .and_then(|shortcut| {
+                register(shortcut)?;
+                Ok(shortcut)
+            });
+        match registered {
+            Ok(shortcut) => {
+                actions.insert(shortcut.to_string(), emitted.to_owned());
+            }
+            Err(error) => {
+                failures.insert(
+                    binding.action.clone(),
+                    format!("{}: {error}", binding.combo),
+                );
+            }
+        }
+    }
+    (actions, failures)
+}
+
+pub fn register_global_shortcuts(
+    app: &AppHandle,
+    bindings: &[Keybinding],
+) -> anyhow::Result<HashMap<String, String>> {
     let manager = app.global_shortcut();
     manager.unregister_all()?;
-    let mut actions = HashMap::new();
-    for binding in bindings
-        .iter()
-        .filter(|binding| binding.scope == "global" && !binding.combo.trim().is_empty())
-    {
-        let emitted = match binding.action.as_str() {
-            "toggle_window" => "toggle",
-            "compose_global" => "compose",
-            "quick_search" => "search",
-            _ => continue,
-        };
-        let shortcut = Shortcut::from_str(&binding.combo)
-            .map_err(|error| anyhow::anyhow!("{}: {error}", binding.combo))?;
+    let (actions, failures) = collect_global_shortcuts(bindings, |shortcut| {
         manager.register(shortcut)?;
-        actions.insert(shortcut.to_string(), emitted.to_owned());
+        Ok(())
+    });
+    for error in failures.values() {
+        tracing::warn!(%error, "не удалось зарегистрировать глобальное сочетание");
     }
     *app.state::<AppState>()
         .shortcut_actions
         .write()
         .map_err(|_| anyhow::anyhow!("блокировка горячих клавиш повреждена"))? = actions;
-    Ok(())
+    Ok(failures)
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn a_reserved_shortcut_leaves_other_bindings_available() {
+        let busy = Shortcut::from_str("Ctrl+Shift+M").unwrap();
+        let (actions, failures) = collect_global_shortcuts(&default_keybindings(), |shortcut| {
+            anyhow::ensure!(shortcut != busy, "занято другим приложением");
+            Ok(())
+        });
+        assert_eq!(actions.len(), 2);
+        assert!(actions.values().any(|action| action == "compose"));
+        assert!(actions.values().any(|action| action == "search"));
+        assert!(failures["toggle_window"].contains("Ctrl+Shift+M"));
+    }
 }
 
 /// Угол экрана для окна уведомлений.
@@ -6560,9 +6616,36 @@ pub async fn set_limit_setting(
     Ok(core(&state).await?.db.set_limit(&key, value).await?)
 }
 
+#[derive(Serialize)]
+pub struct KeybindingStatus {
+    #[serde(flatten)]
+    binding: Keybinding,
+    registered: bool,
+}
+
 #[tauri::command]
-pub async fn list_keybindings(state: State<'_, AppState>) -> CmdResult<Vec<Keybinding>> {
-    Ok(core(&state).await?.db.list_keybindings().await?)
+pub async fn list_keybindings(state: State<'_, AppState>) -> CmdResult<Vec<KeybindingStatus>> {
+    let _settings = state.shortcut_settings.lock().await;
+    let bindings = core(&state).await?.db.list_keybindings().await?;
+    let actions = state.shortcut_actions.read().map_err(|_| ApiError {
+        message: "состояние сочетаний клавиш недоступно".into(),
+    })?;
+    Ok(bindings
+        .into_iter()
+        .map(|binding| {
+            let registered = global_shortcut_action(&binding).is_none_or(|action| {
+                Shortcut::from_str(&binding.combo).is_ok_and(|shortcut| {
+                    actions
+                        .get(&shortcut.to_string())
+                        .is_some_and(|registered| registered == action)
+                })
+            });
+            KeybindingStatus {
+                binding,
+                registered,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -6572,6 +6655,7 @@ pub async fn set_keybinding(
     action: String,
     combo: String,
 ) -> CmdResult<()> {
+    let _settings = state.shortcut_settings.lock().await;
     // Пустое сочетание снимает клавишу с действия: иначе занятое сочетание
     // освободить нечем, а часть глобальных сочетаний занимает сама система и
     // переназначить их на другое действие не выйдет (issue #100).
@@ -6593,7 +6677,8 @@ pub async fn set_keybinding(
         .ok_or_else(|| ApiError {
             message: "неизвестное действие клавиатуры".into(),
         })?;
-    if binding.scope == "global" && !combo.is_empty() {
+    let global = binding.scope == "global";
+    if global && !combo.is_empty() {
         Shortcut::from_str(&combo).map_err(|error| ApiError {
             message: format!("неверное сочетание клавиш: {error}"),
         })?;
@@ -6615,14 +6700,22 @@ pub async fn set_keybinding(
             message: "это сочетание уже назначено другому действию".into(),
         });
     }
-    if let Err(error) = register_global_shortcuts(&app, &updated) {
-        let _ = register_global_shortcuts(&app, &previous);
-        return Err(ApiError {
-            message: format!("не удалось зарегистрировать сочетание: {error}"),
-        });
+    if global {
+        let error = match register_global_shortcuts(&app, &updated) {
+            Ok(mut failures) => failures.remove(&action),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(error) = error {
+            let _ = register_global_shortcuts(&app, &previous);
+            return Err(ApiError {
+                message: format!("не удалось зарегистрировать сочетание: {error}"),
+            });
+        }
     }
     if let Err(error) = core.db.set_keybinding(&action, &combo).await {
-        let _ = register_global_shortcuts(&app, &previous);
+        if global {
+            let _ = register_global_shortcuts(&app, &previous);
+        }
         return Err(error.into());
     }
     Ok(())

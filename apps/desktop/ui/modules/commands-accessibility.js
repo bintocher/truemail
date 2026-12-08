@@ -129,7 +129,21 @@ function eventCombo(event){return quickStepsModel.eventCombo(event);}
 // одного модификатора давало пустую строку с обеих сторон, и действие со
 // снятой клавишей запускалось бы от нажатия Shift (issue #100).
 function bindingMatches(action,event){const bound=activeKeybindings.get(action);if(!bound)return false;const pressed=eventCombo(event);if(!pressed)return false;return bound.toLocaleLowerCase()===pressed.toLocaleLowerCase();}
-async function refreshKeybindings(){if(!window.tm?.listKeybindings)return;const bindings=await window.tm.listKeybindings();bindings.forEach(binding=>activeKeybindings.set(binding.action,binding.combo));document.querySelectorAll('[data-key-action]').forEach(input=>{input.value=activeKeybindings.get(input.dataset.keyAction)||'';});}
+async function refreshKeybindings(){
+  if(!window.tm?.listKeybindings)return;
+  const bindings=await window.tm.listKeybindings();
+  bindings.forEach(binding=>activeKeybindings.set(binding.action,binding.combo));
+  document.querySelectorAll('[data-key-action]').forEach(input=>{
+    input.value=activeKeybindings.get(input.dataset.keyAction)||'';
+  });
+  const warning=document.getElementById('keybindingRegistrationWarning');
+  if(warning){
+    const failed=bindings.filter(binding=>binding.registered===false).map(binding=>binding.combo);
+    warning.hidden=failed.length===0;
+    warning.textContent=failed.length?L(`Не удалось зарегистрировать сочетания ${failed.join(', ')}.`,
+      `Could not register shortcuts ${failed.join(', ')}.`):'';
+  }
+}
 window.refreshKeybindings=refreshKeybindings;
 // Снятие сочетания: назначенную клавишу нельзя было убрать вовсе, а нажатие
 // Del в поле записывалось как сочетание "Del" и уходило на регистрацию
@@ -144,6 +158,7 @@ document.querySelectorAll('[data-key-clear]').forEach(button=>{button.addEventLi
     await window.tm.setKeybinding(action,'');
     activeKeybindings.set(action,'');
     if(input)input.value='';
+    void refreshKeybindings().catch(console.error);
     showToast(L('Сочетание снято','Shortcut cleared'));
   }catch(error){
     if(input)input.value=previous;
@@ -153,7 +168,7 @@ document.querySelectorAll('[data-key-clear]').forEach(button=>{button.addEventLi
     if(input){input.disabled=false;}
   }
 });});
-document.querySelectorAll('[data-key-action]').forEach(input=>{input.addEventListener('keydown',async event=>{event.preventDefault();event.stopPropagation();const combo=eventCombo(event);if(!combo)return;const previous=activeKeybindings.get(input.dataset.keyAction)||'';input.value=combo;input.disabled=true;try{await window.tm.setKeybinding(input.dataset.keyAction,combo);activeKeybindings.set(input.dataset.keyAction,combo);showToast(L('Сочетание сохранено','Shortcut saved'));}catch(error){input.value=previous;showToast(error);}finally{input.disabled=false;input.focus();}});});
+document.querySelectorAll('[data-key-action]').forEach(input=>{input.addEventListener('keydown',async event=>{event.preventDefault();event.stopPropagation();const combo=eventCombo(event);if(!combo)return;const previous=activeKeybindings.get(input.dataset.keyAction)||'';input.value=combo;input.disabled=true;try{await window.tm.setKeybinding(input.dataset.keyAction,combo);activeKeybindings.set(input.dataset.keyAction,combo);void refreshKeybindings().catch(console.error);showToast(L('Сочетание сохранено','Shortcut saved'));}catch(error){input.value=previous;showToast(error);}finally{input.disabled=false;input.focus();}});});
 document.addEventListener('keydown',e=>{
   const target=e.target;if(target.matches?.('[data-key-action]'))return;
   if(overlay.classList.contains('open')&&['ArrowDown','ArrowUp','Enter'].includes(e.key)){e.preventDefault();const rows=[...cmdlist.querySelectorAll('.cmdrow')];if(e.key==='Enter'){const command=currentCommands[sel];closeCmd();window.restoreActiveToShown?.();command?.a?.();return;}sel=e.key==='ArrowDown'?Math.min(rows.length-1,sel+1):Math.max(0,sel-1);rows.forEach((row,index)=>row.classList.toggle('sel',index===sel));rows[sel]?.scrollIntoView({block:'nearest'});return;}

@@ -179,6 +179,7 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
         outbox_work: Arc::new(tokio::sync::RwLock::new(())),
         api_server: Arc::new(tokio::sync::Mutex::new(None)),
         shortcut_actions: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        shortcut_settings: tokio::sync::Mutex::new(()),
         notified_messages: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         mail_failures: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         send_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -460,7 +461,9 @@ fn run() -> anyhow::Result<()> {
             // недокачанных попыток.
             commands::cleanup_update_files();
 
-            commands::register_global_shortcuts(app.handle(), &initial_keybindings)?;
+            if let Err(error) = commands::register_global_shortcuts(app.handle(), &initial_keybindings) {
+                tracing::warn!(%error, "не удалось применить глобальные сочетания");
+            }
             #[cfg(all(windows, not(debug_assertions)))]
             ensure_sendto_shortcut(app.handle());
 
