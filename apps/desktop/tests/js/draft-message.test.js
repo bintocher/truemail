@@ -693,18 +693,24 @@ test('a repeated send keeps its editor until the queue reports the outcome', asy
 
 test('a failed draft save does not count as a submission to the send queue', async () => {
   let firstSave = true;
+  let rejectSave;
   let acknowledge;
   const ui = await openMail({
     setSetting: key => {
       if (key === 'composer_draft' && firstSave) {
         firstSave = false;
-        throw new Error('Не удалось сохранить черновик');
+        return new Promise((_, reject) => { rejectSave = reject; });
       }
     },
     sendMessage: () => new Promise(resolve => { acknowledge = resolve; }),
   });
   ui.evaluate("resetComposer();setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо'");
-  await ui.byId('compSend').onclick();
+  const firstSend = ui.byId('compSend').onclick();
+  await settle();
+  await ui.byId('composeBtn').onclick();
+  assert.equal(ui.byId('compSubj').value, 'Первое письмо');
+  rejectSave(new Error('Не удалось сохранить черновик'));
+  await firstSend;
   assert.equal(ui.callsOf('sendMessage').length, 0);
   const sending = ui.byId('compSend').onclick();
   await settle();

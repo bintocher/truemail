@@ -45,6 +45,7 @@ let composerRequestKey='';
 let composerNeedsDeliveryReview=false;
 let composerAttemptedRequestKey='';
 let composerRetryGeneration=null;
+let composerSavingGeneration=null;
 /* The draft being sent from its reading pane: once the letter is queued, the
    draft has served its purpose. Every reset starts another letter. */
 let draftBeingSent=null;
@@ -1515,7 +1516,7 @@ function showSubmittedEditorNotice(){
   document.getElementById('compCopySubmitted')?.classList.remove('hidden');
 }
 function showEditorAwaitingDeliveryReview(){
-  if(!composerNeedsDeliveryReview&&composerRetryGeneration!==composerGeneration)return false;
+  if(!composerNeedsDeliveryReview&&composerRetryGeneration!==composerGeneration&&composerSavingGeneration!==composerGeneration)return false;
   showView('composeView');
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
   return true;
@@ -1523,6 +1524,7 @@ function showEditorAwaitingDeliveryReview(){
 async function saveComposerSendAttempt(generation,key){
   const previousAttempt=composerAttemptedRequestKey;
   if(previousAttempt===key)composerRetryGeneration=generation;
+  composerSavingGeneration=generation;
   composerAttemptedRequestKey=key;
   let canSubmit=false;
   try{
@@ -1530,6 +1532,7 @@ async function saveComposerSendAttempt(generation,key){
     canSubmit=ownsEditorVersion(generation,key);
     return canSubmit;
   }finally{
+    if(composerSavingGeneration===generation)composerSavingGeneration=null;
     if(!canSubmit&&generation===composerGeneration)composerAttemptedRequestKey=previousAttempt;
   }
 }
