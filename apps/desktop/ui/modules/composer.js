@@ -663,6 +663,13 @@ async function addCompFilePath(path,generation=composerGeneration){
 /* Есть ли в композере что терять: открытое письмо или восстановленный при
    запуске черновик, который лежит в полях ещё до открытия composeView.
    Тело из одних картинок без текста тоже считается непустым (S-012). */
+const emptyComposerWrapperTags=new Set(['BR','DIV','P','SPAN','B','STRONG','I','EM','U','S','STRIKE','FONT','SUB','SUP']);
+function composerHasStructuredBody(node){
+  return Array.from(node.children).some(child=>
+    !emptyComposerWrapperTags.has(child.tagName.toUpperCase())
+    || Array.from(child.attributes).length>0
+    || composerHasStructuredBody(child));
+}
 function composerHasContent(){
   if(window.pendingComposerDraft)return true;
   if(composerAttachments.length)return true;
@@ -671,7 +678,7 @@ function composerHasContent(){
   const body=compEditEl.cloneNode(true);
   const signature=installedComposerSignature(body);
   if(isUneditedComposerSignature(signature))signature.remove();
-  return Boolean(body.textContent.trim())||composerBody.htmlHasImageTag(body.innerHTML);
+  return Boolean(body.textContent.trim())||composerHasStructuredBody(body);
 }
 /* "Отправить -> truemail" в проводнике. Написанное не трогаем: сброс уничтожил
    бы и открытое письмо, и восстановленный черновик, а следующее автосохранение

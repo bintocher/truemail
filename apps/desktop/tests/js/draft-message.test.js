@@ -1216,6 +1216,17 @@ test('shutdown saves a cleared editor before its automatic save timer fires', as
   assert.equal(saved.args[1], '');
 });
 
+test('a draft containing only a horizontal line is retained', async () => {
+  const ui = await openMail();
+  ui.evaluate("document.getElementById('compSubj').value='Разделитель';compEditEl.innerHTML='<hr>'");
+  await ui.context.flushComposerDraft();
+  ui.evaluate("document.getElementById('compSubj').value='';scheduleDraftSave()");
+  await ui.clock.advance(600);
+  await settle();
+  const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
+  assert.equal(JSON.parse(saved.args[1]).body_html, '<hr>');
+});
+
 test('a cleared editor does not remain linked to the draft accepted for scheduling', async () => {
   let acknowledge;
   const ui = await openMail({
