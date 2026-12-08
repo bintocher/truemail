@@ -1,8 +1,10 @@
 //! Поиск. Трейт `SearchIndex`: старт на SQLite FTS5, миграция на Tantivy при росте.
 //! Тот же индекс доступен внешнему API как источник поиска.
 
-use crate::Result;
+use crate::model::MessageMeta;
 use crate::storage::Db;
+use crate::{Core, Result};
+use std::collections::HashSet;
 
 #[async_trait::async_trait]
 pub trait SearchIndex: Send + Sync {
@@ -10,6 +12,18 @@ pub trait SearchIndex: Send + Sync {
     async fn index_body(&self, message_id: i64, body_text: &str) -> Result<()>;
     /// Полнотекстовый поиск, вернуть id писем.
     async fn search(&self, query: &str, limit: i64) -> Result<Vec<i64>>;
+
+    async fn search_page(&self, query: &str, limit: i64, offset: i64) -> Result<Vec<i64>> {
+        let offset = offset.max(0);
+        let limit = limit.max(0);
+        Ok(self
+            .search(query, offset.saturating_add(limit))
+            .await?
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect())
+    }
 }
 
 /// Реализация на SQLite FTS5.
@@ -35,15 +49,145 @@ impl SearchIndex for Fts5Index {
     }
 
     async fn search(&self, query: &str, limit: i64) -> Result<Vec<i64>> {
+        self.search_page(query, limit, 0).await
+    }
+
+    async fn search_page(&self, query: &str, limit: i64, offset: i64) -> Result<Vec<i64>> {
         let rows: Vec<(i64,)> = sqlx::query_as(
-            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?",
+            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank, rowid LIMIT ? OFFSET ?",
         )
         .bind(query)
         .bind(limit)
+        .bind(offset)
         .fetch_all(&self.db.pool)
         .await?;
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
+}
+
+const SEARCH_PAGE_SIZE: i64 = 128;
+
+#[derive(Default)]
+struct MessageFilters {
+    sender: Option<String>,
+    attachments_only: bool,
+}
+
+impl MessageFilters {
+    fn parse(query: &str) -> (Self, String) {
+        let mut filters = Self::default();
+        let mut words = Vec::new();
+        for token in query.split_whitespace() {
+            let lower = token.to_lowercase();
+            if let Some(value) = lower
+                .strip_prefix("from:")
+                .filter(|value| !value.is_empty())
+            {
+                filters.sender = Some(value.to_owned());
+            } else if matches!(lower.as_str(), "has:attachment" | "has:attachments") {
+                filters.attachments_only = true;
+            } else {
+                words.push(token);
+            }
+        }
+        (filters, words.join(" "))
+    }
+
+    fn matches(&self, message: &MessageMeta) -> bool {
+        (!self.attachments_only || message.has_attachments)
+            && self.sender.as_ref().is_none_or(|sender| {
+                format!(
+                    "{} {}",
+                    message.from.name.as_deref().unwrap_or_default(),
+                    message.from.email
+                )
+                .to_lowercase()
+                .contains(sender)
+            })
+    }
+}
+
+/// Общий поиск окна и внешнего API. Предел относится к подходящим письмам,
+/// включая результаты других раскладок.
+pub async fn find_messages(
+    core: &Core,
+    query: &str,
+    limit: usize,
+    allow_typos: bool,
+) -> Result<Vec<MessageMeta>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (filters, words) = MessageFilters::parse(query);
+    if words.is_empty() {
+        let mut result = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = core
+                .db
+                .list_recent_messages_page(SEARCH_PAGE_SIZE, offset)
+                .await?;
+            let read = page.len() as i64;
+            result.extend(
+                page.into_iter()
+                    .filter(|message| filters.matches(message))
+                    .take(limit - result.len()),
+            );
+            if result.len() >= limit || read < SEARCH_PAGE_SIZE {
+                return Ok(result);
+            }
+            offset += read;
+        }
+    }
+    let layouts = layout_variants(&words);
+    let exact = layouts.iter().filter_map(|text| prefix_query(text));
+    let found = find_in_text_queries(core, &filters, exact, limit).await?;
+    if found.is_empty() && allow_typos {
+        let corrected = layouts
+            .iter()
+            .flat_map(|text| typo_prefix_queries(text).into_iter().skip(1));
+        return find_in_text_queries(core, &filters, corrected, limit).await;
+    }
+    Ok(found)
+}
+
+async fn find_in_text_queries(
+    core: &Core,
+    filters: &MessageFilters,
+    queries: impl Iterator<Item = String>,
+    limit: usize,
+) -> Result<Vec<MessageMeta>> {
+    let mut result = Vec::new();
+    let mut included = HashSet::new();
+    let mut tried = HashSet::new();
+    for query in queries {
+        if !tried.insert(query.clone()) {
+            continue;
+        }
+        let mut offset = 0;
+        loop {
+            let mut ids = core
+                .search
+                .search_page(&query, SEARCH_PAGE_SIZE, offset)
+                .await?;
+            let read = ids.len() as i64;
+            ids.retain(|id| !included.contains(id));
+            for message in core.db.list_messages_by_ids(&ids).await? {
+                if filters.matches(&message) {
+                    included.insert(message.id);
+                    result.push(message);
+                    if result.len() == limit {
+                        return Ok(result);
+                    }
+                }
+            }
+            if read < SEARCH_PAGE_SIZE {
+                break;
+            }
+            offset += read;
+        }
+    }
+    Ok(result)
 }
 
 /// Раскладко-независимое сопоставление запроса (латиница <-> кириллица по позициям

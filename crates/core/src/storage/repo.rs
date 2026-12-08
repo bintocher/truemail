@@ -3758,6 +3758,14 @@ impl Db {
     }
 
     pub async fn list_recent_messages(&self, limit: i64) -> Result<Vec<MessageMeta>> {
+        self.list_recent_messages_page(limit, 0).await
+    }
+
+    pub(crate) async fn list_recent_messages_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MessageMeta>> {
         let ids: Vec<(i64,)> = sqlx::query_as(
             "SELECT id FROM messages
              WHERE (snoozed_until IS NULL OR snoozed_until <= datetime('now'))
@@ -3765,9 +3773,10 @@ impl Db {
                SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
                  AND o.op_kind IN ('move','delete') AND o.status IN ('pending','processing','retry')
              )
-             ORDER BY date DESC, id DESC LIMIT ?",
+             ORDER BY date DESC, id DESC LIMIT ? OFFSET ?",
         )
         .bind(limit.clamp(1, 200))
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
         self.list_messages_by_ids(&ids.into_iter().map(|row| row.0).collect::<Vec<_>>())

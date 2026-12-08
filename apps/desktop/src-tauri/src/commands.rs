@@ -3748,73 +3748,8 @@ pub async fn list_contacts(
 #[tauri::command]
 pub async fn search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<MessageMeta>> {
     let core = core(&state).await?;
-    let mut from_filter = None;
-    let mut attachments_only = false;
-    let mut words = Vec::new();
-    for token in query.split_whitespace() {
-        let lower = token.to_lowercase();
-        if let Some(value) = lower
-            .strip_prefix("from:")
-            .filter(|value| !value.is_empty())
-        {
-            from_filter = Some(value.to_owned());
-        } else if matches!(
-            token.to_ascii_lowercase().as_str(),
-            "has:attachment" | "has:attachments"
-        ) {
-            attachments_only = true;
-        } else {
-            words.push(token);
-        }
-    }
-    let text_query = words.join(" ");
-    let mut ids = Vec::new();
-    let variants = truemail_core::search::layout_variants(&text_query);
-    for variant in &variants {
-        if let Some(fts_query) = truemail_core::search::prefix_query(variant) {
-            for id in core.search.search(&fts_query, 50).await? {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-    }
-    // Коррекцию опечатки включаем только когда точный префикс во всех
-    // раскладках ничего не нашёл, иначе она слишком расширяет нормальный поиск.
-    if ids.is_empty() {
-        for variant in &variants {
-            for fts_query in truemail_core::search::typo_prefix_queries(variant)
-                .into_iter()
-                .skip(1)
-            {
-                for id in core.search.search(&fts_query, 50).await? {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }
-    }
-    let mut messages = if text_query.trim().is_empty() {
-        core.db.list_recent_messages(100).await?
-    } else {
-        core.db.list_messages_by_ids(&ids).await?
-    };
-    messages.retain(|message| {
-        (!attachments_only || message.has_attachments)
-            && from_filter.as_ref().is_none_or(|filter| {
-                format!(
-                    "{} {}",
-                    message.from.name.as_deref().unwrap_or_default(),
-                    message.from.email
-                )
-                .to_lowercase()
-                .contains(filter)
-            })
-    });
-    Ok(messages)
+    Ok(truemail_core::search::find_messages(&core, &query, 100, true).await?)
 }
-
 #[tauri::command]
 pub async fn list_calendar_data(state: State<'_, AppState>) -> CmdResult<CalendarData> {
     let (calendars, events) = core(&state).await?.db.list_calendars_and_events().await?;

@@ -3409,6 +3409,45 @@ async fn a_mailbox_decides_whether_its_certificate_is_checked() {
     db.close().await;
 }
 #[tokio::test]
+async fn search_limit_counts_only_messages_that_match_sender_and_attachment() {
+    let db = open_test_db("search-conditions-before-limit").await;
+    let account = seed_account(&db, "owner@example.test").await;
+    let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    for uid in 1..=129 {
+        seed_message(&db, account, folder, uid, "needle").await;
+    }
+    let subject = format!("needle {}", "описание ".repeat(32));
+    let target = seed_message(&db, account, folder, 130, &subject).await;
+    sqlx::query("UPDATE messages SET from_addr='сотрудник@пример.рф', has_attachments=1, date='2020-01-01' WHERE id=?")
+        .bind(target).execute(&db.write_pool).await.unwrap();
+    let core = crate::Core {
+        db: db.clone(),
+        search: Arc::new(crate::search::Fts5Index::new(db.clone())),
+        crypto: Arc::new(crate::crypto::StorageCrypto::from_key([7; 32])),
+        accounts: crate::account::AccountManager::new(db.clone()),
+    };
+    assert!(
+        !core
+            .search
+            .search("needle", 128)
+            .await
+            .unwrap()
+            .contains(&target)
+    );
+    for query in [
+        "needle from:СОТРУДНИК has:attachment",
+        "from:СОТРУДНИК has:attachment",
+    ] {
+        let found = crate::search::find_messages(&core, query, 1, true)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, target);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn uses_the_vendored_sqlcipher_versions() {
     let db = open_test_db("bundled-sqlcipher-versions").await;
     let sqlite: String = sqlx::query_scalar("SELECT sqlite_version()")

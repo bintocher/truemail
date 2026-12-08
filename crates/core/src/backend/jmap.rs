@@ -1033,9 +1033,10 @@ impl JmapBackend {
                 }, "set"])],
             )
             .await?;
-        let args = method_args(&response, "set")?;
+        let args = named_method_args(&response, "set", "Email/set")?;
         if destroy.is_empty() {
-            return ensure_set_succeeded(args, "Email/set");
+            ensure_set_succeeded(args, "Email/set")?;
+            return confirm_updated(args, &update);
         }
         let destroyed = string_array(&args["destroyed"]);
         for id in destroy {
@@ -1102,7 +1103,7 @@ impl JmapBackend {
                 }, "import"])],
             )
             .await?;
-        let imported = method_args(&import, "import")?;
+        let imported = named_method_args(&import, "import", "Email/import")?;
         ensure_set_succeeded(imported, "Email/import")?;
         let email_id = required_string(&imported["created"]["draft"], "id")?;
 
@@ -1297,7 +1298,7 @@ impl MailBackend for JmapBackend {
                 }, "set"])],
             )
             .await?;
-        let args = method_args(&response, "set")?;
+        let args = named_method_args(&response, "set", "Mailbox/set")?;
         ensure_set_succeeded(args, "Mailbox/set")?;
         required_string(&args["created"]["new-folder"], "id")
     }
@@ -1311,17 +1312,20 @@ impl MailBackend for JmapBackend {
     ) -> Result<String> {
         let session = self.session(credential).await?;
         let account_id = self.mail_account(&session)?;
+        let update = json!({remote_path: {"name": new_name}});
         let response = self
             .api(
                 &session,
                 credential,
                 vec![json!(["Mailbox/set", {
                     "accountId": account_id,
-                    "update": {remote_path: {"name": new_name}}
+                    "update": update
                 }, "set"])],
             )
             .await?;
-        ensure_set_succeeded(method_args(&response, "set")?, "Mailbox/set")?;
+        let args = named_method_args(&response, "set", "Mailbox/set")?;
+        ensure_set_succeeded(args, "Mailbox/set")?;
+        confirm_updated(args, &update)?;
         Ok(remote_path.to_owned())
     }
 
@@ -1338,7 +1342,18 @@ impl MailBackend for JmapBackend {
                 }, "set"])],
             )
             .await?;
-        ensure_set_succeeded(method_args(&response, "set")?, "Mailbox/set")
+        let args = named_method_args(&response, "set", "Mailbox/set")?;
+        ensure_set_succeeded(args, "Mailbox/set")?;
+        if !string_array(&args["destroyed"])
+            .iter()
+            .any(|id| id == remote_path)
+        {
+            return Err(backend_error(
+                "Mailbox/set",
+                "сервер не подтвердил удаление папки",
+            ));
+        }
+        Ok(())
     }
 
     async fn wait_for_change(&self, _email: &str, credential: &str) -> Result<()> {
@@ -1536,12 +1551,32 @@ fn method_args<'a>(response: &'a Value, tag: &str) -> Result<&'a Value> {
     Ok(&method_response(response, tag)?[1])
 }
 
-fn confirm_submission(response: &Value) -> Result<()> {
-    let method = method_response(response, "submission")?;
-    if method[0].as_str() != Some("EmailSubmission/set") {
-        return Err(backend_error("submission", "сервер вернул другой метод"));
+fn named_method_args<'a>(response: &'a Value, tag: &str, name: &str) -> Result<&'a Value> {
+    let method = method_response(response, tag)?;
+    if method[0].as_str() != Some(name) {
+        return Err(backend_error(name, "сервер вернул другой метод"));
     }
-    let args = &method[1];
+    Ok(&method[1])
+}
+
+fn confirm_updated(args: &Value, request: &Value) -> Result<()> {
+    let confirmed = args["updated"].as_object();
+    if request
+        .as_object()
+        .into_iter()
+        .flat_map(|update| update.keys())
+        .any(|id| confirmed.is_none_or(|updated| !updated.contains_key(id)))
+    {
+        return Err(backend_error(
+            "set",
+            "сервер не подтвердил изменение запрошенного объекта",
+        ));
+    }
+    Ok(())
+}
+
+fn confirm_submission(response: &Value) -> Result<()> {
+    let args = named_method_args(response, "submission", "EmailSubmission/set")?;
     ensure_set_succeeded(args, "EmailSubmission/set")?;
     let id = required_string(&args["created"]["send"], "id")?;
     if id.is_empty() {
@@ -1649,6 +1684,20 @@ mod tests {
         http::{Response, StatusCode},
         routing::{get, post},
     };
+
+    #[test]
+    fn a_set_reply_must_confirm_each_updated_identifier() {
+        let request =
+            json!({"first": {"keywords/$seen": true}, "second": {"keywords/$seen": true}});
+        assert!(confirm_updated(&json!({"updated": {"first": null}}), &request).is_err());
+        assert!(
+            confirm_updated(
+                &json!({"updated": {"first": null, "second": null}}),
+                &request
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn expands_jmap_download_template_safely() {

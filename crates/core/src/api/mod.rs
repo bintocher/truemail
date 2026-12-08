@@ -345,19 +345,16 @@ async fn execute_tool(
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::AccountConfig("query не указан".into()))?;
-            let limit = arguments.get("limit").and_then(Value::as_i64).unwrap_or(50);
-            let mut ids = Vec::new();
-            for variant in crate::search::layout_variants(query) {
-                if let Some(fts_query) = crate::search::prefix_query(&variant) {
-                    for id in core.search.search(&fts_query, limit.clamp(1, 500)).await? {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                }
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(50)
+                .clamp(1, 500);
+            if query.trim().is_empty() {
+                return Ok(json!([]));
             }
             Ok(serde_json::to_value(
-                core.db.list_messages_by_ids(&ids).await?,
+                crate::search::find_messages(core, query, limit as usize, false).await?,
             )?)
         }
         "get_message" => {
