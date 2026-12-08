@@ -45,10 +45,11 @@ jobs:
         run: |
           cargo test --manifest-path tools/legacy-import/Cargo.toml --locked
           cargo build --manifest-path tools/legacy-import/Cargo.toml --locked
+          tar -czf "$RUNNER_TEMP/truemail-import-linux.tar.gz" -C tools/legacy-import/target/debug truemail-import
       - uses: actions/upload-artifact@v7
         with:
-          name: truemail-import-linux-${{ runner.arch }}
-          path: tools/legacy-import/target/debug/truemail-import
+          path: ${{ runner.temp }}/truemail-import-linux.tar.gz
+          archive: false
           if-no-files-found: error
       - uses: actions/setup-node@v7
         with:
@@ -120,8 +121,9 @@ jobs:
         run: |
           cargo test --manifest-path tools/legacy-import/Cargo.toml --locked
           cargo build --manifest-path tools/legacy-import/Cargo.toml --locked
+          tar -czf "$RUNNER_TEMP/truemail-import-macos.tar.gz" -C tools/legacy-import/target/debug truemail-import
       - uses: actions/upload-artifact@v7
         with:
-          name: truemail-import-macos-${{ runner.arch }}
-          path: tools/legacy-import/target/debug/truemail-import
+          path: ${{ runner.temp }}/truemail-import-macos.tar.gz
+          archive: false
           if-no-files-found: error

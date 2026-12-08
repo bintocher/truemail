@@ -3324,7 +3324,7 @@ impl Db {
                 } else {
                     (false, false)
                 };
-                sqlx::query(concat!(
+                sqlx::query(
                     // backfilled намеренно не входит в DO UPDATE SET: письмо,
                     // уже лежавшее в базе, не должно стать "догруженным" из-за
                     // перекрытия страниц - иначе правила его больше не увидят.
@@ -3354,8 +3354,8 @@ impl Db {
                         return_path_empty=CASE WHEN excluded.silence_headers_known=1 THEN excluded.return_path_empty ELSE messages.return_path_empty END,
                         auto_response_suppress=CASE WHEN excluded.silence_headers_known=1 THEN excluded.auto_response_suppress ELSE messages.auto_response_suppress END,
                         reply_to_addrs=excluded.reply_to_addrs,
-                        silence_headers_known=CASE WHEN messages.silence_headers_known=1 THEN 1 ELSE excluded.silence_headers_known END"
-                ))
+                        silence_headers_known=CASE WHEN messages.silence_headers_known=1 THEN 1 ELSE excluded.silence_headers_known END",
+                )
                 .bind(account_id).bind(folder_id).bind(uid).bind(&source.remote_id).bind(&message_id)
                 .bind(&in_reply_to).bind(&references).bind(from_name).bind(from_addr).bind(to).bind(cc)
                 .bind(&subject).bind(&preview).bind(&date).bind(source.size.map(i64::from))

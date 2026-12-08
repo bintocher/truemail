@@ -422,6 +422,7 @@ pub(crate) fn map_turso_error(error: turso::Error) -> Error {
 mod tests {
     use futures_util::TryStreamExt;
     use sqlx_core::{
+        column::Column,
         connection::{ConnectOptions, Connection},
         error::ErrorKind,
         executor::Executor,
