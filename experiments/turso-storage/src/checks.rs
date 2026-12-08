@@ -243,8 +243,11 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
         ensure!(ids? == [2], "reopened index differs");
         drop(fresh);
     }
-    event(
-        json!({"check":"encryption_canary","engine":engine.name(),"after_close":scan_files(dir.path(),CANARY)?}),
+    let files = scan_files(dir.path(), CANARY)?;
+    event(json!({"check":"encryption_canary","engine":engine.name(),"after_close":files}));
+    ensure!(
+        files.iter().all(|file| file["marker_visible"] == false),
+        "plaintext test marker in encrypted storage after close"
     );
     Ok(())
 }
@@ -483,13 +486,11 @@ pub async fn crash(engine: Engine) -> Result<()> {
             .store_fixture("draft", CANARY.into(), vec![4, 5, 6])
             .await?;
         connection.batch(MINI_SCHEMA).await?;
-        let indexed = build_search(&mut connection, engine).await.is_ok();
-        if indexed {
-            connection
-                .insert_archive_row(1, 1, "fixture".into(), CANARY.into())
-                .await?;
-            fs::write(dir.path().join("fts-available"), "synthetic only")?;
-        }
+        build_search(&mut connection, engine).await?;
+        connection
+            .insert_archive_row(1, 1, "fixture".into(), CANARY.into())
+            .await?;
+        fs::write(dir.path().join("fts-available"), "synthetic only")?;
         connection.close().await?;
         drop(store);
 
@@ -566,25 +567,21 @@ pub async fn crash(engine: Engine) -> Result<()> {
         } else {
             CANARY
         };
-        let index_correct = if indexed {
-            Some(
-                recovered
-                    .numbers(&search_query(engine, expected_term, 20))
-                    .await?
-                    == [1],
-            )
-        } else {
-            None
-        };
+        let index_correct = recovered
+            .numbers(&search_query(engine, expected_term, 20))
+            .await?
+            == [1];
+        let files = snapshot?;
         event(
             json!({"check":"crash_recovery","case":mode,"engine":engine.name(),
             "committed_state_correct":state == expected,"index_correct":index_correct,
             "correct_key":correct_key, "wrong_key":wrong_key, "no_key":no_key,
-            "before_kill":snapshot?}),
+            "before_kill":files}),
         );
         ensure!(
             state == expected
-                && index_correct != Some(false)
+                && index_correct
+                && files.iter().all(|file| file["marker_visible"] == false)
                 && correct_key["readable"] == true
                 && wrong_key["readable"] == false
                 && no_key["readable"] == false
