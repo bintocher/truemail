@@ -706,7 +706,10 @@ async fn cancelled_message_returns_to_the_composer_with_everything_it_had() {
     let queued = db
         .queue_outgoing_send(
             account,
-            letter("me@example.test"),
+            OutgoingMessage {
+                signature_kind: Some(ComposerSignatureKind::New),
+                ..letter("me@example.test")
+            },
             SEND_ORIGIN_ORDINARY,
             Some("request-1".into()),
             30,
@@ -754,6 +757,7 @@ async fn cancelled_message_returns_to_the_composer_with_everything_it_had() {
     assert_eq!(restored.to, vec!["boss@partner.test".to_owned()]);
     assert_eq!(restored.bcc, vec!["secret@partner.test".to_owned()]);
     assert_eq!(restored.subject, "Договор");
+    assert_eq!(restored.signature_kind, Some(ComposerSignatureKind::New));
     assert_eq!(restored.body_html.as_deref(), Some("<p>Текст письма</p>"));
     assert_eq!(restored.attachments.len(), 1);
     assert_eq!(restored.attachments[0].data.len(), 2048);

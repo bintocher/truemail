@@ -132,6 +132,7 @@ function composerDraftFromCancelled(message) {
     cc: message?.cc || [],
     bcc: message?.bcc || [],
     subject: message?.subject || '',
+    ...(message?.signature_kind != null ? {signature_kind: message.signature_kind} : {}),
     body_html: message?.body_html || '',
     body_text: message?.body_text || '',
     attachments: (message?.attachments || []).map(item => ({

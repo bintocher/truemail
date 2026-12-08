@@ -25,6 +25,8 @@ pub struct OutgoingMessage {
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_kind: Option<crate::model::ComposerSignatureKind>,
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<OutgoingAttachment>,

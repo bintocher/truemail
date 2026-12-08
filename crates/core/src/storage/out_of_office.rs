@@ -477,6 +477,7 @@ impl Db {
                 cc: Vec::new(),
                 bcc: Vec::new(),
                 subject: reply_subject(&row.subject),
+                signature_kind: None,
                 message_id,
                 body_ref,
                 attachments: Vec::new(),

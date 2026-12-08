@@ -83,6 +83,14 @@ pub struct SendPayloadAttachment {
     pub size: i64,
 }
 
+/// Тип подписи, сохраняемый в очереди для возврата письма в редактор.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposerSignatureKind {
+    New,
+    Reply,
+}
+
 /// Данные операции отправки формата 2.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendPayload {
@@ -92,6 +100,8 @@ pub struct SendPayload {
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_kind: Option<ComposerSignatureKind>,
     /// Закреплённый идентификатор письма: один и тот же при всех повторах
     /// этого запроса (S-045).
     pub message_id: String,
@@ -183,6 +193,8 @@ pub struct CancelledSendMessage {
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_kind: Option<ComposerSignatureKind>,
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<CancelledSendAttachment>,
@@ -262,6 +274,7 @@ mod tests {
             cc: Vec::new(),
             bcc: Vec::new(),
             subject: "тема".into(),
+            signature_kind: None,
             message_id: "<id@example.test>".into(),
             body_ref: "ab/body".into(),
             attachments: vec![SendPayloadAttachment {

@@ -496,6 +496,7 @@ impl Db {
             cc: outgoing.cc,
             bcc: outgoing.bcc,
             subject: outgoing.subject,
+            signature_kind: outgoing.signature_kind,
             body_text: outgoing.body_text,
             body_html: outgoing.body_html,
             attachments: outgoing
@@ -774,6 +775,7 @@ impl Db {
                 cc: message.cc,
                 bcc: message.bcc,
                 subject: message.subject,
+                signature_kind: message.signature_kind,
                 message_id,
                 body_ref,
                 attachments: Vec::new(),
@@ -821,6 +823,7 @@ impl Db {
                 cc: payload.cc,
                 bcc: payload.bcc,
                 subject: payload.subject,
+                signature_kind: payload.signature_kind,
                 body_text: body.body_text,
                 body_html: body.body_html,
                 attachments,
