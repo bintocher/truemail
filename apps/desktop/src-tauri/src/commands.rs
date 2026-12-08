@@ -2024,17 +2024,7 @@ pub async fn bootstrap_status(state: State<'_, AppState>) -> CmdResult<Bootstrap
     Ok(BootstrapStatus { ready, data_dir })
 }
 
-const INSTALLATION_DATABASE_FILES: &[&str] = &[
-    "truemail.db",
-    "truemail.db-wal",
-    "truemail.db-shm",
-    "truemail.db.sqlcipher.tmp",
-    "truemail.db.sqlcipher.tmp-wal",
-    "truemail.db.sqlcipher.tmp-shm",
-    "truemail.db.plaintext.migrating",
-    "truemail.db.plaintext.migrating-wal",
-    "truemail.db.plaintext.migrating-shm",
-];
+use truemail_core::storage::INSTALLATION_DATABASE_FILES;
 
 /// Блокировка остаётся у попытки до удаления её ресурсов или открытия ядра.
 struct StorageInstallation {

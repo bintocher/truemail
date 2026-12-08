@@ -4,6 +4,8 @@
 mod activity;
 mod commands;
 mod diagnostics;
+#[cfg(all(test, windows))]
+mod installer_smoke;
 mod window_behavior;
 
 use commands::AppState;
@@ -243,8 +245,29 @@ fn restrict_desktop_commands<R: tauri::Runtime>(
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["--remove-data-for-uninstall"])
+    {
+        let result = tauri::async_runtime::block_on(remove_data_for_uninstall());
+        std::process::exit(i32::from(result.is_err()));
+    }
     if let Err(error) = run() {
         show_startup_error(&error);
+    }
+}
+
+#[cfg(windows)]
+async fn remove_data_for_uninstall() -> truemail_core::Result<()> {
+    if let Some(path) = truemail_core::crypto::load_data_dir()? {
+        return truemail_core::storage::remove_installation_data(&path).await;
+    }
+    let path = default_data_dir();
+    if path.try_exists()? {
+        truemail_core::storage::remove_installation_data(&path).await
+    } else {
+        truemail_core::crypto::remove_installation_keys()
     }
 }
 

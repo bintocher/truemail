@@ -505,7 +505,7 @@ fn delete_key(key_name: &str) -> Result<()> {
     delete_credential(key_name)
 }
 
-fn delete_credential(key_name: &str) -> Result<()> {
+pub(crate) fn delete_credential(key_name: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key_name)
         .map_err(|e| Error::Keyring(e.to_string()))?;
     match entry.delete_credential() {

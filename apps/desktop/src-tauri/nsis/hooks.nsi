@@ -8,6 +8,8 @@
 ; Установщику остаётся поправить цель уже существующего ярлыка после переезда
 ; каталога установки и убрать пункт при удалении программы.
 
+!define TRUEMAIL_WEBVIEW2_VERIFIER "${__FILEDIR__}\verify-webview2.ps1"
+
 !macro NSIS_HOOK_POSTINSTALL
   ; Папка SendTo всегда пользовательская, даже при установке на всю машину.
   SetShellVarContext current

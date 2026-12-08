@@ -5,6 +5,22 @@
 mod blobs;
 mod cache_policy;
 mod composer_draft;
+#[cfg(any(windows, test))]
+mod uninstall;
+#[cfg(windows)]
+pub use uninstall::remove_installation_data;
+
+pub const INSTALLATION_DATABASE_FILES: &[&str] = &[
+    "truemail.db",
+    "truemail.db-wal",
+    "truemail.db-shm",
+    "truemail.db.sqlcipher.tmp",
+    "truemail.db.sqlcipher.tmp-wal",
+    "truemail.db.sqlcipher.tmp-shm",
+    "truemail.db.plaintext.migrating",
+    "truemail.db.plaintext.migrating-wal",
+    "truemail.db.plaintext.migrating-shm",
+];
 #[cfg(test)]
 mod concurrency_scenarios;
 pub mod encoded_words;

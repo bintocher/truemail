@@ -18,6 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
 
 env:
@@ -52,6 +53,16 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "Версия: $version"
+      - name: Проверить CI выпускаемого коммита
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          successful=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" \
+            --jq '.workflow_runs[] | select(.conclusion == "success") | .head_sha')
+          if ! grep -Fxq "$GITHUB_SHA" <<< "$successful"; then
+            echo 'Для выпускаемого коммита требуется успешный Rust CI' >&2
+            exit 1
+          fi
       - name: Нужен ли релиз
         id: gate
         env:

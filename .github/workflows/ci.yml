@@ -3,7 +3,7 @@ name: Rust CI
 # Проверки разработки и запросов на слияние в обе рабочие ветки.
 on:
   push:
-    branches: [dev]
+    branches: [dev, main]
   pull_request:
     branches: [dev, main]
     types: [opened, synchronize, reopened, ready_for_review, edited]
@@ -66,6 +66,8 @@ jobs:
       # (specs/ui-global-scope-check.md).
       - name: Общая область имён файлов интерфейса
         run: node scripts/check-ui-global-scope.js
+      - name: Ссылки сайта
+        run: python3 scripts/check-release-site.py
 
   windows:
     # Нативная Windows: Tauri/NSIS и WebView2 нельзя проверить в Linux.
@@ -88,6 +90,43 @@ jobs:
         run: |
           .\scripts\dev.ps1 -Check
           cargo test --workspace --locked
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
+      - name: Установить tauri-cli
+        run: cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
+      - name: Проверить подпись установщика WebView2
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $verifier = Join-Path $PWD 'apps\desktop\src-tauri\nsis\verify-webview2.ps1'
+          $hostPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $work = Join-Path $env:RUNNER_TEMP ("webview2-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $original = Join-Path $work 'MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $original
+          & $hostPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $verifier -Path $original
+          if ($LASTEXITCODE -ne 0) { throw 'Подпись пакета Microsoft отклонена' }
+          $tampered = Join-Path $work 'tampered.exe'
+          $bytes = [IO.File]::ReadAllBytes($original)
+          $bytes[512] = $bytes[512] -bxor 1
+          [IO.File]::WriteAllBytes($tampered, $bytes)
+          & $hostPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $verifier -Path $tampered
+          if ($LASTEXITCODE -ne 1) { throw 'Повреждённый пакет не был отклонён' }
+          $unsigned = Join-Path $work 'unsigned.exe'
+          [IO.File]::WriteAllBytes($unsigned, [byte[]](0, 1, 2, 3))
+          & $hostPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $verifier -Path $unsigned
+          if ($LASTEXITCODE -ne 1) { throw 'Файл без подписи не был отклонён' }
+          exit 0
+      - name: Установка, обновление и удаление на тестовых данных
+        run: |
+          .\scripts\dev.ps1 -Check
+          Push-Location apps\desktop\src-tauri
+          try {
+            cargo tauri build --config tauri.unsigned.conf.json --bundles nsis
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          $packages = @(Get-ChildItem target\release\bundle\nsis\*.exe)
+          if ($packages.Count -ne 1) { throw 'Ожидался один установщик NSIS' }
+          $env:TRUEMAIL_TEST_INSTALLER = $packages[0].FullName
+          cargo test --locked -p truemail-desktop windows_installer_maintains_archive_until_explicit_removal -- --ignored
 
   macos:
     # arm64 (Apple Silicon): macOS-специфичные ветки (keychain, tray,
