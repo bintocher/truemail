@@ -6336,6 +6336,7 @@ dependencies = [
  "lettre",
  "libsqlite3-sys",
  "mail-parser",
+ "minisign-verify",
  "quoted_printable",
  "rand",
  "regex",

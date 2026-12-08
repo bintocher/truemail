@@ -22,9 +22,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Ключ подписи пакетов обновления (tauri-plugin-updater).
-  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
   # OAuth client id/secret вшиваются в бинарник на компиляции (option_env! в
   # crates/core). Без них релизная сборка не может обновлять OAuth-токены и
   # пользователь видит "токен не настроен".
@@ -41,7 +38,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       publish: ${{ steps.gate.outputs.publish }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Сверить коммит и тег
         id: version
         env:
@@ -96,15 +93,15 @@ jobs:
       # вместо монтирования.
       APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Системные зависимости Tauri
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
             libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
             rpm patchelf
-      - uses: Swatinem/rust-cache@v2
-      - uses: cargo-bins/cargo-binstall@main
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
       - name: Установить tauri-cli
         # Версия зафиксирована: NSIS-шаблон вендорен с этого тега
         # (apps/desktop/src-tauri/nsis/installer.nsi). При обновлении версии
@@ -115,7 +112,20 @@ jobs:
       - name: Сборка пакетов
         run: |
           cd apps/desktop/src-tauri
-          cargo tauri build --bundles deb,rpm,appimage
+          cargo tauri build --config tauri.unsigned.conf.json --bundles deb,rpm,appimage
+      - name: Подписать AppImage
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -- target/release/bundle/appimage/*.AppImage
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo 'Ожидался один пакет AppImage' >&2
+            exit 1
+          fi
+          cargo tauri signer sign "$1"
+      - name: Проверить подпись AppImage
+        run: cargo run --locked -p truemail-core --example verify_update -- apps/desktop/src-tauri/tauri.conf.json target/release/bundle/appimage/*.AppImage
       - name: Залить ассеты
         env:
           GH_TOKEN: ${{ github.token }}
@@ -133,9 +143,9 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-      - uses: cargo-bins/cargo-binstall@main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
       - name: Установить tauri-cli
         # Версия зафиксирована: NSIS-шаблон вендорен с этого тега
         # (apps/desktop/src-tauri/nsis/installer.nsi). При обновлении версии
@@ -147,7 +157,19 @@ jobs:
         run: |
           .\scripts\dev.ps1 -Check
           Push-Location apps\desktop\src-tauri
-          try { cargo tauri build --bundles nsis } finally { Pop-Location }
+          try { cargo tauri build --config tauri.unsigned.conf.json --bundles nsis } finally { Pop-Location }
+      - name: Подписать установщик NSIS
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $installers = @(Get-ChildItem target\release\bundle\nsis -File -Filter '*.exe')
+          if ($installers.Count -ne 1) { throw 'Ожидался один установщик NSIS' }
+          cargo tauri signer sign $installers[0].FullName
+      - name: Проверить подпись NSIS
+        run: |
+          $installer = Get-ChildItem target\release\bundle\nsis -File -Filter '*.exe'
+          cargo run --locked -p truemail-core --example verify_update -- apps/desktop/src-tauri/tauri.conf.json $installer.FullName
       - name: Залить ассеты
         # GitHub принимает .exe ассетом напрямую: zip-обёртка не нужна,
         # updater ставит NSIS-инсталлятор по его же .sig.
@@ -169,9 +191,9 @@ jobs:
     if: needs.meta.outputs.publish == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-      - uses: cargo-bins/cargo-binstall@main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
       - name: Установить tauri-cli
         # Версия зафиксирована: NSIS-шаблон вендорен с этого тега
         # (apps/desktop/src-tauri/nsis/installer.nsi). При обновлении версии
@@ -197,7 +219,7 @@ jobs:
         # вместо нативной сборки под архитектуру раннера.
         run: |
           cd apps/desktop/src-tauri
-          cargo tauri build --target universal-apple-darwin --bundles app,dmg
+          cargo tauri build --config tauri.unsigned.conf.json --target universal-apple-darwin --bundles app,dmg
       - name: Проверить архитектуры универсального пакета
         # S-003: подтверждаем средствами macOS (lipo), что arm64 и x86_64
         # присутствуют не только в основном бинарнике, но и во всех прочих
@@ -252,6 +274,27 @@ jobs:
             exit 1
           fi
           echo "проверено файлов Mach-O: $checked_count (основной исполняемый файл: $main_executable)"
+      - name: Собрать архив обновления macOS
+        run: |
+          set -- target/universal-apple-darwin/release/bundle/macos/*.app
+          if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
+            echo 'Ожидался один пакет .app' >&2
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -czf "$1.tar.gz" -C "$(dirname "$1")" "$(basename "$1")"
+      - name: Подписать архив обновления macOS
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -- target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo 'Ожидался один архив обновления macOS' >&2
+            exit 1
+          fi
+          cargo tauri signer sign "$1"
+      - name: Проверить подпись обновления macOS
+        run: cargo run --locked -p truemail-core --example verify_update -- apps/desktop/src-tauri/tauri.conf.json target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
       - name: Залить ассеты
         # S-004/S-006: источник - только каталог universal-apple-darwin;
         # ровно один .dmg и ровно один архив .app.tar.gz с подписью, иначе
@@ -292,7 +335,7 @@ jobs:
     if: needs.meta.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Собрать latest.json
         env:
           GH_TOKEN: ${{ github.token }}
