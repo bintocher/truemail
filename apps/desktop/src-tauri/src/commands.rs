@@ -36,7 +36,7 @@ use truemail_core::model::{
 use truemail_core::storage::repo::{
     CalendarChange, CalendarChangeKind, CalendarSummary, MailSyncOutcome,
 };
-use truemail_core::storage::{BLOB_DIRECTORY, DATABASE_FILENAME, LEGACY_DATABASE_FILENAME};
+use truemail_core::storage::{BLOB_DIRECTORY, DATABASE_FILENAME, has_legacy_profile};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type QuitDraftReceipt = (String, tokio::sync::oneshot::Sender<bool>);
@@ -1963,7 +1963,7 @@ pub async fn initialize_storage(
     std::fs::create_dir_all(&path).map_err(|error| ApiError {
         message: format!("Не удалось создать папку данных: {error}"),
     })?;
-    if path.join(DATABASE_FILENAME).exists() || path.join(LEGACY_DATABASE_FILENAME).exists() {
+    if path.join(DATABASE_FILENAME).exists() || has_legacy_profile(&path) {
         return Err(ApiError {
             message: "В выбранной папке уже есть база truemail, но ключи этой установки не найдены. Выберите другую папку.".into(),
         });
@@ -4326,7 +4326,7 @@ pub async fn storage_status(state: State<'_, AppState>) -> CmdResult<StorageStat
     let _ = core(&state).await?;
     let data_dir = truemail_core::crypto::load_data_dir()?.unwrap_or_else(super::default_data_dir);
     tokio::task::spawn_blocking(move || {
-        let database_bytes = ["", "-wal", ".tshm"]
+        let database_bytes = ["", "-wal"]
             .iter()
             .map(|suffix| {
                 std::fs::metadata(data_dir.join(format!("{DATABASE_FILENAME}{suffix}")))
@@ -4378,8 +4378,19 @@ pub async fn move_storage(
     std::fs::create_dir_all(&target).map_err(|e| ApiError {
         message: format!("Не удалось создать папку: {e}"),
     })?;
+    let target_inside_source = target
+        .canonicalize()
+        .and_then(|target| {
+            source
+                .canonicalize()
+                .map(|source| target.starts_with(source))
+        })
+        .map_err(|error| api_error(format!("Не удалось проверить пути хранилища: {error}")))?;
+    if target_inside_source {
+        return Err(api_error("Выберите папку вне текущего хранилища"));
+    }
     if target.join(DATABASE_FILENAME).exists()
-        || target.join(LEGACY_DATABASE_FILENAME).exists()
+        || has_legacy_profile(&target)
         || target.join(BLOB_DIRECTORY).exists()
     {
         return Err(ApiError {
@@ -4398,24 +4409,12 @@ pub async fn move_storage(
     let old_core = state.core.write().await.take().ok_or_else(|| ApiError {
         message: "Хранилище ещё не создано".into(),
     })?;
-    // Порядок важен. wal_checkpoint(TRUNCATE) требует, чтобы читателей не было:
-    // сначала закрываем пул чтения, только потом сливаем WAL в основной файл.
-    old_core.db.pool.close().await;
-    let checkpoint = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
-        .fetch_one(&old_core.db.write_pool)
-        .await;
-    // Файл БД копируется дальше: writer тоже должен отпустить его, иначе на
-    // Windows копирование упрётся в удерживаемый соединением файл.
-    old_core.db.write_pool.close().await;
-    if !matches!(checkpoint, Ok((0, _, _))) {
-        let reason = checkpoint
-            .err()
-            .map_or_else(|| "база занята".to_owned(), |error| error.to_string());
+    if let Err(error) = old_core.db.checkpoint_and_close().await {
         return Err(restore_storage_after_error(
             &app,
             &state,
             &source,
-            api_error(format!("Не удалось завершить запись в базу: {reason}")),
+            api_error(format!("Не удалось завершить запись в базу: {error}")),
         )
         .await);
     }

@@ -4562,6 +4562,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "libc",
  "libsqlite3-sys",
  "rpassword",
  "sha2",
@@ -4570,6 +4571,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "truemail-core",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

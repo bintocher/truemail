@@ -52,7 +52,7 @@ pub use cache_policy::AccountCacheStatus;
 
 use crate::Result;
 use crate::crypto::{DatabaseKey, StorageCrypto};
-use sqlx::ConnectOptions;
+use sqlx::{ConnectOptions, Connection};
 use sqlx_turso_core::{
     Turso, TursoConnectOptions, TursoEncryptionOptions, TursoPool, TursoPoolOptions,
 };
@@ -88,8 +88,14 @@ pub struct Db {
 
 pub const DATABASE_FILENAME: &str = "truemail.turso.db";
 pub const LEGACY_DATABASE_FILENAME: &str = "truemail.db";
+pub const LEGACY_PLAINTEXT_BACKUP: &str = "truemail.db.plaintext.migrating";
 pub const BLOB_DIRECTORY: &str = "blobs-turso";
 pub const LEGACY_BLOB_DIRECTORY: &str = "blobs";
+
+pub fn has_legacy_profile(data_dir: &Path) -> bool {
+    data_dir.join(LEGACY_DATABASE_FILENAME).exists()
+        || data_dir.join(LEGACY_PLAINTEXT_BACKUP).exists()
+}
 
 const ENCRYPTED_SETTING_PREFIX: &[u8] = b"TMSET1\0";
 
@@ -116,9 +122,9 @@ impl Db {
         database_key: &DatabaseKey,
     ) -> Result<Self> {
         let db_path = data_dir.join(DATABASE_FILENAME);
-        if !db_path.exists() && data_dir.join(LEGACY_DATABASE_FILENAME).exists() {
+        if !db_path.exists() && has_legacy_profile(data_dir) {
             return Err(crate::Error::Other(
-                "Найдена база SQLCipher. Сначала перенесите её утилитой truemail-import.".into(),
+                "Найдена база прежней версии. Перенесите её утилитой truemail-import.".into(),
             ));
         }
         if db_path.is_file() && has_plaintext_sqlite_header(&db_path)? {
@@ -167,6 +173,28 @@ impl Db {
     pub async fn close(&self) {
         self.pool.close().await;
         self.write_pool.close().await;
+    }
+
+    /// Stop pooled work before publishing or copying the standalone database file.
+    pub async fn checkpoint_and_close(&self) -> Result<()> {
+        let options = self.write_pool.connect_options();
+        self.close().await;
+        // Use a fresh connection after both pools have finished pooled work.
+        // Turso can return NULL frame counts when checkpointing fails.
+        let mut writer = options.connect().await?;
+        let checkpoint =
+            sqlx::query_as::<_, (i64, Option<i64>, Option<i64>)>("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&mut writer)
+                .await;
+        let close = writer.close().await;
+        let (busy, frames, saved) = checkpoint?;
+        close?;
+        if busy != 0 || frames.is_none() || frames != saved {
+            return Err(crate::Error::Other(
+                "Не удалось завершить запись журнала Turso".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Транзакция для записи. Всегда начинать записи через неё.
@@ -1073,6 +1101,45 @@ mod tests {
         assert_eq!(std::fs::read(legacy).unwrap(), source);
         assert!(!dir.join(DATABASE_FILENAME).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_database_copy_includes_the_last_pooled_write() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let crypto = Arc::new(StorageCrypto::from_key(random_key()));
+        let key = DatabaseKey::from_key(random_key());
+        let db = Db::open_with_database_key(source.path(), crypto.clone(), &key)
+            .await
+            .unwrap();
+        let mut tx = db.begin_write().await.unwrap();
+        sqlx::query("CREATE TABLE protected(value TEXT)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO protected(value) VALUES('last active write')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let closing = tokio::spawn(async move { db.checkpoint_and_close().await });
+        tokio::task::yield_now().await;
+        assert!(!closing.is_finished());
+        tx.commit().await.unwrap();
+        closing.await.unwrap().unwrap();
+        std::fs::copy(
+            source.path().join(DATABASE_FILENAME),
+            target.path().join(DATABASE_FILENAME),
+        )
+        .unwrap();
+        let copied = Db::open_with_database_key(target.path(), crypto, &key)
+            .await
+            .unwrap();
+        let value: String = sqlx::query_scalar("SELECT value FROM protected")
+            .fetch_one(&copied.pool)
+            .await
+            .unwrap();
+        assert_eq!(value, "last active write");
+        copied.close().await;
     }
 
     #[tokio::test]

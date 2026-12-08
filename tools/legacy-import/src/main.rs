@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, io::Read, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
@@ -10,11 +10,13 @@ use truemail_core::{
     search::TursoSearch,
     storage::{
         BLOB_DIRECTORY, DATABASE_FILENAME, Db, LEGACY_BLOB_DIRECTORY, LEGACY_DATABASE_FILENAME,
+        LEGACY_PLAINTEXT_BACKUP,
     },
 };
 use zeroize::Zeroizing;
 
 const PENDING_IMPORT: &str = ".truemail-import-pending";
+const VERIFIED_SQLCIPHER_IMPORT: &str = "verified_sqlcipher_import_v1";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -45,25 +47,66 @@ async fn main() -> Result<()> {
 
 async fn import(profile: &Path, crypto: Arc<StorageCrypto>, key: &DatabaseKey) -> Result<()> {
     let final_path = profile.join(DATABASE_FILENAME);
-    ensure!(!final_path.exists(), "у профиля уже есть база Turso");
-
-    let source_path = profile.join(LEGACY_DATABASE_FILENAME);
-    let mut source = SqliteConnection::connect_with(
-        &sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&source_path)
-            .create_if_missing(false)
-            .pragma("key", key.legacy_sqlcipher_pragma().to_string())
-            .pragma("temp_store", "MEMORY")
-            .disable_statement_logging(),
-    )
-    .await
-    .context("открытие прежнего файла SQLCipher")?;
+    let legacy_file = profile.join(LEGACY_DATABASE_FILENAME);
+    let plaintext_backup = profile.join(LEGACY_PLAINTEXT_BACKUP);
+    if final_path.exists() {
+        ensure!(
+            legacy_file.is_file() && plaintext_backup.is_file(),
+            "у профиля уже есть база Turso"
+        );
+    }
+    let source_path = match fs::symlink_metadata(&legacy_file) {
+        Ok(_) => &legacy_file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => &plaintext_backup,
+        Err(error) => return Err(error.into()),
+    };
+    let mut header = [0; 16];
+    fs::File::open(source_path)?.read_exact(&mut header)?;
+    let encrypted = &header != b"SQLite format 3\0";
+    let mut options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(source_path)
+        .create_if_missing(false);
+    if encrypted {
+        options = options.pragma("key", key.legacy_sqlcipher_pragma().to_string());
+    }
+    let options = options
+        .pragma("temp_store", "MEMORY")
+        .disable_statement_logging();
+    let mut source = SqliteConnection::connect_with(&options)
+        .await
+        .context("открытие прежней базы")?;
     // Keep the legacy writer locked until the new database is published.
     let mut snapshot = source
         .begin_with("BEGIN IMMEDIATE")
         .await
         .context("не удалось заблокировать прежнюю базу, закройте truemail")?;
-    ensure!(!final_path.exists(), "у профиля уже есть база Turso");
+    if final_path.exists() {
+        ensure!(
+            encrypted && source_path == &legacy_file && plaintext_backup.is_file(),
+            "у профиля уже есть база Turso"
+        );
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_schema")
+            .fetch_one(&mut *snapshot)
+            .await?;
+        let current = Db::open_with_database_key(profile, crypto, key).await?;
+        let verified: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM storage_meta WHERE key=? AND value='1')",
+        )
+        .bind(VERIFIED_SQLCIPHER_IMPORT)
+        .fetch_one(&current.pool)
+        .await?;
+        current.close().await;
+        ensure!(
+            verified,
+            "в базе Turso отсутствует отметка завершённого переноса SQLCipher"
+        );
+        snapshot.rollback().await?;
+        source.close().await?;
+        remove_previous_migration_backup(profile)
+            .context("очистка временной копии прежней миграции")?;
+        println!("Временная копия прежней миграции удалена");
+        return Ok(());
+    }
 
     let stage = tempfile::Builder::new()
         .prefix(".truemail-import-")
@@ -120,21 +163,97 @@ async fn import(profile: &Path, crypto: Arc<StorageCrypto>, key: &DatabaseKey) -
     if missing_copies > 0 {
         eprintln!("Файлы для повторной загрузки с почтового сервера - {missing_copies}");
     }
-    let (busy, pages, saved): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-        .fetch_one(&target.write_pool)
-        .await?;
-    ensure!(
-        busy == 0 && pages == saved,
-        "журнал целевой базы не завершён"
-    );
-    target.close().await;
+    if encrypted && source_path == &legacy_file {
+        sqlx::query("INSERT OR REPLACE INTO storage_meta(key,value) VALUES(?,'1')")
+            .bind(VERIFIED_SQLCIPHER_IMPORT)
+            .execute(&target.write_pool)
+            .await?;
+    }
+    target.checkpoint_and_close().await?;
     drop(target);
 
     publish(stage.path(), profile)?;
+    // On Windows an open SQLCipher handle can prevent removal of another link.
     snapshot.rollback().await?;
     source.close().await?;
+    if encrypted
+        && source_path == &legacy_file
+        && let Err(error) = remove_previous_migration_backup(profile)
+    {
+        eprintln!(
+            "Перенос завершён. Повторите запуск утилиты для очистки временной копии прежней миграции - {error}"
+        );
+    }
     println!("Готово: {}", final_path.display());
     Ok(())
+}
+
+fn remove_previous_migration_backup(profile: &Path) -> std::io::Result<()> {
+    for suffix in ["-wal", "-shm", ""] {
+        let path = profile.join(format!("{LEGACY_PLAINTEXT_BACKUP}{suffix}"));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(std::io::Error::other(
+                "временная копия не является обычным файлом",
+            ));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options.open(&path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(std::io::Error::other(
+                "временная копия не является обычным файлом",
+            ));
+        }
+        if has_single_link(&file)? {
+            std::io::copy(&mut std::io::repeat(0).take(opened.len()), &mut file)?;
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn has_single_link(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    Ok(file.metadata()?.nlink() == 1)
+}
+
+#[cfg(windows)]
+fn has_single_link(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // Both the file handle and the output structure stay live for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("временная копия находится по ссылке"));
+    }
+    Ok(info.nNumberOfLinks == 1)
 }
 
 fn publish(stage: &Path, profile: &Path) -> Result<()> {
@@ -388,6 +507,48 @@ mod tests {
         verify_encrypted_profile(73).await
     }
 
+    #[tokio::test]
+    async fn imports_the_only_copy_left_by_an_interrupted_plaintext_conversion() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let source = profile.path().join(LEGACY_PLAINTEXT_BACKUP);
+        let mut old = SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&source)
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../crates/core/migrations/0001_accounts.sql"
+        ))
+        .execute(&mut old)
+        .await?;
+        sqlx::query(
+            "INSERT INTO accounts(id,uuid,email,provider,backend_kind,auth_kind)
+            VALUES(19,'interrupted','archive@example.test','generic','imap','password')",
+        )
+        .execute(&mut old)
+        .await?;
+        old.close().await?;
+        let before = fs::read(&source)?;
+        assert!(before.starts_with(b"SQLite format 3\0"));
+        let crypto = Arc::new(StorageCrypto::from_key([8; 32]));
+        let key = DatabaseKey::from_key([7; 32]);
+        assert!(
+            Db::open_with_database_key(profile.path(), crypto.clone(), &key)
+                .await
+                .is_err()
+        );
+        import(profile.path(), crypto.clone(), &key).await?;
+        let db = Db::open_with_database_key(profile.path(), crypto, &key).await?;
+        let id: i64 = sqlx::query_scalar("SELECT id FROM accounts")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(id, 19);
+        assert_eq!(fs::read(&source)?, before);
+        db.close().await;
+        Ok(())
+    }
+
     async fn verify_encrypted_profile(version: u32) -> Result<()> {
         let profile = tempfile::tempdir()?;
         let path = profile.path().join(LEGACY_DATABASE_FILENAME);
@@ -403,6 +564,7 @@ mod tests {
         blobs.remove(&missing_mail)?;
         let queued_body = r#"{"body_text":"В очереди","body_html":null}"#.as_bytes();
         let queued_body_reference = blobs.put(queued_body)?;
+        let contact_photo = blobs.put(b"fixture contact photo")?;
 
         let mut old = SqliteConnection::connect_with(
             &sqlx::sqlite::SqliteConnectOptions::new()
@@ -446,6 +608,8 @@ mod tests {
                 VALUES(11,9,'INBOX','Inbox','inbox');
              INSERT INTO settings(key,value) VALUES('composer_draft','{\"subject\":\"draft for migration\"}');",
         ).execute(&mut old).await?;
+        sqlx::query("INSERT INTO contacts(id,account_id,display_name,photo_blob_ref) VALUES(14,9,'Contact',?)")
+            .bind(&contact_photo).execute(&mut old).await?;
         let payload = format!(
             r#"{{"version":2,"from":"sample@example.test","to":[],"cc":[],"bcc":[],"subject":"Queued","message_id":"fixture@example.test","body_ref":"{queued_body_reference}"}}"#
         );
@@ -467,6 +631,8 @@ mod tests {
         old.close().await?;
         let original = std::fs::read(&path)?;
         assert!(!original.starts_with(b"SQLite format 3\0"));
+        let obsolete = profile.path().join(LEGACY_PLAINTEXT_BACKUP);
+        fs::write(&obsolete, b"old migration residue")?;
 
         assert!(
             import(
@@ -478,6 +644,7 @@ mod tests {
             .is_err()
         );
         assert!(!profile.path().join(DATABASE_FILENAME).exists());
+        assert!(obsolete.is_file());
         if version == 69 {
             let queued_path = profile
                 .path()
@@ -497,6 +664,26 @@ mod tests {
         fs::write(interrupted.join(PENDING_IMPORT), b"")?;
         fs::write(interrupted.join("old-attempt"), b"retained")?;
         import(profile.path(), crypto.clone(), &database_key).await?;
+        assert!(!obsolete.exists());
+        if version == 69 {
+            fs::write(&obsolete, b"old migration residue")?;
+            assert!(
+                import(
+                    profile.path(),
+                    crypto.clone(),
+                    &DatabaseKey::from_key([1; 32])
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(fs::read(&obsolete)?, b"old migration residue");
+            import(profile.path(), crypto.clone(), &database_key).await?;
+            assert!(!obsolete.exists());
+            fs::hard_link(&path, &obsolete)?;
+            import(profile.path(), crypto.clone(), &database_key).await?;
+            assert!(!obsolete.exists());
+            assert_eq!(fs::read(&path)?, original);
+        }
         assert!(
             import(profile.path(), crypto.clone(), &database_key)
                 .await
@@ -525,6 +712,7 @@ mod tests {
         assert_eq!(draft, (31, 1, reference.clone()));
         assert_eq!(db.blobs.get(&reference)?, mime);
         assert_eq!(db.blobs.get(&queued_body_reference)?, queued_body);
+        assert_eq!(db.blobs.get(&contact_photo)?, b"fixture contact photo");
         let server_copy_cached: bool =
             sqlx::query_scalar("SELECT body_fetched FROM messages WHERE id=32")
                 .fetch_one(&db.pool)

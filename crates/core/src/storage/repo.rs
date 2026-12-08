@@ -742,6 +742,7 @@ impl Db {
                     SELECT raw_blob_ref AS ref FROM local_mail
                     UNION ALL SELECT a.blob_ref FROM attachments a JOIN local_mail m ON m.id=a.message_id
                     UNION ALL SELECT vcard_ref FROM contacts
+                    UNION ALL SELECT photo_blob_ref FROM contacts
                     UNION ALL SELECT ical_ref FROM events
                     UNION ALL SELECT blob_ref FROM composer_draft_files
                  )
@@ -777,6 +778,7 @@ impl Db {
             "SELECT raw_blob_ref FROM messages WHERE raw_blob_ref IS NOT NULL",
             "SELECT blob_ref FROM attachments WHERE blob_ref IS NOT NULL",
             "SELECT vcard_ref FROM contacts WHERE vcard_ref IS NOT NULL",
+            "SELECT photo_blob_ref FROM contacts WHERE photo_blob_ref IS NOT NULL",
             "SELECT ical_ref FROM events WHERE ical_ref IS NOT NULL",
             "SELECT blob_ref FROM composer_draft_files",
         ] {
