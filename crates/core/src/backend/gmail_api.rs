@@ -948,10 +948,17 @@ async fn fetch_messages(
                     else {
                         return Ok::<_, Error>((id, None));
                     };
-                    let message = response.json().await.map_err(|error| Error::Backend {
-                        backend: "gmail-message".into(),
-                        message: error.to_string(),
-                    })?;
+                    let message: RawMessage =
+                        response.json().await.map_err(|error| Error::Backend {
+                            backend: "gmail-message".into(),
+                            message: error.to_string(),
+                        })?;
+                    if message.label_ids.is_none() {
+                        return Err(Error::Backend {
+                            backend: "gmail-message".into(),
+                            message: "Gmail не вернул ярлыки запрошенного письма".into(),
+                        });
+                    }
                     Ok::<_, Error>((id, Some(message)))
                 }
             })
@@ -1194,13 +1201,6 @@ pub async fn discover(
         }
         snapshot.extend(fetched.iter().map(|message| message.id.clone()));
     }
-    let without_labels: HashSet<_> = fetched
-        .iter()
-        .filter(|message| message.label_ids.is_none())
-        .map(|message| message.id.as_str())
-        .collect();
-    // Успешный ответ без списка ярлыков не подтверждает их снятие.
-    changed_remote_ids.retain(|id| !without_labels.contains(id.as_str()));
     if let Some(since) = cursor
         .backfill_window
         .as_ref()

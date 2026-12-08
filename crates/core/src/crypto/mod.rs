@@ -423,15 +423,15 @@ pub async fn restore_archive_key_backup(
         .await
         .map_err(|error| Error::Other(format!("Проверка резервной копии прервана: {error}")))??;
     let key = DatabaseKey::from_key(keys.database);
+    let crypto = std::sync::Arc::new(StorageCrypto::from_key(keys.storage));
     let plaintext =
-        crate::storage::Db::validate_backup_database(&directory.join("truemail.db"), &key)
+        crate::storage::Db::validate_backup_database(&directory.join("truemail.db"), &key, &crypto)
             .await
             .map_err(|error| {
                 Error::Crypto(format!("Резервная копия не открывает архив: {error}"))
             })?;
     if plaintext {
         let blobs = directory.join("blobs");
-        let crypto = std::sync::Arc::new(StorageCrypto::from_key(keys.storage));
         tokio::task::spawn_blocking(move || {
             if blobs.try_exists()? {
                 let store = crate::storage::BlobStore::new(blobs, crypto)?;

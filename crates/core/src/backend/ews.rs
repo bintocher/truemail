@@ -1096,24 +1096,19 @@ impl EwsBackend {
                 )
             })
             .unwrap_or_default();
-        let body = format!(
+        let size = limit.clamp(1, 100);
+        let ids = collect_archive_ids(limit, None, |offset| {
+            let body = format!(
             // Порядок элементов важен: по схеме FindItemType Restriction идёт до
             // SortOrder, иначе Exchange отвечает ErrorSchemaValidation.
             // Сортировка - по DateTimeSent, как и в догрузке: в базе лежит дата
             // из заголовка письма, и по ней же считается курсор страниц. Отбор
             // по сроку хранения остаётся по дате получения.
-            r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="{}" Offset="0" BasePoint="Beginning"/>{restriction}<m:SortOrder><t:FieldOrder Order="Descending"><t:FieldURI FieldURI="item:DateTimeSent"/></t:FieldOrder></m:SortOrder><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds></m:FindItem>"#,
-            limit,
-            escape(&folder.remote_path)
-        );
-        let response = self.soap(password, "FindItem", &body).await?;
-        let (ids, next) = archive_item_page(&response, 0)?;
-        if ids.is_empty() && next.is_some() {
-            return Err(backend_error(
-                "messages",
-                "Exchange вернул пустую незавершённую страницу",
-            ));
-        }
+                r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="{size}" Offset="{offset}" BasePoint="Beginning"/>{restriction}<m:SortOrder><t:FieldOrder Order="Descending"><t:FieldURI FieldURI="item:DateTimeSent"/></t:FieldOrder></m:SortOrder><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds></m:FindItem>"#,
+                escape(&folder.remote_path)
+            );
+            async move { self.soap(password, "FindItem", &body).await }
+        }).await?;
         self.messages_by_ids(password, &folder.remote_path, &ids)
             .await
     }

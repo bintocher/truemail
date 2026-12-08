@@ -1426,7 +1426,11 @@ async function sendDraftMessage(message=activeMessage){
       catch(error){
         // A letter the core refuses to take (an address, the size) is finished in
         // the editor; any other refusal is only reported, the draft stays untouched.
-        if(window.errorPresentation.normalizeApiError(error).kind==='account_config'){finishDraftInEditor(message,letter.request,refusalText(error),letter.textMissing===true);}
+        if(error?.kind==='send_operation_removed'){
+          finishDraftInEditor(message,letter.request,refusalText(error),letter.textMissing===true);
+          if(draftBeingSent===message.id)keepEditorAfterRemovedOperation(error,composerGeneration);
+        }
+        else if(window.errorPresentation.normalizeApiError(error).kind==='account_config'){finishDraftInEditor(message,letter.request,refusalText(error),letter.textMissing===true);}
         else showToast(error);
         return;
       }
@@ -1486,8 +1490,8 @@ function trackComposerHandoff(work){
 }
 function letterHandedOver(generation){return generation===handedOverGeneration||generation===handingOverGeneration;}
 function ownsEditorVersion(generation,key){return generation===composerGeneration&&composerRequestKey===key;}
-function keepEditorAfterRemovedOperation(error,generation,key){
-  if(error?.kind!=='send_operation_removed'||!ownsEditorVersion(generation,key))return;
+function keepEditorAfterRemovedOperation(error,generation){
+  if(error?.kind!=='send_operation_removed'||generation!==composerGeneration)return;
   draftBeingSent=null;
   composerNeedsDeliveryReview=true;
   scheduleDraftSave();
@@ -1540,7 +1544,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   }
   catch(error){
     // S-003: письмо не принято - композер и черновик остаются нетронутыми.
-    keepEditorAfterRemovedOperation(error,generation,key);
+    keepEditorAfterRemovedOperation(error,generation);
     showToast(error);return;
   }finally{if(handingOverGeneration===generation){handingOverGeneration=null;if(generation===composerGeneration&&!composerNeedsDeliveryReview)status.textContent='';}}
   // S-002: композер очищается только после подтверждённой записи в очередь;
@@ -1570,12 +1574,11 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
     if(sentDrafts.has(draftBeingSent)){showSubmittedEditorNotice();return;}
     const input=document.getElementById('compSendAt'),status=document.getElementById('composeStatus');
     if(input.classList.contains('hidden')){const date=new Date(Date.now()+15*60*1000);date.setSeconds(0,0);input.value=new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);input.min=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16);input.classList.remove('hidden');input.focus();return;}
-    let key;
     try{
       const date=new Date(input.value);if(Number.isNaN(date.getTime()))throw new Error(L('Выберите дату и время','Choose a date and time'));
       // The draft of this letter is captured before the wait: another letter may take the editor.
       const sentDraft=draftBeingSent,request=composerRequest();
-      key=editorRequestKey();
+      const key=editorRequestKey();
       await saveDraftNow();
       if(!ownsEditorVersion(generation,key))return;
       const queued=await window.tm.scheduleMessage(request,date.toISOString(),sentDraft,key);
@@ -1590,7 +1593,7 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
         status.textContent=L(`Запланировано (задача ${id})`,`Scheduled (task ${id})`);status.dataset.kind='success';
         setTimeout(()=>{if(ownsEditorVersion(generation,key)){resetComposer();showView('mailView');}},700);
       }else await saveLetterOfEditor(generation);
-    }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation,key);status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}
+    }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation);if(!composerNeedsDeliveryReview){status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}}
   }finally{if(handingOverGeneration===generation)handingOverGeneration=null;}
 });
 document.getElementById('compDeleteDraft').onclick=async()=>{resetComposer();showView('mailView');await writeDraft(null).catch(error=>showToast(error));};

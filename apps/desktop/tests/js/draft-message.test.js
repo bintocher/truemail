@@ -603,20 +603,26 @@ test('S-012: a letter the core refuses opens the editor with the reason', async 
 
 test('an uncertain removed send cannot be sent again before the user creates a new letter', async () => {
   let submissions = 0;
+  let rejectFirst;
   const ui = await openMail({
     sendMessage: () => {
-      if (++submissions === 1) throw {kind: 'send_operation_removed', message: 'Проверьте папку Отправленные'};
+      if (++submissions === 1) return new Promise((_, reject) => { rejectFirst = reject; });
       return {account_id: 1, operation_id: 502, cancel_until: null};
     },
   });
   const fill = "resetComposer();setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Проверка';showView('composeView')";
   ui.evaluate(fill);
-  await ui.byId('compSend').onclick();
+  const firstSend = ui.byId('compSend').onclick();
+  await settle();
+  ui.evaluate("document.getElementById('compSubj').value='Исправленный текст';scheduleDraftSave()");
+  rejectFirst({kind: 'send_operation_removed', message: 'Проверьте папку Отправленные'});
+  await firstSend;
   await ui.evaluate('window.flushComposerDraft()');
   const firstKey = ui.callsOf('sendMessage')[0].args[1];
   const saved = JSON.parse(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1).args[1]);
   assert.notEqual(saved.request_key, firstKey);
   assert.equal(saved.needs_delivery_review, true);
+  assert.equal(saved.subject, 'Исправленный текст');
   ui.evaluate(fill);
   ui.evaluate(`window.restoreComposerRequestKey(${JSON.stringify(saved.request_key)},${saved.needs_delivery_review})`);
   await ui.byId('compSend').onclick();
@@ -627,6 +633,19 @@ test('an uncertain removed send cannot be sent again before the user creates a n
   await ui.byId('compSend').onclick();
   assert.equal(submissions, 2);
   assert.notEqual(ui.callsOf('sendMessage')[1].args[1], firstKey);
+});
+
+test('a removed send opened from Drafts also requires confirmation in the editor', async () => {
+  const ui = await openMail({
+    sendMessage: () => Promise.reject({kind: 'send_operation_removed', message: 'Проверьте папку Отправленные'}),
+  });
+  await openLetter(ui, 21);
+  ui.byId('threadSendDraft').onclick();
+  await settle();
+  assert.equal(ui.byId('composeView').classes.has('active'), true);
+  assert.match(ui.byId('composeStatus').textContent, /Отправленные/);
+  await ui.byId('compSend').onclick();
+  assert.equal(ui.callsOf('sendMessage').length, 1);
 });
 
 test('S-022: a size the core already knows is checked before the file is read', async () => {

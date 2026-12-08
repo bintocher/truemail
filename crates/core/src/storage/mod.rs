@@ -115,7 +115,11 @@ const MIN_APP_VERSION_KEY: &str = "min_app_version";
 const MIN_COMPATIBLE_APP_VERSION: &str = "0.2.19";
 
 impl Db {
-    pub(crate) async fn validate_backup_database(path: &Path, key: &DatabaseKey) -> Result<bool> {
+    pub(crate) async fn validate_backup_database(
+        path: &Path,
+        key: &DatabaseKey,
+        crypto: &StorageCrypto,
+    ) -> Result<bool> {
         let plaintext = has_plaintext_sqlite_header(path)?;
         let options = if plaintext {
             SqliteConnectOptions::new().filename(path)
@@ -126,6 +130,30 @@ impl Db {
         sqlx::query("SELECT name FROM sqlite_master LIMIT 1")
             .fetch_optional(&mut connection)
             .await?;
+        if plaintext
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='settings' AND type='table')",
+            )
+            .fetch_one(&mut connection)
+            .await?
+        {
+            let encrypted: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT CAST(value AS BLOB) FROM settings
+                  WHERE substr(CAST(value AS BLOB),1,?)=? LIMIT 1",
+            )
+            .bind(ENCRYPTED_SETTING_PREFIX.len() as i64)
+            .bind(ENCRYPTED_SETTING_PREFIX)
+            .fetch_optional(&mut connection)
+            .await?;
+            if let Some(value) = encrypted {
+                let ciphertext = value
+                    .strip_prefix(ENCRYPTED_SETTING_PREFIX)
+                    .ok_or_else(|| {
+                        crate::Error::Crypto("Не удалось прочитать старые настройки".into())
+                    })?;
+                let _ = zeroize::Zeroizing::new(crypto.decrypt(ciphertext)?);
+            }
+        }
         connection.close().await?;
         Ok(plaintext)
     }
@@ -1553,6 +1581,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encrypted_settings_check_legacy_backup_even_without_blobs() {
+        let root =
+            std::env::temp_dir().join(format!("truemail-legacy-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("truemail.db");
+        let key = StorageCrypto::from_key(random_key());
+        let wrong_key = StorageCrypto::from_key(random_key());
+        let database_key = DatabaseKey::from_key(random_key());
+        let mut connection = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE settings(key TEXT PRIMARY KEY, value BLOB)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let encrypted = [ENCRYPTED_SETTING_PREFIX, &key.encrypt(b"setting").unwrap()].concat();
+        sqlx::query("INSERT INTO settings VALUES('legacy-test',?)")
+            .bind(encrypted)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            Db::validate_backup_database(&path, &database_key, &wrong_key)
+                .await
+                .is_err()
+        );
+        assert!(
+            Db::validate_backup_database(&path, &database_key, &key)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn database_cannot_be_opened_with_another_key() {
         let root =
             std::env::temp_dir().join(format!("truemail-wrong-key-{}", uuid::Uuid::new_v4()));
@@ -1572,11 +1642,11 @@ mod tests {
         let database = root.join("truemail.db");
         let stored = std::fs::read(&database).unwrap();
         assert!(
-            Db::validate_backup_database(&database, &wrong_key)
+            Db::validate_backup_database(&database, &wrong_key, &crypto)
                 .await
                 .is_err()
         );
-        Db::validate_backup_database(&database, &first_key)
+        Db::validate_backup_database(&database, &first_key, &crypto)
             .await
             .unwrap();
         assert_eq!(std::fs::read(database).unwrap(), stored);

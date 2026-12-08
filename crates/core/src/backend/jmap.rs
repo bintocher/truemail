@@ -530,9 +530,13 @@ impl JmapBackend {
         let (values, _, not_found) = self.get_emails(session, password, account_id, ids).await?;
         if policy.is_none()
             && (values.len() + not_found.len() != ids.len()
-                || values
-                    .iter()
-                    .any(|message| !message["mailboxIds"].is_object()))
+                || values.iter().any(|message| {
+                    !message["mailboxIds"].as_object().is_some_and(|mailboxes| {
+                        mailboxes
+                            .values()
+                            .all(|member| member.as_bool() == Some(true))
+                    })
+                }))
         {
             return Err(backend_error(
                 "archive",

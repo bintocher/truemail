@@ -26,7 +26,13 @@ pub async fn remove_installation_data(path: &Path) -> Result<()> {
     drop(reserved);
     files.remove_directories()?;
     remove_installation_keys()?;
-    remove_empty_directory(root)
+    if let Err(error) = remove_empty_directory(root) {
+        tracing::warn!(
+            code = error.code(),
+            "не удалось удалить пустой каталог архива"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
