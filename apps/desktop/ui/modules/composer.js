@@ -46,6 +46,7 @@ let composerDeliveryReview=null;
 let composerAttemptedRequestKey='';
 let composerRetryGeneration=null;
 let composerSavingGeneration=null;
+let composerSchedulingGeneration=null;
 /* The draft being sent from its reading pane: once the letter is queued, the
    draft has served its purpose. Every reset starts another letter. */
 let draftBeingSent=null;
@@ -943,13 +944,13 @@ function editorRequestKey(){
   if(!composerRequestKey)composerRequestKey=`send-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return composerRequestKey;
 }
-window.restoreComposerRequestKey=(key,review,attempted,scheduled)=>{
+window.restoreComposerRequestKey=(key,review,attempted,scheduled,pendingSchedule)=>{
   composerRequestKey=typeof key==='string'&&key.startsWith('send-')?key:'';
   composerAttemptedRequestKey=attempted===true?composerRequestKey:'';
-  composerDeliveryReview=scheduled===true?'scheduled':review===true?'removed':null;
+  composerDeliveryReview=composerHasContent()?(scheduled===true?'scheduled':review===true?'removed':pendingSchedule===true?'pending_schedule':null):null;
   if(composerDeliveryReview)showSubmittedEditorNotice();
 };
-function draftPayload(){const key=editorRequestKey();return {request_key:key,send_attempted:composerAttemptedRequestKey===key,needs_delivery_review:composerDeliveryReview==='removed',scheduled_prior_version:composerDeliveryReview==='scheduled',signature_unedited:isUneditedComposerSignature(installedComposerSignature(compEditEl)),signature_kind:composerSignatureKind,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
+function draftPayload(){const key=editorRequestKey();return {request_key:key,send_attempted:composerAttemptedRequestKey===key,needs_delivery_review:composerDeliveryReview==='removed',scheduled_prior_version:composerDeliveryReview==='scheduled',schedule_result_pending:composerSchedulingGeneration===composerGeneration||composerDeliveryReview==='pending_schedule',signature_unedited:isUneditedComposerSignature(installedComposerSignature(compEditEl)),signature_kind:composerSignatureKind,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
 function writeDraft(draft,attachments=[]){
   const saved=draftSaveChain.then(async()=>{
     if(!window.tm?.setSetting)return;
@@ -1551,6 +1552,8 @@ function showSubmittedEditorNotice(){
     status.textContent=L('Предыдущая отправка удалена из Исходящих. Проверьте папку "Отправленные". Если письмо нужно отправить снова, сохраните его как новое.','The previous send was removed from Outbox. Check Sent. If the message needs to be sent again, save it as a new message.');
   }else if(composerDeliveryReview==='scheduled'){
     status.textContent=L('Прежняя версия уже запланирована. Если нужна замена, отмените её в Исходящих. Чтобы отправить отдельное письмо, сохраните правки как новое.','The previous version is already scheduled. Cancel it in Outbox to replace it. To send a separate message, save your edits as a new message.');
+  }else if(composerDeliveryReview==='pending_schedule'){
+    status.textContent=L('Итог планирования неизвестен. Проверьте Исходящие и Отправленные. Чтобы отправить отдельное письмо, сохраните правки как новое.','The scheduling outcome is unknown. Check Outbox and Sent. To send a separate message, save your edits as a new message.');
   }else{
     status.textContent=L('Этот черновик уже поставлен в очередь. Чтобы отправить правки отдельным письмом, сохраните их как новое письмо.','This draft is already queued. Save your edits as a new message to send them separately.');
   }
@@ -1678,8 +1681,10 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
       // The draft of this letter is captured before the wait: another letter may take the editor.
       const sentDraft=draftBeingSent,request=composerRequest();
       const key=editorRequestKey();
+      composerSchedulingGeneration=generation;
       if(!await saveComposerSendAttempt(generation,key))return;
       const queued=await window.tm.scheduleMessage(request,date.toISOString(),sentDraft,key);
+      if(composerSchedulingGeneration===generation)composerSchedulingGeneration=null;
       const id=queued?.operation_id??queued;
       // Taken by the queue: its draft leaves the folder at once.
       if(sentDraft!==null)draftQueued(sentDraft,queued?.draft_recorded,queued?.draft_cleanup_failed);
@@ -1698,13 +1703,19 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
           }
         },700);
       }else{
-        if(generation===composerGeneration){
+        if(generation===composerGeneration&&composerHasContent()){
           composerDeliveryReview='scheduled';
           showSubmittedEditorNotice();
         }
         await saveLetterOfEditor(generation);
       }
     }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation);if(!composerDeliveryReview){status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}}
-  }finally{finishComposerHandoff(generation);}
+  }finally{
+    if(composerSchedulingGeneration===generation){
+      composerSchedulingGeneration=null;
+      if(generation===composerGeneration)await saveLetterOfEditor(generation);
+    }
+    finishComposerHandoff(generation);
+  }
 });
 document.getElementById('compDeleteDraft').onclick=async()=>{resetComposer();showView('mailView');await writeDraft(null).catch(error=>showToast(error));};
