@@ -1217,6 +1217,23 @@ test('S-036: unsubscribing by email from the list menu preserves the unsent lett
   assert.ok(notices(ui).some(text => text.includes('неотправленное письмо')));
 });
 
+test('адрес отписки после отказа проверки не открывается в браузере', async () => {
+  const ui = await openMail({
+    getMessage: id => id === 12 ? {...fullOf(id), unsubscribe: {
+      one_click_url: 'https://mail.example.test/unsubscribe', http: 'https://mail.example.test/manage',
+    }} : fullOf(id),
+    unsubscribeOneClick: async () => { throw {kind: 'forbidden', message: 'Адрес отклонён'}; },
+  });
+  ui.evaluate("currentFolderId=2;applyListOptions(true,'Входящие')");
+  await openLetter(ui, 11);
+  openListMenu(ui, 12);
+  ui.query('#ctxmenu [data-context-action="unsub"]').dispatch('click');
+  await settle();
+  assert.equal(ui.callsOf('unsubscribeOneClick').length, 1);
+  assert.equal(ui.callsOf('openExternal').length, 0);
+  assert.ok(notices(ui).some(text=>text.includes('Адрес отписки не прошёл проверку')));
+});
+
 test('S-012: a file chosen while the draft link is checked goes with the letter', async () => {
   let releaseLink, releaseFile;
   const ui = await openMail({

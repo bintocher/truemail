@@ -2669,11 +2669,7 @@ pub async fn export_message_eml(
 /// Одношаговая отписка (RFC 8058) - POST на List-Unsubscribe URL.
 #[tauri::command]
 pub async fn unsubscribe_one_click(url: String) -> CmdResult<u16> {
-    truemail_core::backend::unsubscribe_one_click(&url)
-        .await
-        .map_err(|error| ApiError {
-            message: error.to_string(),
-        })
+    Ok(truemail_core::backend::unsubscribe_one_click(&url).await?)
 }
 
 /// Кнопка "Открыть" в уведомлении: показать главное окно и открыть письмо
@@ -3070,10 +3066,7 @@ pub async fn attachment_content(
 
 /// Сохранить одно вложение по абсолютному пути (путь выбирает пользователь в диалоге).
 ///
-/// dest_path приходит не из письма, а из системного диалога "Сохранить как":
-/// пользователь сам выбирает полный путь и подтверждает перезапись, поэтому
-/// санитизация имени здесь не нужна - в отличие от save_all_attachments, где
-/// имя файла берётся из недоверенного письма.
+/// Путь задаёт диалог сохранения. Если имя занято, запись получает следующее свободное имя.
 #[tauri::command]
 pub async fn save_attachment(
     state: State<'_, AppState>,
@@ -3081,15 +3074,62 @@ pub async fn save_attachment(
     attachment_id: i64,
     dest_path: String,
 ) -> CmdResult<()> {
+    let dest_path = PathBuf::from(dest_path);
+    if !dest_path.is_absolute() || dest_path.file_name().is_none() {
+        return Err(api_error("Выберите полный путь для сохранения вложения"));
+    }
     let (_, _, bytes) = core(&state)
         .await?
         .db
         .attachment_bytes(message_id, attachment_id)
         .await?;
-    std::fs::write(&dest_path, bytes).map_err(|error| ApiError {
-        message: format!("не удалось сохранить файл: {error}"),
-    })?;
+    save_new_attachment(dest_path, bytes).await?;
     Ok(())
+}
+
+async fn save_new_attachment(path: PathBuf, bytes: Vec<u8>) -> CmdResult<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+
+        let stem = path
+            .file_stem()
+            .ok_or_else(|| api_error("Укажите имя вложения"))?;
+        for index in 0_u64.. {
+            let target = if index == 0 {
+                path.clone()
+            } else {
+                let mut name = stem.to_owned();
+                name.push(format!(" ({index})"));
+                if let Some(extension) = path.extension() {
+                    name.push(".");
+                    name.push(extension);
+                }
+                path.with_file_name(name)
+            };
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(api_error(format!(
+                        "Не удалось создать файл вложения: {error}"
+                    )));
+                }
+            };
+            if let Err(error) = file.write_all(&bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&target);
+                return Err(api_error(format!("Не удалось записать вложение: {error}")));
+            }
+            return Ok(target);
+        }
+        Err(api_error("Не удалось подобрать свободное имя вложения"))
+    })
+    .await
+    .map_err(|error| api_error(format!("Сохранение вложения прервано: {error}")))?
 }
 
 /// Обезвредить имя вложения перед записью на диск. Имя приходит из письма
@@ -3187,30 +3227,13 @@ pub async fn save_all_attachments(
     for attachment in &full.attachments {
         let (filename, _, bytes) = core.db.attachment_bytes(message_id, attachment.id).await?;
         let safe_name = safe_attachment_name(&filename);
-        // Защита от коллизий имён: при повторе добавляем индекс.
-        let mut target = dest_root.join(&safe_name);
-        let mut counter = 1;
-        while target.exists() {
-            let stem = std::path::Path::new(&safe_name)
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or("attachment");
-            let ext = std::path::Path::new(&safe_name)
-                .extension()
-                .and_then(|value| value.to_str())
-                .map(|value| format!(".{value}"))
-                .unwrap_or_default();
-            target = dest_root.join(format!("{stem} ({counter}){ext}"));
-            counter += 1;
-        }
+        let target = dest_root.join(&safe_name);
         if target.parent() != Some(dest_root.as_path()) {
             return Err(ApiError {
                 message: format!("недопустимое имя вложения: {filename}"),
             });
         }
-        std::fs::write(&target, bytes).map_err(|error| ApiError {
-            message: format!("не удалось сохранить {filename}: {error}"),
-        })?;
+        let target = save_new_attachment(target, bytes).await?;
         saved.push(
             target
                 .file_name()
@@ -8463,6 +8486,31 @@ mod attachment_name_tests {
     #[test]
     fn trims_trailing_dots_and_spaces() {
         assert_eq!(safe_attachment_name("evil.. "), "evil");
+    }
+
+    #[tokio::test]
+    async fn concurrent_attachment_saves_preserve_the_existing_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "truemail-attachment-collision-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let original = directory.join("report.txt");
+        std::fs::write(&original, b"existing").unwrap();
+        let (first, second) = tokio::join!(
+            save_new_attachment(original.clone(), b"first".to_vec()),
+            save_new_attachment(original.clone(), b"second".to_vec()),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&original).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        for file in [original, first, second] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(directory).unwrap();
     }
 }
 

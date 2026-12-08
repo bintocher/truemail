@@ -28,3 +28,16 @@ test('редактор Exchange отправляет описание тольк
   assert.equal(cleared.update_description, true);
   assert.equal(cleared.description, null);
 });
+
+test('исключения одинаковых серий остаются в своих календарях', () => {
+  const ui = createUiWindow();
+  const master = {uid: 'shared-series', dtstart: '20261207T120000Z', rrule: 'FREQ=DAILY;COUNT=2'};
+  const exception = {uid: 'shared-series', recurrence_id: '20261208T120000Z', dtstart: '20261208T130000Z'};
+  ui.context.testEvents = [
+    {...master, id: 1, calendar_id: 7}, {...exception, id: 11, calendar_id: 7},
+    {...master, id: 2, calendar_id: 8}, {...exception, id: 12, calendar_id: 8},
+  ];
+  const events = JSON.parse(ui.evaluate(`JSON.stringify(expandCalendarEvents(testEvents,
+    new Date('2026-12-08T00:00:00Z'), new Date('2026-12-09T00:00:00Z')))`));
+  assert.deepEqual(events.map(event => [event.calendar_id, event.id]), [[7, 11], [8, 12]]);
+});

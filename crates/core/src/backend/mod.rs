@@ -121,10 +121,8 @@ pub async fn gmail_latest_ids(access_token: &str, limit: u32) -> Result<Vec<Stri
 /// без проверок это SSRF: письмо может дёрнуть внутренний эндпоинт или
 /// любую машину в приватной сети получателя.
 pub async fn unsubscribe_one_click(url: &str) -> Result<u16> {
-    let parsed = url::Url::parse(url).map_err(|error| crate::Error::Backend {
-        backend: "unsubscribe".into(),
-        message: format!("некорректный URL отписки: {error}"),
-    })?;
+    let parsed = url::Url::parse(url)
+        .map_err(|_| reject_unsubscribe_target("некорректный адрес отписки"))?;
     let checked = ensure_unsubscribe_target_is_public(&parsed).await?;
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -156,6 +154,10 @@ pub async fn unsubscribe_one_click(url: &str) -> Result<u16> {
     Ok(response.status().as_u16())
 }
 
+fn reject_unsubscribe_target(message: impl Into<String>) -> crate::Error {
+    crate::Error::classified_backend("unsubscribe", crate::ErrorKind::Forbidden, message)
+}
+
 /// Схема должна быть веб-ссылкой, а хост - не указывать на loopback,
 /// link-local или приватную сеть. Хост в URL может быть как literal IP, так
 /// и DNS-именем, поэтому имя резолвится и проверяются уже полученные
@@ -167,15 +169,13 @@ async fn ensure_unsubscribe_target_is_public(
     url: &url::Url,
 ) -> Result<Option<std::net::SocketAddr>> {
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(crate::Error::Backend {
-            backend: "unsubscribe".into(),
-            message: format!("схема \"{}\" недопустима для отписки", url.scheme()),
-        });
+        return Err(reject_unsubscribe_target(
+            "схема ссылки недопустима для отписки",
+        ));
     }
-    let host = url.host_str().ok_or_else(|| crate::Error::Backend {
-        backend: "unsubscribe".into(),
-        message: "URL отписки без хоста".into(),
-    })?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| reject_unsubscribe_target("в адресе отписки нет имени сервера"))?;
     // Порт нужен и для lookup_host, и чтобы вернуть готовый SocketAddr для
     // привязки соединения.
     let port = url.port_or_known_default().unwrap_or(80);
@@ -193,10 +193,7 @@ async fn ensure_unsubscribe_target_is_public(
     }
     let resolved = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|error| crate::Error::Backend {
-            backend: "unsubscribe".into(),
-            message: format!("не удалось разрешить хост отписки: {error}"),
-        })?;
+        .map_err(|_| reject_unsubscribe_target("не удалось проверить адрес сервера отписки"))?;
     // Проверяем все адреса, но соединяться будем строго по первому: если
     // хоть один из них запрещён, запрос не уходит вовсе.
     let mut first = None;
@@ -207,19 +204,15 @@ async fn ensure_unsubscribe_target_is_public(
         }
     }
     first
-        .ok_or_else(|| crate::Error::Backend {
-            backend: "unsubscribe".into(),
-            message: "хост отписки не резолвится ни в один адрес".into(),
-        })
+        .ok_or_else(|| reject_unsubscribe_target("у сервера отписки нет проверенного адреса"))
         .map(Some)
 }
 
 fn reject_if_disallowed(ip: std::net::IpAddr) -> Result<()> {
     if is_disallowed_unsubscribe_ip(ip) {
-        return Err(crate::Error::Backend {
-            backend: "unsubscribe".into(),
-            message: format!("URL отписки указывает на недопустимый адрес {ip}"),
-        });
+        return Err(reject_unsubscribe_target(
+            "ссылка отписки указывает на недопустимый адрес",
+        ));
     }
     Ok(())
 }
@@ -1055,6 +1048,7 @@ mod unsubscribe_ssrf_tests {
         let url = url::Url::parse("file:///etc/passwd").unwrap();
         let error = ensure_unsubscribe_target_is_public(&url).await.unwrap_err();
         assert!(error.to_string().contains("схема"));
+        assert_eq!(error.kind(), crate::ErrorKind::Forbidden);
     }
 
     /// Хост-адрес в самом URL проверяется до всякого обращения к сети: и
