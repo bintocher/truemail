@@ -17,6 +17,9 @@ const draft = {
   date: '2026-09-20T08:00:00Z', flags: {seen: false, draft: true}, labels: [],
 };
 const openFolder = (ui, id) => ui.query(`.folder-row[data-folder-id="${id}"]`).onclick();
+const completeRefresh = (ui, folderId) => ui.emitTauriEvent('truemail-mail-refresh-finished', {
+  account_id: 1, folder_id: folderId, warnings: [],
+});
 
 async function openMail() {
   const savedFolders = [folder(11, 1, 'Drafts', 'drafts'), folder(12, 1, 'Project', null, 11),
@@ -94,13 +97,15 @@ test('подтверждение очереди приходит сразу, р�
   const contacts = ui.callsOf('list_contacts').length;
   const calendars = ui.callsOf('list_calendar_data').length;
   const otherFolders = ui.callsOf('list_folders').filter(call => call.args[0].accountId === 2).length;
-  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 11, warnings: []});
+  const ownFolders = ui.callsOf('list_folders').filter(call => call.args[0].accountId === 1).length;
+  await Promise.all([completeRefresh(ui, 11), completeRefresh(ui, 11)]);
+  assert.equal(ui.callsOf('list_folders').filter(call => call.args[0].accountId === 1).length, ownFolders + 1);
   assert.equal(ui.query('[data-folder-id="11"] .count').textContent, '1');
   assert.equal(button.getAttribute('aria-busy'), 'true');
   assert.equal(ui.callsOf('list_contacts').length, contacts);
   assert.equal(ui.callsOf('list_calendar_data').length, calendars);
   assert.equal(ui.callsOf('list_folders').filter(call => call.args[0].accountId === 2).length, otherFolders);
-  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 12, warnings: []});
+  await completeRefresh(ui, 12);
   assert.equal(button.disabled, false);
 });
 
@@ -142,7 +147,7 @@ test('непустая страница одного ящика сохраняе
   pages.set(15, [{...draft, id: 55, folder_id: 15}]);
   openFolder(ui, 13);
   await ui.evaluate('showMessage(messages.find(message=>message.id===33))');
-  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 11, warnings: []});
+  await completeRefresh(ui, 11);
   assert.equal(ui.byId('tSubject').textContent, reading.subject);
   assert.ok(ui.query('.msg[data-message-id="33"]'));
 });
@@ -181,7 +186,7 @@ test('перечень ящика убирает письма пропавшей
   ui.bridge.answer('refresh_mail_account', true);
   await button.onclick();
   savedFolders.splice(savedFolders.findIndex(folder => folder.id === 11), 1);
-  await ui.context.finishManualMailRefresh({account_id: 1, folder_id: 11, warnings: []});
+  await completeRefresh(ui, 11);
   assert.notEqual(ui.byId('tSubject').textContent, draft.subject);
   assert.equal(ui.evaluate('messages.some(message=>message.id===21)'), false);
   assert.equal(ui.evaluate('messages.some(message=>message.id===33)'), true);

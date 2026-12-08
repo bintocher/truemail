@@ -290,9 +290,21 @@ function createUiWindow(options = {}) {
     (documentStub.listeners[`window:${type}`] || []).forEach(handler => handler(new FakeEvent(type, event)));
   };
   context.window.tm = bridge;
+  const tauriListeners = new Map();
+  async function emitTauriEvent(event, payload) {
+    await Promise.all([...(tauriListeners.get(event) || [])].map(handler => handler({event, payload})));
+  }
   context.window.__TAURI__ = {
     core: {invoke: async (command, args) => bridge[command](args)},
-    event: {listen: async () => () => {}, emit: async () => {}},
+    event: {
+      listen: async (name, handler) => {
+        if (!tauriListeners.has(name)) tauriListeners.set(name, new Set());
+        const listeners = tauriListeners.get(name);
+        listeners.add(handler);
+        return () => listeners.delete(handler);
+      },
+      emit: emitTauriEvent,
+    },
     dialog: {open: async () => null, save: async () => null, message: async () => {}, ask: async () => true, confirm: async () => true},
     opener: {openUrl: async () => {}},
     window: {getCurrentWindow: () => ({listen: async () => () => {}, isMaximized: async () => false})},
@@ -316,6 +328,7 @@ function createUiWindow(options = {}) {
     document: documentStub,
     clock,
     bridge,
+    emitTauriEvent,
     calls,
     toasts,
     storage,

@@ -369,7 +369,7 @@ function errorToastItem(error,context={}){
   return {level:'error',kind:presented.kind,accountId,accounts:presented.accounts,baseText:presented.baseText,
     text:presented.text,details:presented.details,action:presented.action,actionLabel:presented.actionLabel,
     retryAt:presented.retryAt,hasAction:true,callback:errorAction(presented,context),groupByKind:accountId!=null&&!context.key,
-    key:storageBusy?null:context.key,syncScope:context.syncScope,
+    key:storageBusy?null:context.key,syncScope:storageBusy?undefined:context.syncScope,
     transient:storageBusy||mailQueueBusy||Boolean(context.syncScope||context.key),
     countRepeats:storageBusy||mailQueueBusy||context.key?false:undefined,
     locale:presented.locale,translations};

@@ -553,6 +553,10 @@ test('одно предупреждение о занятых соединени
   const show=app.sandbox.window.showApiError;
   show({kind:'storage_busy',account_id:1});
   show({kind:'storage_busy',account_id:2});
+  const sync=app.sandbox.window.handleSyncState;
+  sync({account_id:1,scope:'mail',status:'ready',warnings:[{kind:'storage_busy'}]});
+  sync({account_id:1,scope:'auxiliary',status:'ready',warnings:[{kind:'storage_busy'}]});
+  app.sandbox.window.reportManualRefreshActivity('1:7',[{kind:'storage_busy',account_id:1}]);
   assert.equal(entries(app).length,1);
   assert.equal(entries(app)[0].querySelector('.activity-count'),null);
   await app.advanceTimers(5000);

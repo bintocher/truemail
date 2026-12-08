@@ -205,25 +205,28 @@ function updateFolderRefreshButton(){
 window.finishManualMailRefresh=async function({account_id,folder_id,warnings,error,finished_at}){
   const key=mailRefreshKey(account_id,folder_id);
   const pending=pendingManualMailRefresh.get(key);
-  if(!pending)return;
+  if(!pending||pending.finishing)return;
+  pending.finishing=true;
   const failures=(warnings||[]).map(warning=>({...warning,account_id}));
   if(error)failures.push({...error,message:error?.message||String(error),account_id});
-  window.reportManualRefreshActivity(key,failures,()=>startManualMailRefresh([account_id],folder_id),finished_at,error?.kind);
-  try{await window.reloadCoreData([account_id]);}
+  try{
+    window.reportManualRefreshActivity(key,failures,()=>startManualMailRefresh([account_id],folder_id),finished_at,error?.kind);
+    await window.reloadCoreData([account_id]);
+  }
   catch(error){showToast(error);}
   finally{if(pendingManualMailRefresh.get(key)===pending)pendingManualMailRefresh.delete(key);updateFolderRefreshButton();}
 };
 async function startManualMailRefresh(accountIds,folderId){
   if(!accountIds.length||accountIds.some(id=>pendingManualMailRefresh.has(mailRefreshKey(id,folderId))))return;
-  const pending={};
-  accountIds.forEach(id=>pendingManualMailRefresh.set(mailRefreshKey(id,folderId),pending));
+  accountIds.forEach(id=>pendingManualMailRefresh.set(mailRefreshKey(id,folderId),{finishing:false}));
   updateFolderRefreshButton();
   await Promise.all(accountIds.map(async accountId=>{
+    const key=mailRefreshKey(accountId,folderId),pending=pendingManualMailRefresh.get(key);
     try{
       const received=await window.tm.refreshMailAccount(accountId,folderId);
-      if(Array.isArray(received)&&pendingManualMailRefresh.get(mailRefreshKey(accountId,folderId))===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,warnings:received});
+      if(Array.isArray(received)&&pendingManualMailRefresh.get(key)===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,warnings:received});
     }catch(error){
-      if(pendingManualMailRefresh.get(mailRefreshKey(accountId,folderId))===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,error});
+      if(pendingManualMailRefresh.get(key)===pending)await window.finishManualMailRefresh({account_id:accountId,folder_id:folderId,error});
     }
   }));
 }
