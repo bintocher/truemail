@@ -763,6 +763,21 @@ test('S-006: a reply from the list menu takes the address, the subject and the q
   assert.equal(other.byId('compSubj').value, 'Моё письмо', 'the late answer put another letter over the new one');
 });
 
+test('ответ и пересылка вставляют в редактор только очищенную цитату', async () => {
+  for (const action of ['reply', 'forward']) {
+    const ui = await openMail({getMessage: id => ({...fullOf(id),
+      body_html: '<p><strong>Цитата</strong><img src="https://tracker.example.test/p.png" onerror="x()"></p>'})});
+    ui.evaluate("currentFolderId=2;applyListOptions(true,'Входящие')");
+    await openLetter(ui, 11);
+    openListMenu(ui, 12);
+    ui.query(`#ctxmenu [data-context-action="${action}"]`).dispatch('click');
+    await settle();
+    const quote = ui.byId('compEdit').innerHTML;
+    assert.match(quote, /<strong>Цитата<\/strong>/);
+    assert.doesNotMatch(quote, /tracker\.example\.test|onerror/);
+  }
+});
+
 test('S-006: the sender commands of the list menu take the letter under the cursor', async () => {
   const ui = await openMail();
   ui.evaluate("currentFolderId=2;applyListOptions(true,'Входящие')");

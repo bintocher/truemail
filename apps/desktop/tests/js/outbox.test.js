@@ -191,6 +191,23 @@ test('S-040, S-041, S-042: отменённое письмо открывает�
   assert.deepEqual(ui.callsOf('deleteSend').at(-1).args, [3, 9], 'из очереди убрано не то письмо');
 });
 
+test('черновик, открытый во время чтения отменённого письма, сохраняет вложение', async () => {
+  let release;
+  const ui = openWindow({answers: {
+    openCancelledSend: () => new Promise(resolve => { release = resolve; }),
+  }});
+  const restore = ui.evaluate('window.restoreCancelledSend(3, 9)');
+  await ui.clock.drain();
+  assert.equal(ui.callsOf('openCancelledSend').length, 1);
+  ui.byId('compSubj').value = 'Новое письмо';
+  ui.evaluate('composerAttachments.push({filename:"new.txt",size:3})');
+  release(cancelledMessage());
+  await restore;
+  assert.equal(ui.byId('compSubj').value, 'Новое письмо');
+  assert.equal(ui.evaluate('composerAttachments[0].filename'), 'new.txt');
+  assert.equal(ui.callsOf('deleteSend').length, 0);
+});
+
 test('S-012: пустое поле длительности окна отмены не выключает отмену молча', async () => {
   // Проверяется настоящий путь поля: значение приводилось к числу до проверки,
   // пустая строка становилась нулём, проходила как допустимая и молча выключала
