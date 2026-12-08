@@ -1341,15 +1341,19 @@ function showDraftComposer(hint){
    reset and the last field, so no other letter can get in between. */
 function applyDraftToComposer(request,textMissing=false){
   resetComposer();
+  loadComposerDraft(request,textMissing);
+}
+function loadComposerDraft(request,textMissing=request.text_missing){
   const fromSel=document.querySelector('.from-sel');
   if(Array.from(fromSel?.options||[]).some(option=>option.value===String(request.account_id))){fromSel.value=String(request.account_id);window.rememberComposerFrom?.();}
   setRecipients('compTo',request.to);setRecipients('compCc',request.cc);setRecipients('compBcc',request.bcc);
   setRecipientFieldVisible('compCc',recipientModel.compCc.length>0);setRecipientFieldVisible('compBcc',recipientModel.compBcc.length>0);
   document.getElementById('compSubj').value=request.subject||'';
-  compEditEl.innerHTML=editorSafeHtml(request.body_html);
-  window.restoreComposerSignature(false,request.signature_kind);
+  compEditEl.innerHTML=editorSafeHtml(request.body_html||'');
+  window.restoreComposerSignature(request.signature_unedited,request.signature_kind);
   composerTextMissing=textMissing===true;
-  composerAttachments=request.attachments.map(attachmentForComposer);
+  composerAttachments=Array.isArray(request.attachments)?request.attachments.map(attachmentForComposer):[];
+  compAtt.innerHTML='';
   composerAttachments.forEach(renderComposerAttachment);
 }
 /* The letter has to be finished by the user: it goes to the editor, unless the
@@ -1693,7 +1697,13 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
             if(composerVisible)showView('mailView');
           }
         },700);
-      }else await saveLetterOfEditor(generation);
+      }else{
+        if(generation===composerGeneration){
+          composerDeliveryReview='scheduled';
+          showSubmittedEditorNotice();
+        }
+        await saveLetterOfEditor(generation);
+      }
     }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation);if(!composerDeliveryReview){status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}}
   }finally{finishComposerHandoff(generation);}
 });

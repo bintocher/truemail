@@ -1503,6 +1503,12 @@ test('подтверждение отложенной отправки сраз�
   const saved=ui.callsOf('setSetting').filter(call=>call.args[0]==='composer_draft').at(-1);
   assert.equal(JSON.parse(saved.args[1]).subject,'Правки отложенного');
   assert.notEqual(JSON.parse(saved.args[1]).request_key,ui.callsOf('scheduleMessage')[0].args[3]);
+  assert.equal(JSON.parse(saved.args[1]).scheduled_prior_version, true);
+  assert.match(ui.byId('composeStatus').textContent, /Прежняя версия уже запланирована/);
+  await ui.byId('compSendLater').onclick();
+  await ui.byId('compSend').onclick();
+  assert.equal(ui.callsOf('scheduleMessage').length, 1);
+  assert.equal(ui.callsOf('sendMessage').length, 0);
 });
 
 test('edits made while the scheduling confirmation is visible remain in the editor', async () => {
