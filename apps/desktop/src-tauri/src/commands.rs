@@ -6749,6 +6749,8 @@ type CancelSignal = Arc<std::sync::Mutex<CancelSlot>>;
 pub type OAuthWaitRegistry = std::sync::Mutex<HashMap<String, CancelSignal>>;
 
 const OAUTH_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const OAUTH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const OAUTH_REQUEST_LIMIT: usize = 16 * 1024;
 const OAUTH_CANCEL_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -6860,37 +6862,75 @@ async fn user_cancelled(cancel: tokio::sync::oneshot::Receiver<()>) {
     }
 }
 
+struct OAuthCallbackTarget<'a> {
+    state: &'a str,
+    path: &'a str,
+    provider: &'a str,
+}
+
+async fn read_oauth_target(
+    stream: &mut tokio::net::TcpStream,
+    expected_path: &str,
+) -> Option<url::Url> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 1024];
+    loop {
+        let remaining = (OAUTH_REQUEST_LIMIT - request.len()).min(buffer.len());
+        if remaining == 0 {
+            return None;
+        }
+        let received = stream.read(&mut buffer[..remaining]).await.ok()?;
+        if received == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buffer[..received]);
+        if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let mut parts = std::str::from_utf8(&request)
+        .ok()?
+        .lines()
+        .next()?
+        .split_ascii_whitespace();
+    let (Some("GET"), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    if path != expected_path || target.contains('#') {
+        return None;
+    }
+    url::Url::parse(&format!("http://127.0.0.1{target}")).ok()
+}
+
 async fn receive_oauth_callback(
     listener: tokio::net::TcpListener,
-    expected_state: &str,
-    provider: &str,
+    target: &OAuthCallbackTarget<'_>,
     cancel: OAuthCancel,
 ) -> CmdResult<OAuthCallback> {
+    let provider = target.provider;
     let OAuthCancel { signal, receiver } = cancel;
     let accept = tokio::time::timeout(OAUTH_WAIT_TIMEOUT, async {
         loop {
             let (mut stream, _) = listener.accept().await.map_err(|error| ApiError {
                 message: format!("не удалось принять OAuth callback: {error}"),
             })?;
-            let mut request = vec![0_u8; 16 * 1024];
-            let size = stream.read(&mut request).await.map_err(|error| ApiError {
-                message: format!("не удалось прочитать OAuth callback: {error}"),
-            })?;
-            let request = String::from_utf8_lossy(&request[..size]);
-            let target = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let parsed = url::Url::parse(&format!("http://127.0.0.1{target}"));
+            let parsed = tokio::time::timeout(
+                OAUTH_READ_TIMEOUT,
+                read_oauth_target(&mut stream, target.path),
+            )
+            .await
+            .ok()
+            .flatten();
             let params = parsed
-                .ok()
                 .map(|url| url.query_pairs().into_owned().collect::<HashMap<_, _>>())
                 .unwrap_or_default();
             let valid_state = params
                 .get("state")
-                .is_some_and(|state| state == expected_state);
-            let code = params.get("code").cloned();
+                .is_some_and(|state| state == target.state);
+            let code = params.get("code").filter(|code| !code.is_empty()).cloned();
             let error = params.get("error").cloned();
             let success = valid_state && code.is_some();
             let (status, title, body) = if success {
@@ -6952,16 +6992,15 @@ async fn wait_for_oauth_code(
     email: &str,
     attempt_id: i64,
     listener: tokio::net::TcpListener,
-    expected_state: &str,
-    provider: &str,
+    target: OAuthCallbackTarget<'_>,
 ) -> CmdResult<Option<Zeroizing<String>>> {
     let (_wait, cancel) = OAuthWait::register(registry, email);
     emit_connect_stage(app, email, "waiting_code", attempt_id);
-    match receive_oauth_callback(listener, expected_state, provider, cancel).await? {
+    match receive_oauth_callback(listener, &target, cancel).await? {
         OAuthCallback::Code(code) => Ok(Some(Zeroizing::new(code))),
         OAuthCallback::Cancelled => {
             tracing::info!(
-                provider,
+                provider = target.provider,
                 email = %truemail_core::logging::mask_email(email),
                 "OAuth wait cancelled by user"
             );
@@ -7354,8 +7393,11 @@ pub async fn begin_account_connection(
                     &email,
                     attempt_id,
                     listener,
-                    &oauth_state,
-                    "Яндекс",
+                    OAuthCallbackTarget {
+                        state: &oauth_state,
+                        path: redirect.path(),
+                        provider: "Яндекс",
+                    },
                 )
                 .await?
                 else {
@@ -7406,7 +7448,8 @@ pub async fn begin_account_connection(
                         message: format!("не удалось определить OAuth callback: {error}"),
                     })?
                     .port();
-                let redirect_uri = format!("http://127.0.0.1:{port}/oauth/google/callback");
+                let callback_path = "/oauth/google/callback";
+                let redirect_uri = format!("http://127.0.0.1:{port}{callback_path}");
                 let url = truemail_core::account::google_authorize_url(
                     &client_id,
                     &email,
@@ -7422,8 +7465,11 @@ pub async fn begin_account_connection(
                     &email,
                     attempt_id,
                     listener,
-                    &oauth_state,
-                    "Google",
+                    OAuthCallbackTarget {
+                        state: &oauth_state,
+                        path: callback_path,
+                        provider: "Google",
+                    },
                 )
                 .await?
                 else {
@@ -7475,7 +7521,8 @@ pub async fn begin_account_connection(
                         message: format!("не удалось определить OAuth callback: {error}"),
                     })?
                     .port();
-                let redirect_uri = format!("http://127.0.0.1:{port}/oauth/microsoft/callback");
+                let callback_path = "/oauth/microsoft/callback";
+                let redirect_uri = format!("http://127.0.0.1:{port}{callback_path}");
                 let url = truemail_core::account::microsoft_authorize_url(
                     &client_id,
                     &tenant,
@@ -7492,8 +7539,11 @@ pub async fn begin_account_connection(
                     &email,
                     attempt_id,
                     listener,
-                    &oauth_state,
-                    "Microsoft",
+                    OAuthCallbackTarget {
+                        state: &oauth_state,
+                        path: callback_path,
+                        provider: "Microsoft",
+                    },
                 )
                 .await?
                 else {
@@ -7673,7 +7723,7 @@ pub async fn complete_password_imap(
                         host: smtp_host.trim().to_owned(),
                         port: smtp_port,
                         security: parse_security(&smtp_security)?,
-                        tls_insecure: false,
+                        tls_insecure: tls_insecure.unwrap_or(false),
                     })
                 })
                 .transpose()?,
@@ -8731,7 +8781,12 @@ mod connect_progress_tests {
                 let guard =
                     expect_ok(ConnectAttemptGuard::acquire(&connecting, "user@example.com").await);
                 let (_wait, cancel) = OAuthWait::register(&waits, "user@example.com");
-                let outcome = receive_oauth_callback(listener, "state", "Test", cancel).await;
+                let target = OAuthCallbackTarget {
+                    state: "state",
+                    path: "/oauth/callback",
+                    provider: "Test",
+                };
+                let outcome = receive_oauth_callback(listener, &target, cancel).await;
                 drop(guard);
                 outcome
             }
@@ -8818,5 +8873,50 @@ mod connect_progress_tests {
         assert!(!signal_cancel(&wait.signal));
         drop(wait);
         drop(cancel);
+    }
+
+    #[tokio::test]
+    async fn oauth_wait_reads_fragmented_requests_and_requires_the_registered_route() {
+        let waits = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (_wait, cancel) = OAuthWait::register(&waits, "owner@example.test");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let target = OAuthCallbackTarget {
+                state: "state",
+                path: "/oauth/callback",
+                provider: "Test",
+            };
+            receive_oauth_callback(listener, &target, cancel).await
+        });
+        for request in [
+            "GET /other?state=state&code=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /oauth/callback?state=state&code=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ] {
+            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+            connection.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            connection.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 400"));
+        }
+
+        let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        connection.write_all(b"GET /oauth/call").await.unwrap();
+        let mut byte = [0];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                connection.read(&mut byte)
+            )
+            .await
+            .is_err()
+        );
+        connection
+            .write_all(b"back?state=state&code=correct HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            matches!(expect_ok(server.await.unwrap()), OAuthCallback::Code(code) if code == "correct")
+        );
     }
 }

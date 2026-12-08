@@ -3393,6 +3393,20 @@ async fn a_mailbox_decides_whether_its_certificate_is_checked() {
             .tls_insecure,
         "снятое решение осталось в настройках сервера"
     );
+
+    let mut wizard = corporate("me@corp.test", "corp-mine");
+    wizard.imap.as_mut().unwrap().tls_insecure = true;
+    db.save_account(&wizard).await.unwrap();
+    let loaded = db.list_accounts().await.unwrap();
+    let mine = loaded.iter().find(|row| row.email == wizard.email).unwrap();
+    assert!(mine.imap.as_ref().unwrap().tls_insecure);
+    assert!(mine.smtp.as_ref().unwrap().tls_insecure);
+    let colleague = loaded
+        .iter()
+        .find(|row| row.email == "colleague@corp.test")
+        .unwrap();
+    assert!(!colleague.tls_insecure);
+    db.close().await;
 }
 #[tokio::test]
 async fn uses_the_vendored_sqlcipher_versions() {

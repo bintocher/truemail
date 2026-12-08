@@ -854,12 +854,17 @@ impl Db {
                 Security::None => "none",
             })
         };
+        let tls_insecure = input
+            .imap
+            .iter()
+            .chain(input.smtp.iter())
+            .any(|server| server.tls_insecure);
         sqlx::query(
             "INSERT INTO accounts(
                 uuid, email, display_name, provider, backend_kind, auth_kind,
                 imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security,
-                ews_url, jmap_url, caldav_url, carddav_url, username, secret_ref, color
-             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ews_url, jmap_url, caldav_url, carddav_url, username, secret_ref, color, tls_insecure
+             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(email) DO UPDATE SET
                 display_name = excluded.display_name,
                 provider = excluded.provider,
@@ -877,6 +882,7 @@ impl Db {
                 carddav_url = coalesce(excluded.carddav_url, accounts.carddav_url),
                 username = excluded.username,
                 secret_ref = excluded.secret_ref,
+                tls_insecure = excluded.tls_insecure,
                 enabled = 1,
                 updated_at = datetime('now')",
         )
@@ -900,6 +906,7 @@ impl Db {
         .bind(input.username.as_deref())
         .bind(&input.secret_ref)
         .bind(input.color.as_deref())
+        .bind(tls_insecure)
         .execute(&self.write_pool)
         .await?;
 
