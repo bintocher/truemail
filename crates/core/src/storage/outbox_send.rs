@@ -317,12 +317,8 @@ impl Db {
         request_key: &str,
     ) -> Result<Option<SendQueued>> {
         let row: Option<(i64, String, String, bool, bool)> = sqlx::query_as(
-            "SELECT k.operation_id, coalesce(k.cancel_until,''), coalesce(o.status,'pending'),
-                    k.draft_recorded, k.draft_cleanup_failed
-               FROM send_request_keys k
-               LEFT JOIN outbox_ops o ON o.id=k.operation_id AND o.account_id=k.account_id
-                    AND o.op_kind='send' AND o.request_key=k.request_key
-              WHERE k.request_key=? AND k.account_id=?",
+            "SELECT operation_id, coalesce(cancel_until,''), outcome, draft_recorded, draft_cleanup_failed
+               FROM send_request_keys WHERE request_key=? AND account_id=?",
         )
         .bind(request_key)
         .bind(account_id)
@@ -569,14 +565,26 @@ impl Db {
     /// добавить в них точные байты письма, и снимок, взятый до захвата, оставил
     /// бы их в хранилище навсегда (S-010).
     pub async fn complete_send_operation(&self, operation_id: i64) -> Result<()> {
-        let deleted: Option<(String,)> =
-            sqlx::query_as("DELETE FROM outbox_ops WHERE id=? RETURNING payload")
-                .bind(operation_id)
-                .fetch_optional(&self.write_pool)
-                .await?;
-        let Some((payload,)) = deleted else {
+        let mut tx = self.begin_write().await?;
+        let deleted: Option<(String, Option<String>, i64)> = sqlx::query_as(
+            "DELETE FROM outbox_ops WHERE id=? AND op_kind IN ('send','append_sent')
+             RETURNING payload, request_key, account_id",
+        )
+        .bind(operation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((payload, request_key, account_id)) = deleted else {
             return Ok(());
         };
+        if let Some(key) = request_key {
+            sqlx::query("UPDATE send_request_keys SET outcome='sent' WHERE request_key=? AND account_id=? AND operation_id=?")
+                .bind(key)
+                .bind(account_id)
+                .bind(operation_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         for reference in serde_json::from_str::<SendPayload>(&payload)
             .map(|payload| payload.blob_refs())
             .unwrap_or_default()
@@ -885,8 +893,11 @@ impl Db {
         let result = sqlx::query(
             "DELETE FROM send_request_keys
               WHERE request_key IN (
-                SELECT request_key FROM send_request_keys
-                 WHERE created_at < datetime('now', ?) LIMIT ?)",
+                SELECT k.request_key FROM send_request_keys k
+                 WHERE k.created_at < datetime('now', ?) AND NOT EXISTS (
+                     SELECT 1 FROM outbox_ops o WHERE o.id=k.operation_id AND o.account_id=k.account_id
+                       AND o.request_key=k.request_key AND o.op_kind IN ('send','append_sent')
+                 ) LIMIT ?)",
         )
         .bind(format!("-{} days", self.limit(LIMIT_REQUEST_KEY_DAYS)))
         .bind(self.limit(LIMIT_PURGE_BATCH))
@@ -977,7 +988,7 @@ pub(crate) async fn insert_send_operation(
         sqlx::query(
             "INSERT INTO send_request_keys(request_key, account_id, operation_id,
                                            outcome, cancel_until)
-             VALUES(?, ?, ?, 'queued', ?)",
+             VALUES(?, ?, ?, 'pending', ?)",
         )
         .bind(key)
         .bind(account_id)

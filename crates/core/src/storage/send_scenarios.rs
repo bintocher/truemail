@@ -799,6 +799,71 @@ async fn http_server_error_after_send_does_not_schedule_a_second_delivery() {
 }
 
 #[tokio::test]
+async fn external_send_reuses_its_key_before_and_after_delivery() {
+    let db = open_test_db("send-api-key").await;
+    let email = "me@example.test";
+    let account = seed_account(&db, email).await;
+    let token = "tm_send_idempotency_test";
+    sqlx::query("INSERT INTO api_clients(name, token_ref, token_hash, caps) VALUES('integration', 'test', ?, '[\"send\"]')")
+        .bind(crate::api::token_hash(token))
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let core = std::sync::Arc::new(crate::Core {
+        db: db.clone(),
+        search: std::sync::Arc::new(crate::search::Fts5Index::new(db.clone())),
+        crypto: std::sync::Arc::new(crate::crypto::StorageCrypto::from_key([7; 32])),
+        accounts: crate::account::AccountManager::new(db.clone()),
+    });
+    let server = crate::api::start_server(core, 0).await.unwrap();
+    let url = format!("http://127.0.0.1:{}/v1/tools/send", server.port);
+    let http = reqwest::Client::new();
+    let request = |key: &str| {
+        http.post(&url).bearer_auth(token).json(&serde_json::json!({
+            "account_id": account, "to": ["recipient@example.test"],
+            "subject": "Письмо с ключом запроса", "request_key": key,
+        }))
+    };
+    async fn result(request: reqwest::RequestBuilder) -> serde_json::Value {
+        request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    let (first, replay) = tokio::join!(result(request("letter-1")), result(request("letter-1")));
+    assert_eq!(first["operation_id"], replay["operation_id"]);
+    assert_ne!(first["duplicate"], replay["duplicate"]);
+    assert_eq!(replay["status"], "pending");
+    let backend = FakeBackend::new(&db, Answer::SavedOnServer);
+    assert_eq!(transmit(&db, account, email, &backend).await, 1);
+    let finished = result(request("letter-1")).await;
+    assert_eq!(finished["operation_id"], first["operation_id"]);
+    assert_eq!(finished["status"], "sent");
+    assert_eq!(finished["duplicate"], true);
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    assert_eq!(backend.sends(), 1);
+
+    let copy = result(request("letter-2")).await;
+    let backend_with_failed_copy = FakeBackend::failing_append(&db);
+    assert_eq!(
+        transmit(&db, account, email, &backend_with_failed_copy).await,
+        1
+    );
+    let replay = result(request("letter-2")).await;
+    assert_eq!(replay["operation_id"], copy["operation_id"]);
+    assert_eq!(replay["status"], "sent");
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    server.stop().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn server_rejections_spend_attempts_and_permanent_rejection_stops() {
     let db: TestDb = open_test_db("send-server-rejection").await;
     let email = "me@example.test";

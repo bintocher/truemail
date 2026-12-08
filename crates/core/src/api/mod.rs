@@ -254,11 +254,17 @@ pub async fn clear_audit(core: &Core) -> Result<u64> {
         .rows_affected())
 }
 
-async fn authenticate(core: &Core, token: &str) -> Result<ApiClient> {
+struct AuthenticatedClient {
+    profile: ApiClient,
+    token_fingerprint: String,
+}
+
+async fn authenticate(core: &Core, token: &str) -> Result<AuthenticatedClient> {
+    let token_fingerprint = token_hash(token);
     let row: Option<(i64, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, name, caps, created_at, last_used FROM api_clients WHERE token_hash=?",
     )
-    .bind(token_hash(token))
+    .bind(&token_fingerprint)
     .fetch_optional(&core.db.pool)
     .await?;
     let Some((id, name, caps, created_at, last_used)) = row else {
@@ -268,12 +274,15 @@ async fn authenticate(core: &Core, token: &str) -> Result<ApiClient> {
         .bind(id)
         .execute(&core.db.write_pool)
         .await?;
-    Ok(ApiClient {
-        id,
-        name,
-        caps: parse_caps(&caps)?,
-        created_at,
-        last_used,
+    Ok(AuthenticatedClient {
+        profile: ApiClient {
+            id,
+            name,
+            caps: parse_caps(&caps)?,
+            created_at,
+            last_used,
+        },
+        token_fingerprint,
     })
 }
 
@@ -289,6 +298,7 @@ async fn audit(core: &Core, client_id: Option<i64>, action: &str, detail: &Value
 #[derive(Debug, Deserialize)]
 struct ApiSendInput {
     account_id: i64,
+    request_key: Option<String>,
     #[serde(default)]
     to: Vec<String>,
     #[serde(default)]
@@ -304,7 +314,31 @@ struct ApiSendInput {
     attachments: Vec<OutgoingAttachment>,
 }
 
-async fn execute_tool(core: &Core, name: &str, arguments: Value) -> Result<Value> {
+fn send_request_key(client: &AuthenticatedClient, account_id: i64, key: &str) -> Result<String> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return Err(Error::AccountConfig(
+            "request_key должен содержать от 1 до 128 латинских букв, цифр или знаков ._-".into(),
+        ));
+    }
+    // Номер API-клиента SQLite может использовать заново после его удаления.
+    // Область ключа принадлежит конкретному токену и почтовому ящику.
+    Ok(format!(
+        "api:{}",
+        token_hash(&format!("{}:{account_id}:{key}", client.token_fingerprint))
+    ))
+}
+
+async fn execute_tool(
+    core: &Core,
+    client: &AuthenticatedClient,
+    name: &str,
+    arguments: Value,
+) -> Result<Value> {
     match name {
         "search" => {
             let query = arguments
@@ -351,6 +385,11 @@ async fn execute_tool(core: &Core, name: &str, arguments: Value) -> Result<Value
         }
         "send" => {
             let input: ApiSendInput = serde_json::from_value(arguments)?;
+            let request_key = input
+                .request_key
+                .as_deref()
+                .map(|key| send_request_key(client, input.account_id, key))
+                .transpose()?;
             // specs/undo-send.md, S-059: внешний клиент получает номер
             // созданной операции, а не обещание состоявшейся отправки: письмо
             // принято в очередь и уйдёт по её правилам.
@@ -370,10 +409,15 @@ async fn execute_tool(core: &Core, name: &str, arguments: Value) -> Result<Value
                         ..Default::default()
                     },
                     crate::model::SEND_ORIGIN_EXTERNAL,
-                    None,
+                    request_key,
                 )
                 .await?;
-            Ok(json!({"queued": true, "operation_id": queued.operation_id}))
+            Ok(json!({
+                "queued": true,
+                "operation_id": queued.operation_id,
+                "status": queued.status,
+                "duplicate": queued.duplicate,
+            }))
         }
         "label" => {
             let message_id = required_i64(&arguments, "message_id")?;
@@ -411,30 +455,30 @@ fn tool(name: &str) -> Option<McpTool> {
 
 async fn call_authorized(
     core: &Core,
-    client: &ApiClient,
+    client: &AuthenticatedClient,
     name: &str,
     arguments: Value,
 ) -> Result<Value> {
     let definition = tool(name)
         .ok_or_else(|| Error::AccountConfig(format!("неизвестный инструмент: {name}")))?;
-    if let Err(error) = client.require(definition.required_cap) {
+    if let Err(error) = client.profile.require(definition.required_cap) {
         audit(
             core,
-            Some(client.id),
+            Some(client.profile.id),
             &format!("tool:{name}:denied"),
             &json!({"error": error.to_string()}),
         )
         .await;
         return Err(error);
     }
-    let result = execute_tool(core, name, arguments).await;
+    let result = execute_tool(core, client, name, arguments).await;
     let (suffix, detail) = match &result {
         Ok(_) => ("ok", json!({"status": "ok"})),
         Err(error) => ("error", json!({"error": error.to_string()})),
     };
     audit(
         core,
-        Some(client.id),
+        Some(client.profile.id),
         &format!("tool:{name}:{suffix}"),
         &detail,
     )
@@ -521,11 +565,11 @@ async fn rest_tools(
     let client = client_from_headers(&state.core, &headers).await?;
     let tools = mcp_tools()
         .into_iter()
-        .filter(|tool| client.caps.contains(&tool.required_cap))
+        .filter(|tool| client.profile.caps.contains(&tool.required_cap))
         .collect::<Vec<_>>();
     audit(
         &state.core,
-        Some(client.id),
+        Some(client.profile.id),
         "tools:list:ok",
         &json!({"count": tools.len()}),
     )
@@ -563,7 +607,7 @@ async fn mcp(
         "tools/list" => {
             let tools = mcp_tools()
                 .into_iter()
-                .filter(|tool| client.caps.contains(&tool.required_cap))
+                .filter(|tool| client.profile.caps.contains(&tool.required_cap))
                 .map(|tool| json!({"name": tool.name, "description": tool.description, "inputSchema": tool_schema(tool.name)}))
                 .collect::<Vec<_>>();
             json!({"tools": tools})
@@ -603,7 +647,7 @@ fn tool_schema(name: &str) -> Value {
             json!({"type":"object","properties":{"folder_id":{"type":"integer"},"limit":{"type":"integer"}},"required":["folder_id"]})
         }
         "send" => {
-            json!({"type":"object","properties":{"account_id":{"type":"integer"},"to":{"type":"array","items":{"type":"string"}},"cc":{"type":"array","items":{"type":"string"}},"bcc":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"},"body_html":{"type":["string","null"]}},"required":["account_id","to"]})
+            json!({"type":"object","properties":{"account_id":{"type":"integer"},"to":{"type":"array","items":{"type":"string"}},"cc":{"type":"array","items":{"type":"string"}},"bcc":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"},"body_html":{"type":["string","null"]},"request_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$"}},"required":["account_id","to"]})
         }
         "label" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"},"label_id":{"type":"integer"},"on":{"type":"boolean"}},"required":["message_id","label_id"]})
@@ -616,7 +660,7 @@ fn tool_schema(name: &str) -> Value {
 async fn client_from_headers(
     core: &Core,
     headers: &HeaderMap,
-) -> std::result::Result<ApiClient, HttpError> {
+) -> std::result::Result<AuthenticatedClient, HttpError> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
