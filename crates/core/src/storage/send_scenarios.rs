@@ -499,6 +499,48 @@ async fn delayed_sent_copy_keeps_its_owner_past_the_normal_retry_time() {
 }
 
 #[tokio::test]
+async fn confirmation_write_can_be_retried_without_replacing_the_accepted_copy() {
+    let db = open_test_db("append-confirmation-retry").await;
+    let email = "sender@example.test";
+    let account = seed_account(&db, email).await;
+    db.queue_outgoing_send(account, letter(email), SEND_ORIGIN_AUTOMATIC, None, 0)
+        .await
+        .unwrap();
+    let operation = db.claim_send_operation(account).await.unwrap().unwrap();
+    sqlx::query("CREATE TRIGGER reject_copy BEFORE UPDATE OF op_kind ON outbox_ops BEGIN SELECT RAISE(ABORT, 'test write failure'); END")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    assert!(
+        db.convert_send_to_sent_append(operation.id, b"accepted MIME")
+            .await
+            .is_err()
+    );
+    assert_eq!(kind_of(&db, operation.id).await, "send");
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+
+    sqlx::query("DROP TRIGGER reject_copy")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    db.convert_send_to_sent_append(operation.id, b"accepted MIME")
+        .await
+        .unwrap();
+    db.convert_send_to_sent_append(operation.id, b"another MIME")
+        .await
+        .unwrap();
+    let payload: String = sqlx::query_scalar("SELECT payload FROM outbox_ops WHERE id=?")
+        .bind(operation.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let payload = db.read_send_payload(operation.id, &payload).await.unwrap();
+    assert_eq!(kind_of(&db, operation.id).await, "append_sent");
+    assert_eq!(db.sent_append_bytes(&payload).unwrap(), b"accepted MIME");
+    db.close().await;
+}
+
+#[tokio::test]
 async fn send_wakeup_waits_for_retry_and_fresh_mail_goes_first() {
     let db = open_test_db("outbox-retry-wakeup").await;
     let email = "sender@example.test";

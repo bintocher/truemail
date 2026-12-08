@@ -140,43 +140,39 @@ pub(crate) async fn transmit_with_backend(
             return 0;
         }
     };
-    // recipient-history.md S-009, S-015: обращения записываются в момент
-    // подтверждения сервером и до превращения операции в дозапись копии - её
-    // данные перечня адресатов уже не хранят.
-    record_send_history(db, operation.account_id, &payload).await;
-    if let Err(error) = db
-        .mark_out_of_office_reply_state(operation.id, "sent")
-        .await
-    {
-        warn_send(
-            account_email,
-            operation.id,
-            &error,
-            "состояние автоответа не записано",
-        );
-    }
     let raw = match outcome {
-        SendOutcome::SavedOnServer => None,
-        SendOutcome::NeedsSentAppend(raw) => Some(raw),
+        SendOutcome::SavedOnServer => {
+            if !complete_send(db, account_email, operation.id).await {
+                return 1;
+            }
+            None
+        }
+        SendOutcome::NeedsSentAppend(raw) => {
+            // Сначала сохраняем подтверждение доставки. Повторять здесь можно
+            // только запись результата и байтов копии.
+            if let Err(error) =
+                retry_confirmed_send_write(|| db.convert_send_to_sent_append(operation.id, &raw))
+                    .await
+            {
+                warn_send(
+                    account_email,
+                    operation.id,
+                    &error,
+                    "сервер принял письмо, но подтверждение доставки не записано",
+                );
+                return 1;
+            }
+            Some(raw)
+        }
     };
+    record_send_history(db, operation.account_id, &payload).await;
     let Some(raw) = raw else {
-        complete_send(db, account_email, operation.id).await;
         return 1;
     };
-    // S-052: операция становится дозаписью копии до попытки добавить копию.
-    // Аварийное завершение между подтверждением сервера и этим переводом
-    // оставило бы её отправкой, и повтор ушёл бы получателю второй раз.
-    if let Err(error) = db.convert_send_to_sent_append(operation.id, &raw).await {
-        warn_send(
-            account_email,
-            operation.id,
-            &error,
-            "письмо доставлено, но операция осталась отправкой: итог решит пользователь",
-        );
-        return 1;
-    }
     match backend.append_sent(account_email, token, &raw).await {
-        Ok(()) => complete_send(db, account_email, operation.id).await,
+        Ok(()) => {
+            complete_send(db, account_email, operation.id).await;
+        }
         Err(error) => {
             // S-052: письмо получателю уже доставлено, поэтому повторяется
             // только добавление копии.
@@ -220,18 +216,61 @@ async fn record_sent_append_failure(
     }
 }
 
-/// Закрыть успешную отправку. Отказ записи письма второй раз не отправляет:
-/// операция остаётся в состоянии передачи и на следующем запуске получает
-/// неопределённый итог (S-027).
-async fn complete_send(db: &Db, account_email: &str, operation_id: i64) {
-    if let Err(error) = db.complete_send_operation(operation_id).await {
+async fn retry_confirmed_send_write<F, Fut>(mut write: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut delays = [100, 400, 1000].into_iter();
+    loop {
+        match write().await {
+            Ok(()) => return Ok(()),
+            Err(error @ (crate::Error::Db(_) | crate::Error::Io(_))) => {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod confirmed_send_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_temporary_write_error_retries_the_confirmation_write() {
+        let writes = AtomicUsize::new(0);
+        retry_confirmed_send_write(|| async {
+            if writes.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(sqlx::Error::PoolTimedOut.into());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Если даже запись подтверждения остаётся недоступна, захваченную операцию
+/// сможет разобрать только следующий запуск или пользователь (S-027).
+async fn complete_send(db: &Db, account_email: &str, operation_id: i64) -> bool {
+    if let Err(error) =
+        retry_confirmed_send_write(|| db.complete_send_operation(operation_id)).await
+    {
         warn_send(
             account_email,
             operation_id,
             &error,
             "успешная отправка не закрыта",
         );
+        return false;
     }
+    true
 }
 
 /// Отсрочка после отказа, не дошедшего до передачи письма (S-028, S-048).

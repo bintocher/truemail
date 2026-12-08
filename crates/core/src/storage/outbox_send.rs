@@ -576,6 +576,8 @@ impl Db {
         let Some((payload, request_key, account_id)) = deleted else {
             return Ok(());
         };
+        record_confirmed_auto_reply(&mut tx, operation_id, account_id, request_key.as_deref())
+            .await?;
         if let Some(key) = request_key {
             sqlx::query("UPDATE send_request_keys SET outcome='sent' WHERE request_key=? AND account_id=? AND operation_id=?")
                 .bind(key)
@@ -661,32 +663,60 @@ impl Db {
     /// до попытки добавить копию: иначе аварийное завершение между ними
     /// оставило бы операцию отправкой и повтор ушёл бы получателю второй раз.
     pub async fn convert_send_to_sent_append(&self, operation_id: i64, raw: &[u8]) -> Result<()> {
-        let (payload,): (String,) = sqlx::query_as("SELECT payload FROM outbox_ops WHERE id=?")
-            .bind(operation_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let (kind, payload): (String, String) =
+            sqlx::query_as("SELECT op_kind,payload FROM outbox_ops WHERE id=?")
+                .bind(operation_id)
+                .fetch_one(&self.pool)
+                .await?;
+        if kind == "append_sent" {
+            return Ok(());
+        }
         let mut payload = self.read_send_payload(operation_id, &payload).await?;
         let raw_ref = self.blobs.put(raw)?;
         payload.raw_ref = Some(raw_ref.clone());
-        let serialized = serde_json::to_string(&payload)?;
-        let updated = sqlx::query(
-            "UPDATE outbox_ops
-                SET op_kind='append_sent', payload=?, status='processing', attempts=0,
-                    next_attempt_at=NULL, cancel_until=NULL,
-                    last_error=NULL
-              WHERE id=? AND op_kind='send' AND status='processing'",
-        )
-        .bind(&serialized)
-        .bind(operation_id)
-        .execute(&self.write_pool)
-        .await?;
-        if updated.rows_affected() != 1 {
-            let _ = self.blobs.remove(&raw_ref);
-            return Err(crate::Error::Other(
-                "Передача больше не владеет этой операцией".into(),
-            ));
+        let updated = async {
+            let mut tx = self.begin_write().await?;
+            let updated: Option<(i64, Option<String>)> = sqlx::query_as(
+                "UPDATE outbox_ops
+                    SET op_kind='append_sent', payload=?, status='processing', attempts=0,
+                        next_attempt_at=NULL, cancel_until=NULL, last_error=NULL
+                  WHERE id=? AND op_kind='send' AND status='processing'
+                  RETURNING account_id, request_key",
+            )
+            .bind(serde_json::to_string(&payload)?)
+            .bind(operation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((account_id, request_key)) = updated else {
+                return Err(crate::Error::Other(
+                    "Передача больше не владеет этой операцией".into(),
+                ));
+            };
+            record_confirmed_auto_reply(&mut tx, operation_id, account_id, request_key.as_deref())
+                .await?;
+            tx.commit().await?;
+            Ok(())
         }
-        Ok(())
+        .await;
+        let Err(error) = updated else { return Ok(()) };
+        // Если запись уже зафиксирована, файл является единственной копией
+        // переданных байтов. Стирать его можно только после проверки ссылки.
+        match sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE id=? AND op_kind='append_sent'
+                           AND json_extract(payload,'$.raw_ref')=?)",
+        )
+        .bind(operation_id)
+        .bind(&raw_ref)
+        .fetch_one(&self.pool)
+        .await
+        {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                let _ = self.blobs.remove(&raw_ref);
+            }
+            Err(_) => {}
+        }
+        Err(error)
     }
 
     /// Прочитать данные операции отправки. Данные старого формата - письмо
@@ -920,6 +950,22 @@ impl Db {
             .flat_map(|payload| payload.blob_refs())
             .collect())
     }
+}
+
+async fn record_confirmed_auto_reply(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    operation_id: i64,
+    account_id: i64,
+    request_key: Option<&str>,
+) -> Result<()> {
+    if request_key.is_some_and(|key| key.starts_with("oof:")) {
+        sqlx::query("UPDATE out_of_office_replies SET state='sent' WHERE operation_id=? AND account_id=? AND state='queued'")
+            .bind(operation_id)
+            .bind(account_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn release_unsent_draft(

@@ -311,24 +311,6 @@ impl Db {
         Ok(result.rows_affected() as i64)
     }
 
-    /// Отметить итог передачи автоответа: подтверждённая передача переводит
-    /// запись ответа в состояние отправленного, а окончательный отказ и отмена -
-    /// в состояние отказа. Окно молчания считает только отправленные и ещё
-    /// ожидающие записи, иначе адресат, до которого ответ так и не дошёл,
-    /// остался бы без ответа и в следующий раз (S-048, S-068).
-    pub async fn mark_out_of_office_reply_state(
-        &self,
-        operation_id: i64,
-        state: &str,
-    ) -> Result<()> {
-        sqlx::query("UPDATE out_of_office_replies SET state=? WHERE operation_id=?")
-            .bind(state)
-            .bind(operation_id)
-            .execute(&self.write_pool)
-            .await?;
-        Ok(())
-    }
-
     /// Пятая стадия разбора нового письма: локальный автоответ. Письмо, закрытое
     /// предшествующей стадией, до неё не доходит вовсе (S-030, S-031).
     pub async fn process_out_of_office_stage(&self) -> Result<usize> {
