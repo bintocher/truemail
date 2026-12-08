@@ -1520,9 +1520,18 @@ function showEditorAwaitingDeliveryReview(){
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
   return true;
 }
-function rememberSendAttempt(generation,key){
-  if(composerAttemptedRequestKey===key)composerRetryGeneration=generation;
+async function saveComposerSendAttempt(generation,key){
+  const previousAttempt=composerAttemptedRequestKey;
+  if(previousAttempt===key)composerRetryGeneration=generation;
   composerAttemptedRequestKey=key;
+  let canSubmit=false;
+  try{
+    await saveDraftNow();
+    canSubmit=ownsEditorVersion(generation,key);
+    return canSubmit;
+  }finally{
+    if(!canSubmit&&generation===composerGeneration)composerAttemptedRequestKey=previousAttempt;
+  }
 }
 document.getElementById('compCopySubmitted').onclick=()=>{
   draftBeingSent=null;
@@ -1557,9 +1566,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   handingOverGeneration=generation;
   status.textContent=L('Сохраняю в исходящие…','Saving to Outbox…');
   try{
-    rememberSendAttempt(generation,key);
-    await saveDraftNow();
-    if(!ownsEditorVersion(generation,key))return;
+    if(!await saveComposerSendAttempt(generation,key))return;
     queued=await window.tm.sendMessage(request,key,sentDraft);
   }
   catch(error){
@@ -1599,9 +1606,7 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
       // The draft of this letter is captured before the wait: another letter may take the editor.
       const sentDraft=draftBeingSent,request=composerRequest();
       const key=editorRequestKey();
-      rememberSendAttempt(generation,key);
-      await saveDraftNow();
-      if(!ownsEditorVersion(generation,key))return;
+      if(!await saveComposerSendAttempt(generation,key))return;
       const queued=await window.tm.scheduleMessage(request,date.toISOString(),sentDraft,key);
       const id=queued?.operation_id??queued;
       // Taken by the queue: its draft leaves the folder at once.

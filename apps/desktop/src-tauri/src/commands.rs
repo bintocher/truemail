@@ -6009,13 +6009,13 @@ pub async fn send_message<R: tauri::Runtime>(
 ) -> CmdResult<truemail_core::model::SendQueued> {
     if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(api_error(
-            "Программа завершает работу. Письмо осталось в редакторе.",
+            "Программа завершает работу. Письмо не поставлено в очередь.",
         ));
     }
     let _storage = state.outbox_work.read().await;
     if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(api_error(
-            "Программа завершает работу. Письмо осталось в редакторе.",
+            "Программа завершает работу. Письмо не поставлено в очередь.",
         ));
     }
     let core = core(&state).await?;
@@ -6528,13 +6528,13 @@ pub async fn schedule_message<R: tauri::Runtime>(
 ) -> CmdResult<truemail_core::model::SendQueued> {
     if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(api_error(
-            "Программа завершает работу. Письмо осталось в редакторе.",
+            "Программа завершает работу. Письмо не поставлено в очередь.",
         ));
     }
     let _storage = state.outbox_work.read().await;
     if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(api_error(
-            "Программа завершает работу. Письмо осталось в редакторе.",
+            "Программа завершает работу. Письмо не поставлено в очередь.",
         ));
     }
     let core = core(&state).await?;

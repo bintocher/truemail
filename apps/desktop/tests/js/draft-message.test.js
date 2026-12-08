@@ -691,6 +691,30 @@ test('a repeated send keeps its editor until the queue reports the outcome', asy
   assert.equal(submissions, 2);
 });
 
+test('a failed draft save does not count as a submission to the send queue', async () => {
+  let firstSave = true;
+  let acknowledge;
+  const ui = await openMail({
+    setSetting: key => {
+      if (key === 'composer_draft' && firstSave) {
+        firstSave = false;
+        throw new Error('Не удалось сохранить черновик');
+      }
+    },
+    sendMessage: () => new Promise(resolve => { acknowledge = resolve; }),
+  });
+  ui.evaluate("resetComposer();setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо'");
+  await ui.byId('compSend').onclick();
+  assert.equal(ui.callsOf('sendMessage').length, 0);
+  const sending = ui.byId('compSend').onclick();
+  await settle();
+  assert.equal(ui.callsOf('sendMessage').length, 1);
+  await ui.byId('composeBtn').onclick();
+  assert.equal(ui.byId('compSubj').value, '');
+  acknowledge({account_id: 1, operation_id: 502, cancel_until: null});
+  await sending;
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),

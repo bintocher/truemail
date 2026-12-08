@@ -277,6 +277,7 @@ fn main() {
 #[cfg(windows)]
 async fn remove_data_for_uninstall() -> truemail_core::Result<()> {
     let default = default_data_dir();
+    diagnostics::remove_installation_logs(&default.join("logs"))?;
     if let Some(path) = truemail_core::crypto::load_data_dir()? {
         truemail_core::storage::remove_installation_data(&path).await?;
     } else if default.try_exists()? {
@@ -284,7 +285,6 @@ async fn remove_data_for_uninstall() -> truemail_core::Result<()> {
     } else {
         truemail_core::crypto::remove_installation_keys()?;
     }
-    diagnostics::remove_installation_logs(&default.join("logs"))?;
     commands::cleanup_update_files();
     Ok(())
 }

@@ -265,11 +265,15 @@ pub(crate) fn remove_installation_logs(logs_dir: &Path) -> io::Result<()> {
             fs::remove_file(path)?;
         }
     }
-    match fs::remove_dir(logs_dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
-        Err(error) => Err(error),
+    if let Err(error) = fs::remove_dir(logs_dir)
+        && !matches!(
+            error.kind(),
+            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+        )
+    {
+        tracing::warn!(%error, "не удалось удалить пустой каталог журналов");
     }
+    Ok(())
 }
 
 /// Открывает файл по пути и сразу проверяет тип уже открытого дескриптора -
