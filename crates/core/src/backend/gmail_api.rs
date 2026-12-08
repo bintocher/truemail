@@ -851,10 +851,8 @@ async fn history_delta(
     access_token: &str,
     start_history_id: &str,
 ) -> Result<Option<(Vec<String>, String)>> {
-    let mut ids = HashSet::new();
-    let mut page_token = None;
-    let mut latest_history_id: String;
-    loop {
+    const HISTORY_PAGE_LIMIT: usize = 256;
+    collect_history_pages(HISTORY_PAGE_LIMIT, |page_token| async move {
         let mut history_url = url(&["history"])?;
         history_url
             .query_pairs_mut()
@@ -868,20 +866,51 @@ async fn history_delta(
         let Some(response) = get_allow_not_found(client, history_url, access_token).await? else {
             return Ok(None);
         };
-        let page: HistoryList = response.json().await.map_err(|error| Error::Backend {
-            backend: "gmail-history".into(),
-            message: error.to_string(),
-        })?;
+        response
+            .json()
+            .await
+            .map(Some)
+            .map_err(|error| Error::Backend {
+                backend: "gmail-history".into(),
+                message: error.to_string(),
+            })
+    })
+    .await
+}
+
+async fn collect_history_pages<F, Fut>(
+    limit: usize,
+    mut fetch: F,
+) -> Result<Option<(Vec<String>, String)>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<HistoryList>>>,
+{
+    let mut ids = HashSet::new();
+    let mut seen_tokens = HashSet::new();
+    let mut page_token = None;
+    for _ in 0..limit {
+        let Some(page) = fetch(page_token.take()).await? else {
+            return Ok(None);
+        };
         ids.extend(collect_history_ids(page.history));
-        latest_history_id = page.history_id;
-        page_token = page.next_page_token;
-        if page_token.is_none() {
-            break;
+        let Some(token) = page.next_page_token else {
+            let mut ids: Vec<_> = ids.into_iter().collect();
+            ids.sort();
+            return Ok(Some((ids, page.history_id)));
+        };
+        if token.is_empty() || !seen_tokens.insert(token.clone()) {
+            return Err(Error::Backend {
+                backend: "gmail-history".into(),
+                message: "Gmail повторил позицию страницы истории".into(),
+            });
         }
+        page_token = Some(token);
     }
-    let mut ids: Vec<_> = ids.into_iter().collect();
-    ids.sort();
-    Ok(Some((ids, latest_history_id)))
+    Err(Error::Backend {
+        backend: "gmail-history".into(),
+        message: "Gmail не завершил выдачу истории в пределах числа страниц".into(),
+    })
 }
 
 async fn fetch_messages(
@@ -1464,6 +1493,42 @@ mod tests {
         assert!(validate_profile_address("other@example.test", &profile).is_err());
         let missing: Profile = serde_json::from_str(r#"{"historyId":"11"}"#).unwrap();
         assert!(validate_profile_address("owner@example.test", &missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_or_unfinished_history_pages_do_not_return_a_new_cursor() {
+        use super::{HistoryList, collect_history_pages};
+
+        let mut calls = 0;
+        let repeated = collect_history_pages(5, |_| {
+            calls += 1;
+            std::future::ready(Ok(Some(HistoryList {
+                history: Vec::new(),
+                next_page_token: Some("repeated".into()),
+                history_id: "new".into(),
+            })))
+        })
+        .await;
+        assert!(repeated.is_err());
+        assert_eq!(calls, 2);
+
+        let page = |next| {
+            Some(HistoryList {
+                history: Vec::new(),
+                next_page_token: next,
+                history_id: "new".into(),
+            })
+        };
+        assert!(
+            collect_history_pages(1, |_| std::future::ready(Ok(page(Some("next".into())))))
+                .await
+                .is_err()
+        );
+        let complete = collect_history_pages(1, |_| std::future::ready(Ok(page(None))))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.1, "new");
     }
 
     /// Перенос из "Всей почты" во "Входящие" не должен просить Gmail снять и

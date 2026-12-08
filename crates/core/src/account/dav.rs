@@ -1130,10 +1130,12 @@ async fn sync_collection_resources(
             && cursor.sync_token.as_deref() == collection.sync_token.as_deref();
         let ctag_unchanged =
             collection.ctag.is_some() && collection.ctag.as_deref() == cursor.ctag.as_deref();
-        // Достаточно любого из двух признаков: сервер может отдавать только
-        // ctag или только sync-token, и требование обоих сразу означало бы
-        // полный обход коллекции при каждой синхронизации.
-        if token_unchanged || ctag_unchanged {
+        // Некоторые серверы возвращают только один признак. Если сервер
+        // вернул оба, изменение любого требует прочитать коллекцию.
+        if (token_unchanged || ctag_unchanged)
+            && (collection.sync_token.is_none() || token_unchanged)
+            && (collection.ctag.is_none() || ctag_unchanged)
+        {
             return Ok(CollectionSync {
                 sync_token: collection
                     .sync_token
@@ -2191,6 +2193,32 @@ mod tests {
         assert_eq!(outcome.changed.len(), 2, "изменившаяся коллекция читается");
         assert_eq!(stand.methods(), ["PROPFIND"]);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unchanged_ctag_does_not_hide_a_new_sync_token() {
+        let (stand, base, server) = start_dav_stand().await;
+        let collection = DiscoveredCollection {
+            url: base,
+            name: "Calendar".into(),
+            ctag: Some("unchanged".into()),
+            sync_token: Some("urn:sync:fresh".into()),
+            supports_sync_collection: true,
+        };
+        let cursor = CollectionCursor {
+            ctag: collection.ctag.clone(),
+            sync_token: Some("urn:sync:stale".into()),
+            ..Default::default()
+        };
+        let outcome =
+            sync_collection_resources(&Client::new(), &collection, Some(&cursor), &stand_auth())
+                .await
+                .unwrap();
+        assert_eq!(stand.methods(), ["REPORT", "REPORT"]);
+        assert_ne!(outcome.scope, SyncScope::Unchanged);
+        assert!(!outcome.changed.is_empty());
+        assert_eq!(outcome.sync_token.as_deref(), Some("urn:sync:fresh"));
         server.abort();
     }
 
