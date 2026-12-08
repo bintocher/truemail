@@ -69,16 +69,20 @@ impl SendFailure {
 }
 
 /// Отказ запроса к серверу поверх HTTP. Недоступная сеть, отказ соединения,
-/// непринятые учётные данные и явно отвергнутый сервером запрос случаются до
-/// того, как письмо оказалось у сервера. Истечение времени ожидания и
-/// нераспознанный отказ приходят уже после отправки запроса, поэтому письмо
-/// могло быть принято, и повторять его нельзя.
+/// непринятые учётные данные и явно отвергнутый сервером запрос означают,
+/// что письмо не принято. После отправки запроса ответ 5xx и разрыв без
+/// подтверждения оставляют итог неизвестным.
 pub fn request_failure(error: crate::Error) -> SendFailure {
     use crate::error::ErrorKind;
+    if error
+        .response_code()
+        .is_some_and(|code| (500..600).contains(&code))
+    {
+        return SendFailure::after_handoff(error);
+    }
     let before = matches!(
         error.kind(),
         ErrorKind::NetworkUnavailable
-            | ErrorKind::ServerUnavailable
             | ErrorKind::CertificateError
             | ErrorKind::InvalidCredentials
             | ErrorKind::NeedsReauth
@@ -1095,7 +1099,7 @@ mod unsubscribe_ssrf_tests {
         use crate::error::ErrorKind;
         let cases = [
             (ErrorKind::NetworkUnavailable, false),
-            (ErrorKind::ServerUnavailable, false),
+            (ErrorKind::ServerUnavailable, true),
             (ErrorKind::CertificateError, false),
             (ErrorKind::InvalidCredentials, false),
             (ErrorKind::NeedsReauth, false),
@@ -1122,5 +1126,12 @@ mod unsubscribe_ssrf_tests {
             );
             assert_eq!(failure.error.kind(), kind, "вид ошибки не должен теряться");
         }
+        let error = crate::Error::classified_backend_with_code(
+            "ews-http",
+            ErrorKind::InvalidCredentials,
+            "ошибка сервера при передаче письма",
+            Some(500),
+        );
+        assert!(request_failure(error).after_handoff);
     }
 }

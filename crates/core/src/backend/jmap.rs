@@ -1050,13 +1050,18 @@ impl JmapBackend {
         Ok(())
     }
 
-    async fn send_message(&self, password: &str, message: OutgoingMessage) -> Result<()> {
+    async fn send_message(
+        &self,
+        password: &str,
+        message: OutgoingMessage,
+    ) -> std::result::Result<(), super::SendFailure> {
         let session = self.session(password).await?;
         if !session.capabilities.contains_key(SUBMISSION) {
             return Err(backend_error(
                 "submission",
                 "сервер не объявил JMAP Submission capability",
-            ));
+            )
+            .into());
         }
         let account_id = self.mail_account(&session)?.to_owned();
         let submission_account_id = self.submission_account(&session)?.to_owned();
@@ -1135,11 +1140,9 @@ impl JmapBackend {
                     "onSuccessUpdateEmail": {"#send": Value::Object(success_patch)}
                 }, "submission"])],
             )
-            .await?;
-        ensure_set_succeeded(
-            method_args(&submission, "submission")?,
-            "EmailSubmission/set",
-        )
+            .await
+            .map_err(super::request_failure)?;
+        confirm_submission(&submission).map_err(super::SendFailure::after_handoff)
     }
 }
 
@@ -1365,12 +1368,7 @@ impl MailBackend for JmapBackend {
     }
 
     async fn send(&self, message: OutgoingMessage, credential: &str) -> super::SendResult {
-        // Отказ сборки письма и отказ соединения случаются до передачи, а
-        // нераспознанный отказ мог застать письмо уже принятым: точку отказа
-        // выбирает общее правило обращений поверх HTTP.
-        self.send_message(credential, message)
-            .await
-            .map_err(super::request_failure)?;
+        self.send_message(credential, message).await?;
         Ok(super::SendOutcome::SavedOnServer)
     }
 
@@ -1524,7 +1522,7 @@ async fn response_bytes(response: reqwest::Response, scope: &str) -> Result<Vec<
     Ok(body.to_vec())
 }
 
-fn method_args<'a>(response: &'a Value, tag: &str) -> Result<&'a Value> {
+fn method_response<'a>(response: &'a Value, tag: &str) -> Result<&'a Value> {
     let methods = response["methodResponses"]
         .as_array()
         .ok_or_else(|| backend_error("api", "нет methodResponses"))?;
@@ -1535,7 +1533,28 @@ fn method_args<'a>(response: &'a Value, tag: &str) -> Result<&'a Value> {
     if method[0].as_str() == Some("error") {
         return Err(backend_error("api", method[1].to_string()));
     }
-    Ok(&method[1])
+    Ok(method)
+}
+
+fn method_args<'a>(response: &'a Value, tag: &str) -> Result<&'a Value> {
+    Ok(&method_response(response, tag)?[1])
+}
+
+fn confirm_submission(response: &Value) -> Result<()> {
+    let method = method_response(response, "submission")?;
+    if method[0].as_str() != Some("EmailSubmission/set") {
+        return Err(backend_error("submission", "сервер вернул другой метод"));
+    }
+    let args = &method[1];
+    ensure_set_succeeded(args, "EmailSubmission/set")?;
+    let id = required_string(&args["created"]["send"], "id")?;
+    if id.is_empty() {
+        return Err(backend_error(
+            "submission",
+            "сервер вернул пустой идентификатор отправки",
+        ));
+    }
+    Ok(())
 }
 
 fn required_string(value: &Value, key: &str) -> Result<String> {
@@ -1697,6 +1716,48 @@ mod tests {
             "uploadUrl": format!("{base}/upload/{{accountId}}"),
             "state": "session-1"
         }))
+    }
+
+    #[tokio::test]
+    async fn incomplete_submission_response_does_not_confirm_delivery() {
+        async fn api_with_missing_submission(Json(request): Json<Value>) -> Json<Value> {
+            if request["methodCalls"][0][0] == "EmailSubmission/set" {
+                return Json(json!({"methodResponses": [[
+                    "EmailSubmission/set", {"accountId": "a1", "newState": "s2"}, "submission"
+                ]]}));
+            }
+            mock_api(Json(request)).await
+        }
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/.well-known/jmap", get(mock_session))
+            .route("/api", post(api_with_missing_submission))
+            .route("/upload/a1", post(mock_upload))
+            .with_state(base.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = JmapBackend {
+            session_url: format!("{base}/.well-known/jmap"),
+            username: "user@example.test".into(),
+        };
+        let message = OutgoingMessage {
+            from: "user@example.test".into(),
+            to: vec!["recipient@example.test".into()],
+            subject: "Проверка отправки".into(),
+            body_text: "Письмо с неполным ответом сервера".into(),
+            ..OutgoingMessage::default()
+        };
+        assert!(
+            backend
+                .send(message, "test-password")
+                .await
+                .unwrap_err()
+                .after_handoff
+        );
+        server.abort();
     }
 
     async fn mock_api(Json(request): Json<Value>) -> Json<Value> {

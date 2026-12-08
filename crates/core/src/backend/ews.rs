@@ -3541,11 +3541,30 @@ impl MailBackend for EwsBackend {
         let body = format!(
             r#"<m:CreateItem MessageDisposition="SendAndSaveCopy"><m:SavedItemFolderId><t:DistinguishedFolderId Id="sentitems"/></m:SavedItemFolderId><m:Items>{item}</m:Items></m:CreateItem>"#
         );
-        // Точку отказа выбирает сам запрос: до ответа сервера письма у него
-        // нет, а нераспознанный отказ мог застать письмо уже принятым.
-        self.soap(credential, "CreateItem", &body)
+        let response = self
+            .soap(credential, "CreateItem", &body)
             .await
-            .map_err(super::request_failure)?;
+            .map_err(|error| {
+                // Один и тот же код WinHTTP охватывает отказ соединения и
+                // обрыв после передачи запроса.
+                if error.kind() == ErrorKind::NetworkUnavailable {
+                    super::SendFailure::after_handoff(error)
+                } else {
+                    super::request_failure(error)
+                }
+            })?;
+        let confirmed = roxmltree::Document::parse(&response).is_ok_and(|document| {
+            document.descendants().any(|node| {
+                node.has_tag_name("CreateItemResponseMessage")
+                    && node_text(node, "ResponseCode") == Some("NoError")
+            })
+        });
+        if !confirmed {
+            return Err(super::SendFailure::after_handoff(backend_error(
+                "send",
+                "Exchange не подтвердил создание отправленного письма",
+            )));
+        }
         Ok(super::SendOutcome::SavedOnServer)
     }
 

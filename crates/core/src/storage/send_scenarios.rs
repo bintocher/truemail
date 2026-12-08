@@ -232,6 +232,7 @@ enum Answer {
     FailBeforeHandoff,
     /// Отказ после передачи: письмо ушло, ответа на него нет.
     FailAfterHandoff,
+    HttpResponse(u16),
     Reject(crate::ErrorKind),
     /// Сервер принял письмо и сам сохранил копию.
     SavedOnServer,
@@ -375,6 +376,9 @@ impl MailBackend for FakeBackend {
                     crate::ErrorKind::NetworkUnavailable,
                     "соединение оборвалось после передачи письма",
                 ),
+            )),
+            Answer::HttpResponse(status) => Err(crate::backend::request_failure(
+                crate::Error::from_http_status("fake-http", status, "ответ после запроса отправки"),
             )),
             Answer::Reject(kind) => Err(SendFailure::before_handoff(
                 crate::Error::classified_backend("fake", kind, "сервер отклонил письмо"),
@@ -769,6 +773,28 @@ async fn failure_before_the_handoff_retries_and_failure_after_it_stays_uncertain
             .is_none(),
         "неопределённый итог сам собой не повторяется"
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn http_server_error_after_send_does_not_schedule_a_second_delivery() {
+    let db = open_test_db("send-http-unknown").await;
+    let email = "me@example.test";
+    let account = seed_account(&db, email).await;
+    let queued = db
+        .queue_outgoing_send(account, letter(email), SEND_ORIGIN_ORDINARY, None, 0)
+        .await
+        .unwrap();
+    let backend = FakeBackend::new(&db, Answer::HttpResponse(503));
+
+    assert_eq!(transmit(&db, account, email, &backend).await, 0);
+    assert_eq!(
+        status_of(&db, queued.operation_id).await,
+        SEND_STATUS_UNCERTAIN
+    );
+    assert_eq!(db.recover_sending_operations().await.unwrap(), 0);
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    assert_eq!(backend.sends(), 1);
     db.close().await;
 }
 

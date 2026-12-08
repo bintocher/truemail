@@ -813,6 +813,17 @@ pub(crate) async fn send_gmail_raw(raw: &[u8], access_token: &str) -> Result<()>
             format!("HTTP {status}: {body}"),
         ));
     }
+    let message: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| Error::from_reqwest("gmail-send", error))?;
+    if message["id"].as_str().is_none_or(str::is_empty) {
+        return Err(Error::classified_backend(
+            "gmail-send",
+            crate::ErrorKind::Unknown,
+            "Gmail не подтвердил идентификатор отправленного письма",
+        ));
+    }
     Ok(())
 }
 
