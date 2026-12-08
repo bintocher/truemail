@@ -89,6 +89,60 @@ struct MessageBatch {
     complete: bool,
 }
 
+#[derive(Clone, Copy)]
+struct CalendarWindow {
+    start: i64,
+    end: i64,
+}
+
+struct CalendarPage {
+    ids: Vec<String>,
+    complete: bool,
+}
+
+struct CalendarFetch {
+    events: Vec<DavEvent>,
+    complete: bool,
+}
+
+const MAX_CALENDAR_VIEW_REQUESTS: usize = 128;
+
+async fn calendar_view_ids<F, Fut>(window: CalendarWindow, mut fetch: F) -> Result<CalendarPage>
+where
+    F: FnMut(CalendarWindow) -> Fut,
+    Fut: std::future::Future<Output = Result<CalendarPage>>,
+{
+    let mut pending = vec![window];
+    let mut ids = std::collections::BTreeSet::new();
+    let mut complete = true;
+    for _ in 0..MAX_CALENDAR_VIEW_REQUESTS {
+        let Some(window) = pending.pop() else { break };
+        let page = fetch(window).await?;
+        ids.extend(page.ids);
+        if !page.complete {
+            // CalendarView разворачивает серии, но не принимает смещение
+            // IndexedPageItemView. Разбиваем окно и объединяем вхождения по ID.
+            let middle = window.start + (window.end - window.start) / 2;
+            if middle == window.start {
+                complete = false;
+            } else {
+                pending.push(CalendarWindow {
+                    start: middle,
+                    end: window.end,
+                });
+                pending.push(CalendarWindow {
+                    start: window.start,
+                    end: middle,
+                });
+            }
+        }
+    }
+    Ok(CalendarPage {
+        ids: ids.into_iter().collect(),
+        complete: complete && pending.is_empty(),
+    })
+}
+
 impl MessageBatch {
     fn parse(xml: &str, folder_path: &str, requested_ids: &[String]) -> Result<Self> {
         let mut missing: HashSet<&str> = requested_ids.iter().map(String::as_str).collect();
@@ -1456,28 +1510,34 @@ impl EwsBackend {
         {
             Ok(sync) => {
                 match async {
-                    let events = if sync.initial {
+                    let (fetched, sync_scope) = if sync.initial {
                         self.calendar_events(password).await?
                     } else {
-                        self.calendar_events_by_ids(password, &sync.changed_ids)
-                            .await?
+                        (
+                            self.calendar_events_by_ids(password, &sync.changed_ids)
+                                .await?,
+                            SyncScope::Delta,
+                        )
                     };
                     Ok::<_, Error>(vec![DavCalendar {
                         url: calendar_url.into(),
                         name: "Exchange".into(),
                         ctag: None,
-                        sync_token: Some(sync.sync_state),
-                        sync_scope: if sync.initial {
-                            SyncScope::Full
+                        sync_token: if fetched.complete {
+                            Some(sync.sync_state)
                         } else {
-                            SyncScope::Delta
+                            tracing::warn!(
+                                "Exchange не вернул все события календаря, позиция сохранена"
+                            );
+                            calendar_state.map(str::to_owned)
                         },
+                        sync_scope,
                         deleted_event_urls: sync
                             .deleted_ids
                             .into_iter()
                             .map(|id| format!("ews-event:{id}"))
                             .collect(),
-                        events,
+                        events: fetched.events,
                     }])
                 }
                 .await
@@ -1566,41 +1626,76 @@ impl EwsBackend {
         })
     }
 
-    async fn calendar_events(&self, password: &str) -> Result<Vec<DavEvent>> {
+    async fn calendar_events(&self, password: &str) -> Result<(CalendarFetch, SyncScope)> {
         // CalendarView разворачивает повторения в отдельные вхождения с
         // собственными ItemId, поэтому uid каждого вхождения уникален и
         // рекуррентные события не конфликтуют в базе.
-        let now = chrono::Utc::now();
-        let start = now - chrono::Duration::days(30);
-        let end = now + chrono::Duration::days(365);
+        let now = chrono::Utc::now().timestamp();
+        let window = CalendarWindow {
+            start: now - chrono::Duration::days(30).num_seconds(),
+            end: now + chrono::Duration::days(365).num_seconds(),
+        };
+        let listed =
+            calendar_view_ids(window, |part| self.calendar_view_page(password, part)).await?;
+        let mut fetched = self.calendar_events_by_ids(password, &listed.ids).await?;
+        fetched.complete &= listed.complete;
+        let scope = if fetched.complete {
+            SyncScope::Window {
+                start: window.start,
+                end: window.end,
+            }
+        } else {
+            SyncScope::Delta
+        };
+        Ok((fetched, scope))
+    }
+
+    async fn calendar_view_page(
+        &self,
+        password: &str,
+        window: CalendarWindow,
+    ) -> Result<CalendarPage> {
+        let time = |seconds| {
+            chrono::DateTime::from_timestamp(seconds, 0)
+                .ok_or_else(|| backend_error("calendar", "некорректная граница календаря"))
+        };
         let body = format!(
             r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:CalendarView StartDate="{}" EndDate="{}" MaxEntriesReturned="1000"/><m:ParentFolderIds><t:DistinguishedFolderId Id="calendar"/></m:ParentFolderIds></m:FindItem>"#,
-            start.format("%Y-%m-%dT%H:%M:%SZ"),
-            end.format("%Y-%m-%dT%H:%M:%SZ"),
+            time(window.start)?.format("%Y-%m-%dT%H:%M:%SZ"),
+            time(window.end)?.format("%Y-%m-%dT%H:%M:%SZ"),
         );
         let response = self.soap(password, "FindItem", &body).await?;
-        let ids = parse_item_ids(&response)?;
-        let mut events = Vec::new();
-        for chunk in ids.chunks(50) {
-            let item_ids = chunk
-                .iter()
-                .map(|id| format!(r#"<t:ItemId Id="{}"/>"#, escape(id)))
-                .collect::<String>();
-            let body = format!(
-                r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds>{item_ids}</m:ItemIds></m:GetItem>"#
-            );
-            let response = self.soap(password, "GetItem", &body).await?;
-            events.extend(parse_calendar_items(&response)?);
-        }
-        Ok(events)
+        let document =
+            Document::parse(&response).map_err(|error| backend_error("calendar-xml", error))?;
+        let root = document
+            .descendants()
+            .find(|node| node.has_tag_name("RootFolder"))
+            .ok_or_else(|| backend_error("calendar", "Exchange не вернул страницу календаря"))?;
+        let ids = root
+            .descendants()
+            .filter(|node| node.has_tag_name("ItemId"))
+            .filter_map(|node| node.attribute("Id").map(str::to_owned))
+            .collect();
+        let complete = match root.attribute("IncludesLastItemInRange") {
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => {
+                return Err(backend_error(
+                    "calendar",
+                    "Exchange не подтвердил полноту страницы календаря",
+                ));
+            }
+        };
+        Ok(CalendarPage { ids, complete })
     }
 
     async fn calendar_events_by_ids(
         &self,
         password: &str,
         ids: &[String],
-    ) -> Result<Vec<DavEvent>> {
+    ) -> Result<CalendarFetch> {
         let mut events = Vec::new();
+        let mut complete = true;
         for chunk in ids.chunks(50) {
             let item_ids = chunk
                 .iter()
@@ -1610,9 +1705,23 @@ impl EwsBackend {
                 r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds>{item_ids}</m:ItemIds></m:GetItem>"#
             );
             let response = self.soap(password, "GetItem", &body).await?;
-            events.extend(parse_calendar_items(&response)?);
+            let mut missing: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+            let parsed = parse_calendar_items(&response)?;
+            for event in parsed {
+                if event
+                    .remote_url
+                    .as_deref()
+                    .and_then(|url| url.strip_prefix("ews-event:"))
+                    .is_some_and(|id| missing.remove(id))
+                {
+                    events.push(event);
+                } else {
+                    complete = false;
+                }
+            }
+            complete &= missing.is_empty();
         }
-        Ok(events)
+        Ok(CalendarFetch { events, complete })
     }
 
     async fn contacts_by_ids(&self, password: &str, ids: &[String]) -> Result<Vec<DavContact>> {
@@ -4023,6 +4132,38 @@ mod tests {
             decode_mail_sync_token(Some("legacy-or-corrupted")),
             MailSyncToken::default()
         );
+    }
+
+    #[tokio::test]
+    async fn calendar_view_reads_truncated_ranges_and_deduplicates_overlapping_events() {
+        let window = CalendarWindow { start: 0, end: 4 };
+        let page = calendar_view_ids(window, |part| async move {
+            let (ids, complete) = match (part.start, part.end) {
+                (0, 4) => (vec!["first", "overlap"], false),
+                (0, 2) => (vec!["first", "overlap"], true),
+                (2, 4) => (vec!["later", "overlap"], true),
+                _ => panic!("неожиданный диапазон"),
+            };
+            Ok(CalendarPage {
+                ids: ids.into_iter().map(str::to_owned).collect(),
+                complete,
+            })
+        })
+        .await
+        .unwrap();
+        assert!(page.complete);
+        assert_eq!(page.ids, ["first", "later", "overlap"]);
+
+        let page = calendar_view_ids(CalendarWindow { start: 0, end: 1 }, |_| async {
+            Ok(CalendarPage {
+                ids: vec!["one".into()],
+                complete: false,
+            })
+        })
+        .await
+        .unwrap();
+        assert!(!page.complete);
+        assert_eq!(page.ids, ["one"]);
     }
 
     #[test]

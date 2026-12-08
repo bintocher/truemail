@@ -146,6 +146,10 @@ pub struct CollectionCursor {
 pub enum SyncScope {
     #[default]
     Full,
+    Window {
+        start: i64,
+        end: i64,
+    },
     Delta,
     Unchanged,
 }

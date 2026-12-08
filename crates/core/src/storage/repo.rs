@@ -230,6 +230,48 @@ struct PreviousEventRow {
     dtend: Option<String>,
     status: Option<String>,
     location: Option<String>,
+    remote_url: Option<String>,
+    rrule: Option<String>,
+}
+
+impl PreviousEventRow {
+    fn covered_by(&self, scope: crate::account::SyncScope) -> bool {
+        use crate::account::SyncScope;
+        match scope {
+            SyncScope::Full => true,
+            SyncScope::Window { start, end } => {
+                // CalendarView разворачивает серии и может опускать мастер.
+                // Локальные события также не подтверждаются видом сервера.
+                self.rrule.is_none()
+                    && self.remote_url.is_some()
+                    && event_window_boundary(&self.dtstart)
+                        .is_some_and(|(earliest, latest)| earliest >= start && latest < end)
+                    && self
+                        .dtend
+                        .as_deref()
+                        .and_then(event_window_boundary)
+                        .is_some_and(|(_, latest)| latest <= end)
+            }
+            SyncScope::Delta | SyncScope::Unchanged => false,
+        }
+    }
+}
+
+fn event_window_boundary(value: &str) -> Option<(i64, i64)> {
+    if let Some(time) = parse_utc_time(value).or_else(|| {
+        chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
+            .ok()
+            .map(|time| time.and_utc())
+    }) {
+        let seconds = time.timestamp();
+        return Some((seconds, seconds));
+    }
+    // У даты без времени нет часового пояса. Сохраняем такие события у
+    // границ окна, где невозможно подтвердить их полное попадание в выборку.
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
+    let midnight = date.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
+    let day = chrono::Duration::days(1).num_seconds();
+    Some((midnight - day, midnight + day))
 }
 
 fn is_cancelled_status(status: Option<&str>) -> bool {
@@ -2433,7 +2475,7 @@ impl Db {
                 // нужно для дельты изменений при upsert ниже. Ключ совпадает
                 // с уникальным индексом uq_events_calendar_uid.
                 let existing_event_rows: Vec<PreviousEventRow> = sqlx::query_as(
-                    "SELECT id, uid, recurrence_id, summary, dtstart, dtend, status, location
+                    "SELECT id, uid, recurrence_id, summary, dtstart, dtend, status, location, remote_url, rrule
                      FROM events WHERE calendar_id=?",
                 )
                 .bind(calendar_id)
@@ -2449,7 +2491,8 @@ impl Db {
                         );
                     }
                 }
-                let track_changes = calendar.sync_scope != crate::account::SyncScope::Full;
+                let track_changes = matches!(calendar.sync_scope,
+                    crate::account::SyncScope::Delta | crate::account::SyncScope::Unchanged);
                 for remote_url in &calendar.deleted_event_urls {
                     let deleted: Option<DeletedEventRow> = sqlx::query_as(
                             "SELECT e.id, e.summary, e.dtstart, e.location, e.organizer,
@@ -2681,14 +2724,12 @@ impl Db {
                     active_events.insert(event_id);
                     event_count += 1;
                 }
-                if calendar.sync_scope == crate::account::SyncScope::Full {
-                    for row in &existing_event_rows {
-                        if !active_events.contains(&row.id) {
-                            sqlx::query("DELETE FROM events WHERE id=?")
-                                .bind(row.id)
-                                .execute(&mut *tx)
-                                .await?;
-                        }
+                for row in &existing_event_rows {
+                    if !active_events.contains(&row.id) && row.covered_by(calendar.sync_scope) {
+                        sqlx::query("DELETE FROM events WHERE id=?")
+                            .bind(row.id)
+                            .execute(&mut *tx)
+                            .await?;
                     }
                 }
             }

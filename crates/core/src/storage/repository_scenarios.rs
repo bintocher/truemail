@@ -3172,6 +3172,101 @@ async fn local_api_releases_the_port_and_uses_the_reopened_storage() {
     source.close().await;
 }
 
+#[tokio::test]
+async fn calendar_window_removes_only_confirmed_missing_events_within_its_bounds() {
+    use crate::account::{DavCalendar, DavSyncResult, SyncScope};
+
+    let db = open_test_db("exchange-calendar-window").await;
+    let account = seed_account(&db, "owner@example.test").await;
+    let calendar_url = "ews-calendar:calendar";
+    let calendar: i64 = sqlx::query_scalar(
+        "INSERT INTO calendars(account_id,uid,name,kind,url) VALUES(?,?,'Exchange','exchange',?) RETURNING id",
+    ).bind(account).bind(calendar_url).bind(calendar_url).fetch_one(&db.write_pool).await.unwrap();
+    let cases = [
+        (
+            "inside",
+            "20261212T100000Z",
+            "20261212T110000Z",
+            Some("ews-event:inside"),
+            None,
+        ),
+        (
+            "before",
+            "20261112T100000Z",
+            "20261112T110000Z",
+            Some("ews-event:before"),
+            None,
+        ),
+        (
+            "after",
+            "20270112T100000Z",
+            "20270112T110000Z",
+            Some("ews-event:after"),
+            None,
+        ),
+        (
+            "overlap",
+            "20261231T230000Z",
+            "20270101T010000Z",
+            Some("ews-event:overlap"),
+            None,
+        ),
+        (
+            "series",
+            "20261212T100000Z",
+            "20261212T110000Z",
+            Some("ews-event:series"),
+            Some("FREQ=WEEKLY"),
+        ),
+        ("local", "20261212T100000Z", "20261212T110000Z", None, None),
+    ];
+    for (uid, start, end, href, rule) in cases {
+        sqlx::query("INSERT INTO events(calendar_id, uid, dtstart, dtend, remote_url, rrule) VALUES(?,?,?,?,?,?)")
+            .bind(calendar).bind(uid).bind(start).bind(end).bind(href).bind(rule)
+            .execute(&db.write_pool).await.unwrap();
+    }
+    let snapshot = |scope| DavSyncResult {
+        calendars_available: true,
+        calendars: vec![DavCalendar {
+            url: calendar_url.into(),
+            name: "Exchange".into(),
+            ctag: None,
+            sync_token: Some("items-2".into()),
+            sync_scope: scope,
+            deleted_event_urls: Vec::new(),
+            events: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    db.save_auxiliary_data(account, "exchange", &snapshot(SyncScope::Delta))
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 6);
+
+    let seconds = |value| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .timestamp()
+    };
+    let window = SyncScope::Window {
+        start: seconds("2026-12-01T00:00:00Z"),
+        end: seconds("2027-01-01T00:00:00Z"),
+    };
+    db.save_auxiliary_data(account, "exchange", &snapshot(window))
+        .await
+        .unwrap();
+    let retained: Vec<String> = sqlx::query_scalar("SELECT uid FROM events ORDER BY uid")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, ["after", "before", "local", "overlap", "series"]);
+    db.close().await;
+}
+
 /// Решение о проверке сертификата принадлежит ящику и доезжает до его
 /// серверов, не задевая соседний ящик на том же сервере (issue #118).
 ///
