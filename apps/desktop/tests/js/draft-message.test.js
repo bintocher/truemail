@@ -797,6 +797,68 @@ test('a late reply cannot replace text edited inside an automatic signature', as
   assert.match(ui.byId('compEdit').innerHTML, /Текст пользователя/);
 });
 
+test('changing the sender without a signature preserves the revised letter', async () => {
+  let releaseReply;
+  let acknowledge;
+  const ui = await openMail({
+    getMessage: id => new Promise(resolve => { releaseReply = () => resolve(fullOf(id)); }),
+    sendMessage: () => new Promise(resolve => { acknowledge = resolve; }),
+    listSignatures: () => [],
+  });
+  ui.evaluate("renderAccountSettings(coreAccounts,coreAccounts.map(()=>[]),[]);activeMessage=messages.find(message=>message.id===11);activeFullMessage=null");
+  const opening = ui.evaluate("openComposerForMessage('reply')");
+  await settle();
+  ui.evaluate("showView('composeView');setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо'");
+  const sending = ui.byId('compSend').onclick();
+  await settle();
+  ui.evaluate("const sender=document.querySelector('.from-sel');sender.value='2';sender.onchange()");
+  releaseReply();
+  await opening;
+  acknowledge({account_id: 1, operation_id: 502, cancel_until: null});
+  await sending;
+  assert.equal(ui.byId('compSubj').value, 'Первое письмо');
+  assert.equal(ui.query('.from-sel').value, '2');
+});
+
+test('returning to an account while its signature is being read inserts one signature', async () => {
+  const readers = [];
+  const signature = [{kind: 'new', enabled: true, body_html: '<p>Подпись</p>'}];
+  const ui = await openMail({
+    listSignatures: id => id === 1 ? new Promise(resolve => { readers.push(resolve); }) : [],
+  });
+  ui.evaluate("document.querySelector('.from-sel').innerHTML='<option value=\"1\">One</option><option value=\"2\">Two</option>'");
+  const first = ui.evaluate("document.querySelector('.from-sel').value='1';applyComposerSignature('new')");
+  await settle();
+  await ui.evaluate("document.querySelector('.from-sel').value='2';applyComposerSignature('new')");
+  const second = ui.evaluate("document.querySelector('.from-sel').value='1';applyComposerSignature('new')");
+  await settle();
+  readers[1](signature);
+  await second;
+  readers[0](signature);
+  await first;
+  assert.equal(ui.queryAll('#compEdit .composer-signature').length, 1);
+});
+
+test('a restored reply replaces only its own unedited signature when the sender changes', async () => {
+  const quoted = {...fullOf(11), body_html: '<div class="composer-signature">Подпись в цитате</div>'};
+  const ui = await openMail({
+    listSignatures: id => [{kind: 'reply', enabled: true, body_html: id === 1 ? '<p>Первая подпись</p>' : '<p>Вторая подпись</p>'}],
+  });
+  ui.evaluate("renderAccountSettings(coreAccounts,coreAccounts.map(()=>[]),[]);document.querySelector('.from-sel').value='1'");
+  ui.evaluate(`activeMessage=messages.find(message=>message.id===11);activeFullMessage=${JSON.stringify(quoted)}`);
+  await ui.evaluate("openComposerForMessage('reply')");
+  await ui.evaluate('window.flushComposerDraft()');
+  const saved = JSON.parse(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1).args[1]);
+  assert.equal(saved.signature_unedited, true);
+  assert.match(saved.body_html, /Первая подпись/);
+  assert.match(saved.body_html, /Подпись в цитате/);
+  ui.evaluate(`resetComposer();window.pendingComposerDraft=${JSON.stringify(saved)};renderAccountSettings(coreAccounts,coreAccounts.map(()=>[]),[]);document.querySelector('.from-sel').value='2'`);
+  await ui.evaluate("applyComposerSignature('reply')");
+  assert.match(ui.byId('compEdit').innerHTML, /Вторая подпись/);
+  assert.match(ui.byId('compEdit').innerHTML, /Подпись в цитате/);
+  assert.doesNotMatch(ui.byId('compEdit').innerHTML, /Первая подпись/);
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),
@@ -1411,6 +1473,18 @@ test('подтверждение отложенной отправки сраз�
   const saved=ui.callsOf('setSetting').filter(call=>call.args[0]==='composer_draft').at(-1);
   assert.equal(JSON.parse(saved.args[1]).subject,'Правки отложенного');
   assert.notEqual(JSON.parse(saved.args[1]).request_key,ui.callsOf('scheduleMessage')[0].args[3]);
+});
+
+test('edits made while the scheduling confirmation is visible remain in the editor', async () => {
+  const ui = await openMail({scheduleMessage: () => 77});
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо';const scheduled=document.getElementById('compSendAt');scheduled.classList.remove('hidden');scheduled.value='2030-01-01T09:00'");
+  await ui.byId('compSendLater').onclick();
+  assert.match(ui.byId('composeStatus').textContent, /Запланировано/);
+  ui.evaluate("document.getElementById('compSubj').value='Правки после подтверждения';scheduleDraftSave()");
+  await ui.clock.advance(800);
+  assert.equal(ui.byId('compSubj').value, 'Правки после подтверждения');
+  const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
+  assert.equal(JSON.parse(saved.args[1]).subject, 'Правки после подтверждения');
 });
 
 test('S-036: unsubscribing by email from the list menu preserves the unsent letter', async () => {

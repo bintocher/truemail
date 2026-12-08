@@ -56,14 +56,22 @@ let composerTextMissing=false;
 // apart from the list: the list is rebuilt on every refresh of the data.
 let composerFromAccount=null;
 let composerSignatureBaseline=null;
+let composerSignatureRequest=0;
 window.rememberComposerFrom=()=>{composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;};
 window.composerFromValue=()=>composerFromAccount==null?'':String(composerFromAccount);
+function installedComposerSignature(body){
+  return Array.from(body.children).find(child=>child.classList.contains('composer-signature'))??null;
+}
+window.restoreComposerSignature=unedited=>{
+  composerSignatureBaseline=unedited===true?installedComposerSignature(compEditEl)?.innerHTML??null:null;
+};
 function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';composerNeedsDeliveryReview=false;composerAttemptedRequestKey='';draftBeingSent=null;composerTextMissing=false;composerSignatureBaseline=null;composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('compSendAt').classList.add('hidden');}
 const signatureCache=new Map();let composerSignatureKind='new';
 async function accountSignatures(accountId,refresh=false){if(!refresh&&signatureCache.has(accountId))return signatureCache.get(accountId);const values=await window.tm.listSignatures(accountId);signatureCache.set(accountId,values);return values;}
 async function applyComposerSignature(kind=composerSignatureKind){
   composerSignatureKind=kind;
-  const previous=compEditEl.querySelector('.composer-signature');
+  const request=++composerSignatureRequest;
+  const previous=installedComposerSignature(compEditEl);
   if(previous&&previous.innerHTML!==composerSignatureBaseline)return;
   previous?.remove();
   composerSignatureBaseline=null;
@@ -72,7 +80,7 @@ async function applyComposerSignature(kind=composerSignatureKind){
   if(!accountId)return;
   try{
     const signature=(await accountSignatures(accountId)).find(item=>item.kind===kind&&item.enabled&&item.body_html.trim());
-    if(!signature||generation!==composerGeneration||accountId!==Number(document.querySelector('.from-sel')?.value))return;
+    if(!signature||request!==composerSignatureRequest||generation!==composerGeneration||generation===handedOverGeneration||accountId!==Number(document.querySelector('.from-sel')?.value))return;
     const node=document.createElement('div');
     node.className='composer-signature';
     node.innerHTML=editorSafeHtml(signature.body_html);
@@ -652,7 +660,7 @@ function composerHasContent(){
   if(['compTo','compCc','compBcc'].some(id=>recipientModel[id].length||document.getElementById(id).value.trim()))return true;
   if(document.getElementById('compSubj').value.trim())return true;
   const body=compEditEl.cloneNode(true);
-  const signature=body.querySelector('.composer-signature');
+  const signature=installedComposerSignature(body);
   if(signature&&signature.innerHTML===composerSignatureBaseline)signature.remove();
   return Boolean(body.textContent.trim())||composerBody.htmlHasImageTag(body.innerHTML);
 }
@@ -884,7 +892,7 @@ async function openTemplateDialog(){const accountId=Number(document.querySelecto
       scheduleDraftSave();
       close();
     };const remove=document.createElement('button');remove.className='iconbtn';remove.title=L('Удалить шаблон','Delete template');remove.innerHTML=ic.trash;remove.onclick=async()=>{if(!await confirmAction(L(`Удалить шаблон «${template.name}»?`,`Delete template "${template.name}"?`)))return;await window.tm.deleteMessageTemplate(template.id,accountId);await render();};row.append(text,apply,remove);list.appendChild(row);});};
-  overlay.querySelector('.template-save').onclick=async()=>{const name=prompt(L('Название шаблона','Template name'),document.getElementById('compSubj').value.trim());if(!name?.trim())return;const body=compEditEl.cloneNode(true);body.querySelector('.composer-signature')?.remove();try{await window.tm.saveMessageTemplate({id:null,accountId,name:name.trim(),subject:document.getElementById('compSubj').value,bodyHtml:body.innerHTML});await render();showToast(L('Шаблон сохранён','Template saved'));}catch(error){showToast(error);}};try{await render();}catch(error){close();showToast(error);}}
+  overlay.querySelector('.template-save').onclick=async()=>{const name=prompt(L('Название шаблона','Template name'),document.getElementById('compSubj').value.trim());if(!name?.trim())return;const body=compEditEl.cloneNode(true);const signature=installedComposerSignature(body);if(signature&&signature.innerHTML===composerSignatureBaseline)signature.remove();try{await window.tm.saveMessageTemplate({id:null,accountId,name:name.trim(),subject:document.getElementById('compSubj').value,bodyHtml:body.innerHTML});await render();showToast(L('Шаблон сохранён','Template saved'));}catch(error){showToast(error);}};try{await render();}catch(error){close();showToast(error);}}
 document.getElementById('compTemplates').onclick=openTemplateDialog;
 document.querySelectorAll('[data-format]').forEach(button=>button.onclick=()=>{compEditEl.focus();document.execCommand(button.dataset.format,false);scheduleDraftSave();});
 /* вставка ссылки через кастомную модалку: текст + URL, по центру, с сохранением выделения */
@@ -933,7 +941,7 @@ window.restoreComposerRequestKey=(key,review,attempted)=>{
   composerNeedsDeliveryReview=review===true;
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
 };
-function draftPayload(){const key=editorRequestKey();return {request_key:key,send_attempted:composerAttemptedRequestKey===key,needs_delivery_review:composerNeedsDeliveryReview,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
+function draftPayload(){const key=editorRequestKey();return {request_key:key,send_attempted:composerAttemptedRequestKey===key,needs_delivery_review:composerNeedsDeliveryReview,signature_unedited:installedComposerSignature(compEditEl)?.innerHTML===composerSignatureBaseline,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
 function writeDraft(draft,attachments=[]){
   const saved=draftSaveChain.then(async()=>{
     if(!window.tm?.setSetting)return;
@@ -952,8 +960,9 @@ function writeDraft(draft,attachments=[]){
   return saved;
 }
 function scheduleDraftSave(){
-  // The letter of a generation already taken by the queue is not saved again.
-  if(composerGeneration===handedOverGeneration)return;
+  // После принятия отложенной отправки редактор ещё виден для показа итога.
+  // Изменения в нём относятся к следующей версии и отменяют отложенную очистку.
+  if(composerGeneration===handedOverGeneration)handedOverGeneration=null;
   // S-053: письмо изменилось - прежний ключ запроса к нему уже не относится.
   composerRequestKey='';
   clearTimeout(draftSaveTimer);
@@ -1544,7 +1553,7 @@ function keepOpenComposer(){
   if(!composerNeedsDeliveryReview&&!savingOrRetrying&&(!composerHasContent()||handedOverVersion))return false;
   showView('composeView');
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
-  else if(savingOrRetrying)document.getElementById('composeStatus').textContent=L('Подождите, пока завершится запись письма.','Wait for the message to finish saving.');
+  else if(savingOrRetrying){const status=document.getElementById('composeStatus');status.textContent=L('Подождите, пока завершится запись письма.','Wait for the message to finish saving.');status.dataset.kind='waiting';}
   else showToast(L('В редакторе уже есть письмо. Чтобы начать новое, отправьте или удалите текущее.','A letter is already open. Send or delete it before starting another.'));
   return true;
 }
@@ -1569,11 +1578,19 @@ async function saveComposerSendAttempt(generation,key){
   }finally{
     if(composerSavingGeneration===generation)composerSavingGeneration=null;
     if(!canSubmit&&generation===composerGeneration)composerAttemptedRequestKey=previousAttempt;
+    if(composerRetryGeneration!==generation)clearComposerWaitStatus(generation);
+  }
+}
+function clearComposerWaitStatus(generation){
+  if(generation===composerGeneration){
+    const status=document.getElementById('composeStatus');
+    if(status.dataset.kind==='waiting'){status.textContent='';status.dataset.kind='';}
   }
 }
 function finishComposerHandoff(generation){
   if(composerRetryGeneration===generation)composerRetryGeneration=null;
   if(handingOverGeneration===generation)handingOverGeneration=null;
+  clearComposerWaitStatus(generation);
 }
 document.getElementById('compCopySubmitted').onclick=()=>{
   draftBeingSent=null;
