@@ -62,18 +62,22 @@ window.composerFromValue=()=>composerFromAccount==null?'':String(composerFromAcc
 function installedComposerSignature(body){
   return Array.from(body.children).find(child=>child.classList.contains('composer-signature'))??null;
 }
+function isUneditedComposerSignature(signature){
+  return signature!==null&&signature.innerHTML===composerSignatureBaseline;
+}
 window.restoreComposerSignature=(unedited,kind)=>{
-  composerSignatureKind=kind==='reply'?'reply':'new';
+  const legacyReply=kind==null&&Array.from(compEditEl.children).some(child=>child.classList.contains('mail-quote-head'));
+  composerSignatureKind=kind==='reply'||legacyReply?'reply':'new';
   composerSignatureBaseline=unedited===true?installedComposerSignature(compEditEl)?.innerHTML??null:null;
 };
-function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';composerNeedsDeliveryReview=false;composerAttemptedRequestKey='';draftBeingSent=null;composerTextMissing=false;composerSignatureBaseline=null;composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('composeStatus').dataset.kind='';document.getElementById('compSendAt').classList.add('hidden');}
+function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';composerNeedsDeliveryReview=false;composerAttemptedRequestKey='';draftBeingSent=null;composerTextMissing=false;composerSignatureBaseline=null;composerSignatureKind='new';composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('composeStatus').dataset.kind='';document.getElementById('compSendAt').classList.add('hidden');}
 const signatureCache=new Map();let composerSignatureKind='new';
 async function accountSignatures(accountId,refresh=false){if(!refresh&&signatureCache.has(accountId))return signatureCache.get(accountId);const values=await window.tm.listSignatures(accountId);signatureCache.set(accountId,values);return values;}
 async function applyComposerSignature(kind=composerSignatureKind){
   composerSignatureKind=kind;
   const request=++composerSignatureRequest;
   const previous=installedComposerSignature(compEditEl);
-  if(previous&&previous.innerHTML!==composerSignatureBaseline)return;
+  if(previous&&!isUneditedComposerSignature(previous))return;
   previous?.remove();
   composerSignatureBaseline=null;
   const generation=composerGeneration;
@@ -662,7 +666,7 @@ function composerHasContent(){
   if(document.getElementById('compSubj').value.trim())return true;
   const body=compEditEl.cloneNode(true);
   const signature=installedComposerSignature(body);
-  if(signature&&signature.innerHTML===composerSignatureBaseline)signature.remove();
+  if(isUneditedComposerSignature(signature))signature.remove();
   return Boolean(body.textContent.trim())||composerBody.htmlHasImageTag(body.innerHTML);
 }
 /* "Отправить -> truemail" в проводнике. Написанное не трогаем: сброс уничтожил
@@ -893,7 +897,7 @@ async function openTemplateDialog(){const accountId=Number(document.querySelecto
       scheduleDraftSave();
       close();
     };const remove=document.createElement('button');remove.className='iconbtn';remove.title=L('Удалить шаблон','Delete template');remove.innerHTML=ic.trash;remove.onclick=async()=>{if(!await confirmAction(L(`Удалить шаблон «${template.name}»?`,`Delete template "${template.name}"?`)))return;await window.tm.deleteMessageTemplate(template.id,accountId);await render();};row.append(text,apply,remove);list.appendChild(row);});};
-  overlay.querySelector('.template-save').onclick=async()=>{const name=prompt(L('Название шаблона','Template name'),document.getElementById('compSubj').value.trim());if(!name?.trim())return;const body=compEditEl.cloneNode(true);const signature=installedComposerSignature(body);if(signature){if(signature.innerHTML===composerSignatureBaseline)signature.remove();else signature.classList.remove('composer-signature');}try{await window.tm.saveMessageTemplate({id:null,accountId,name:name.trim(),subject:document.getElementById('compSubj').value,bodyHtml:body.innerHTML});await render();showToast(L('Шаблон сохранён','Template saved'));}catch(error){showToast(error);}};try{await render();}catch(error){close();showToast(error);}}
+  overlay.querySelector('.template-save').onclick=async()=>{const name=prompt(L('Название шаблона','Template name'),document.getElementById('compSubj').value.trim());if(!name?.trim())return;const body=compEditEl.cloneNode(true);const signature=installedComposerSignature(body);if(signature){if(isUneditedComposerSignature(signature))signature.remove();else signature.classList.remove('composer-signature');}try{await window.tm.saveMessageTemplate({id:null,accountId,name:name.trim(),subject:document.getElementById('compSubj').value,bodyHtml:body.innerHTML});await render();showToast(L('Шаблон сохранён','Template saved'));}catch(error){showToast(error);}};try{await render();}catch(error){close();showToast(error);}}
 document.getElementById('compTemplates').onclick=openTemplateDialog;
 document.querySelectorAll('[data-format]').forEach(button=>button.onclick=()=>{compEditEl.focus();document.execCommand(button.dataset.format,false);scheduleDraftSave();});
 /* вставка ссылки через кастомную модалку: текст + URL, по центру, с сохранением выделения */
@@ -942,7 +946,7 @@ window.restoreComposerRequestKey=(key,review,attempted)=>{
   composerNeedsDeliveryReview=review===true;
   if(composerNeedsDeliveryReview)showSubmittedEditorNotice();
 };
-function draftPayload(){const key=editorRequestKey();return {request_key:key,send_attempted:composerAttemptedRequestKey===key,needs_delivery_review:composerNeedsDeliveryReview,signature_unedited:installedComposerSignature(compEditEl)?.innerHTML===composerSignatureBaseline,signature_kind:composerSignatureKind,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
+function draftPayload(){const key=editorRequestKey();return {request_key:key,send_attempted:composerAttemptedRequestKey===key,needs_delivery_review:composerNeedsDeliveryReview,signature_unedited:isUneditedComposerSignature(installedComposerSignature(compEditEl)),signature_kind:composerSignatureKind,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
 function writeDraft(draft,attachments=[]){
   const saved=draftSaveChain.then(async()=>{
     if(!window.tm?.setSetting)return;
@@ -963,7 +967,12 @@ function writeDraft(draft,attachments=[]){
 function scheduleDraftSave(){
   // После принятия отложенной отправки редактор ещё виден для показа итога.
   // Изменения в нём относятся к следующей версии и отменяют отложенную очистку.
-  if(composerGeneration===handedOverGeneration)handedOverGeneration=null;
+  if(composerGeneration===handedOverGeneration){
+    handedOverGeneration=null;
+    const status=document.getElementById('composeStatus');
+    status.textContent='';
+    status.dataset.kind='';
+  }
   // S-053: письмо изменилось - прежний ключ запроса к нему уже не относится.
   composerRequestKey='';
   clearTimeout(draftSaveTimer);

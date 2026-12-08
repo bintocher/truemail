@@ -860,6 +860,14 @@ test('a restored reply replaces only its own unedited signature when the sender 
   assert.doesNotMatch(restored.byId('compEdit').innerHTML, /Первая подпись/);
 });
 
+test('a standard draft does not inherit the signature kind of a discarded reply', async () => {
+  const ui = await openMail();
+  ui.evaluate("window.restoreComposerSignature(false,'reply');resetComposer();document.getElementById('compSubj').value='Обычный черновик'");
+  await ui.evaluate('window.flushComposerDraft()');
+  const saved = JSON.parse(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1).args[1]);
+  assert.equal(saved.signature_kind, 'new');
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),
@@ -1482,6 +1490,7 @@ test('edits made while the scheduling confirmation is visible remain in the edit
   await ui.byId('compSendLater').onclick();
   assert.match(ui.byId('composeStatus').textContent, /Запланировано/);
   ui.evaluate("document.getElementById('compSubj').value='Правки после подтверждения';scheduleDraftSave()");
+  assert.equal(ui.byId('composeStatus').textContent, '');
   await ui.clock.advance(800);
   assert.equal(ui.byId('compSubj').value, 'Правки после подтверждения');
   const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
