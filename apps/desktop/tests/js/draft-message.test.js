@@ -1184,6 +1184,24 @@ test('a scheduling rejection on exit does not restore a cleared draft', async ()
   assert.equal(saved.args[1], '');
 });
 
+test('shutdown cannot confirm saving when clearing the rejected draft fails', async () => {
+  let rejectSchedule;
+  const ui = await openMail({
+    scheduleMessage: () => new Promise((_, reject) => { rejectSchedule = reject; }),
+    setSetting: (key, value) => {
+      if(key==='composer_draft'&&value==='')throw new Error('Не удалось очистить черновик');
+    },
+  });
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо';const scheduled=document.getElementById('compSendAt');scheduled.classList.remove('hidden');scheduled.value='2030-01-01T09:00'");
+  const scheduling = ui.byId('compSendLater').onclick();
+  await settle();
+  ui.evaluate("clearRecipientField('compTo');document.getElementById('compSubj').value='';scheduleDraftSave()");
+  const quitting = assert.rejects(ui.context.flushComposerDraft(), /Не удалось очистить черновик/);
+  await settle();
+  rejectSchedule(new Error('Не удалось запланировать'));
+  await Promise.all([scheduling, quitting]);
+});
+
 test('a cleared editor does not remain linked to the draft accepted for scheduling', async () => {
   let acknowledge;
   const ui = await openMail({scheduleMessage: () => new Promise(resolve => { acknowledge = resolve; })});

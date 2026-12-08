@@ -985,9 +985,18 @@ function scheduleDraftSave(){
    (S-003, S-042). */
 async function saveDraftNow(){
   clearTimeout(draftSaveTimer);
-  await writeDraft(draftPayload(),[...composerAttachments]);
+  const generation=composerGeneration;
+  const draft=draftPayload();
+  await writeDraft(draft,[...composerAttachments]);
+  if(composerClearNeededGeneration===generation&&ownsEditorVersion(generation,draft.request_key))composerClearNeededGeneration=null;
 }
 let composerFlushes=0;
+let composerClearNeededGeneration=null;
+async function saveClearedComposerDraft(generation){
+  clearTimeout(draftSaveTimer);
+  await writeDraft(null);
+  if(composerClearNeededGeneration===generation)composerClearNeededGeneration=null;
+}
 window.flushComposerDraft=async()=>{
   composerFlushes++;
   try{
@@ -996,6 +1005,8 @@ window.flushComposerDraft=async()=>{
     if(window.pendingComposerDraft){await draftSaveChain;return;}
     if(composerGeneration!==handedOverGeneration&&composerHasContent()){
       await saveDraftNow();
+    }else if(composerClearNeededGeneration===composerGeneration){
+      await saveClearedComposerDraft(composerGeneration);
     }else{
       await draftSaveChain;
     }
@@ -1534,7 +1545,9 @@ function saveLetterOfEditor(acceptedGeneration){
 function saveScheduleResult(generation){
   if(generation===composerGeneration&&!composerHasContent()){
     clearTimeout(draftSaveTimer);
-    return writeDraft(null).catch(error=>showToast(error));
+    composerClearNeededGeneration=generation;
+    if(composerFlushes)return;
+    return saveClearedComposerDraft(generation).catch(error=>showToast(error));
   }
   return saveLetterOfEditor(generation);
 }
