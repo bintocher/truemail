@@ -67,15 +67,22 @@ impl BlobStore {
             {
                 created.insert(reference.clone());
             }
+            let path = dir_path.join(file);
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(dir_path.join(file))
+                .open(&path)
             {
                 Ok(mut target) => {
                     use std::io::Write as _;
-                    target.write_all(&encrypted)?;
-                    target.sync_data()?;
+                    let result = target
+                        .write_all(&encrypted)
+                        .and_then(|_| target.sync_data());
+                    drop(target);
+                    if let Err(error) = result {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(error.into());
+                    }
                     return Ok(reference);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -86,13 +93,17 @@ impl BlobStore {
 
     /// Прочитать и расшифровать данные по ссылке.
     pub fn get(&self, reference: &str) -> Result<Vec<u8>> {
-        let enc = std::fs::read(self.root.join(reference))?;
+        let enc = std::fs::read(self.reference_path(reference)?)?;
         self.crypto.decrypt_with_aad(&enc, reference.as_bytes())
     }
 
     /// Удалить blob.
     pub fn remove(&self, reference: &str) -> Result<()> {
-        std::fs::remove_file(self.root.join(reference)).ok();
+        if let Err(error) = std::fs::remove_file(self.reference_path(reference)?)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -118,7 +129,10 @@ impl BlobStore {
             for file in std::fs::read_dir(directory.path())? {
                 let file = file?;
                 if file.file_type()?.is_file() {
-                    references.push(format!("{prefix}/{}", file.file_name().to_string_lossy()));
+                    let reference = format!("{prefix}/{}", file.file_name().to_string_lossy());
+                    if valid_reference(&reference) {
+                        references.push(reference);
+                    }
                 }
             }
         }
@@ -126,8 +140,31 @@ impl BlobStore {
     }
 
     pub fn exists(&self, reference: &str) -> bool {
-        self.root.join(reference).is_file()
+        self.reference_path(reference)
+            .is_ok_and(|path| path.is_file())
     }
+
+    fn reference_path(&self, reference: &str) -> Result<PathBuf> {
+        if !valid_reference(reference) {
+            return Err(crate::Error::Other(
+                "Некорректная ссылка на файл хранилища".into(),
+            ));
+        }
+        Ok(self.root.join(reference))
+    }
+}
+
+fn valid_reference(reference: &str) -> bool {
+    reference
+        .split_once('/')
+        .is_some_and(|(directory, file)| is_hex_name(directory, 2) && is_hex_name(file, 46))
+}
+
+pub(super) fn is_hex_name(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte,b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn random_reference() -> String {
@@ -173,5 +210,17 @@ mod tests {
         std::fs::copy(root.join(&first), root.join(&second)).expect("replace ciphertext");
         assert!(store.get(&second).is_err());
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn file_operations_accept_only_generated_reference_shapes() {
+        let (store, root) = test_store();
+        let reference = store.put(b"message").unwrap();
+        assert!(store.exists(&reference));
+        assert!(store.get("blob.txt").is_err());
+        assert!(store.remove("ab/sample").is_err());
+        assert!(!store.exists("ab/sample"));
+        assert_eq!(store.get(&reference).unwrap(), b"message");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

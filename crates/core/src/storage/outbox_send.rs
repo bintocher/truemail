@@ -140,9 +140,10 @@ impl Db {
                 .bind(draft_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        let version = reference
-            .flatten()
-            .and_then(|reference| self.draft_version(&reference).ok());
+        let version = match reference.flatten() {
+            Some(reference) => self.draft_version(reference).await.ok(),
+            None => None,
+        };
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM draft_submissions WHERE draft_id=?
                     AND (? IS NULL OR version=?))",
@@ -154,11 +155,15 @@ impl Db {
         .await?)
     }
 
-    fn draft_version(&self, reference: &str) -> Result<String> {
+    async fn draft_version(&self, reference: String) -> Result<String> {
         use base64::Engine as _;
         use sha2::{Digest, Sha256};
-        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(Sha256::digest(self.blobs.get(reference)?)))
+        let blobs = self.blobs.clone();
+        self.message_file_task(move || {
+            Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(Sha256::digest(blobs.get(&reference)?)))
+        })
+        .await
     }
 
     /// Общий приём письма в очередь. Срок передачи известен до записи и
@@ -188,44 +193,10 @@ impl Db {
         {
             return Ok(existing);
         }
-        let message_id = message
-            .message_id
-            .clone()
-            .unwrap_or_else(|| fixed_message_id(&message.from));
-        let body = SendBody {
-            body_text: message.body_text.clone(),
-            body_html: message.body_html.clone(),
-        };
         // Большие объекты пишутся до неделимой записи: файл писателя базы не
         // держит, а неудачная запись их стирает.
-        let mut written = Vec::new();
+        let payload = self.write_outgoing_payload(message).await?;
         let queued = async {
-            let body_ref = self.blobs.put(serde_json::to_string(&body)?.as_bytes())?;
-            written.push(body_ref.clone());
-            let mut attachments = Vec::new();
-            for item in &message.attachments {
-                let blob_ref = self.blobs.put(&item.data)?;
-                written.push(blob_ref.clone());
-                attachments.push(SendPayloadAttachment {
-                    filename: item.filename.clone(),
-                    mime_type: item.mime_type.clone(),
-                    blob_ref,
-                    size: item.data.len() as i64,
-                });
-            }
-            let payload = SendPayload {
-                version: SEND_PAYLOAD_VERSION,
-                from: message.from.clone(),
-                to: message.to.clone(),
-                cc: message.cc.clone(),
-                bcc: message.bcc.clone(),
-                subject: message.subject.clone(),
-                message_id: message_id.clone(),
-                body_ref,
-                attachments,
-                headers: message.headers.clone(),
-                raw_ref: None,
-            };
             let editor_key = request_key.as_deref().filter(|_| matches!(origin, SEND_ORIGIN_ORDINARY | SEND_ORIGIN_SCHEDULED));
             let _editor = if editor_key.is_some() { Some(self.composer_files_lock.lock().await) } else { None };
             let mut tx = self.begin_write().await?;
@@ -240,9 +211,9 @@ impl Db {
                 if source.account_id!=account_id {
                     return Err(crate::Error::AccountConfig("Отправитель должен совпадать с ящиком черновика".into()));
                 }
-                let version=self.draft_version(source.raw_blob_ref.as_deref().ok_or_else(|| {
+                let version=self.draft_version(source.raw_blob_ref.clone().ok_or_else(|| {
                     crate::Error::AccountConfig("Сначала загрузите содержимое черновика".into())
-                })?)?;
+                })?).await?;
                 let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM draft_submissions WHERE draft_id=? AND version=?)")
                     .bind(id).bind(&version).fetch_one(&mut *tx).await?;
                 if exists {return Err(crate::Error::Other("Эта версия черновика уже поставлена в очередь отправки".into()));}
@@ -311,9 +282,7 @@ impl Db {
         // S-003: письмо не принято, значит и большие объекты остаться не должны
         // - иначе каждая неудачная отправка оставляла бы в хранилище тело
         // письма без ссылки на него.
-        for reference in written {
-            let _ = self.blobs.remove(&reference);
-        }
+        self.release_mail_blobs(payload.blob_refs()).await;
         // S-053: два одновременных нажатия с одним ключом доходят до записи оба,
         // и второе спотыкается об уникальный ключ. Ответ ему - уже созданная
         // операция, а не ошибка.
@@ -502,26 +471,26 @@ impl Db {
             ));
         }
         let payload = self.read_send_payload(operation_id, &payload).await?;
-        let body: SendBody = serde_json::from_slice(&self.blobs.get(&payload.body_ref)?)?;
-        let mut attachments = Vec::new();
-        for item in &payload.attachments {
-            attachments.push(CancelledSendAttachment {
-                filename: item.filename.clone(),
-                mime_type: item.mime_type.clone(),
-                data: self.blobs.get(&item.blob_ref)?,
-            });
-        }
+        let outgoing = self.outgoing_from_payload(&payload).await?;
         Ok(CancelledSendMessage {
             operation_id,
             account_id,
-            from: payload.from,
-            to: payload.to,
-            cc: payload.cc,
-            bcc: payload.bcc,
-            subject: payload.subject,
-            body_text: body.body_text,
-            body_html: body.body_html,
-            attachments,
+            from: outgoing.from,
+            to: outgoing.to,
+            cc: outgoing.cc,
+            bcc: outgoing.bcc,
+            subject: outgoing.subject,
+            body_text: outgoing.body_text,
+            body_html: outgoing.body_html,
+            attachments: outgoing
+                .attachments
+                .into_iter()
+                .map(|item| CancelledSendAttachment {
+                    filename: item.filename,
+                    mime_type: item.mime_type,
+                    data: item.data,
+                })
+                .collect(),
         })
     }
 
@@ -567,11 +536,8 @@ impl Db {
             ));
         };
         tx.commit().await?;
-        for reference in serde_json::from_str::<SendPayload>(&payload)
-            .map(|payload| payload.blob_refs())
-            .unwrap_or_default()
-        {
-            let _ = self.blobs.remove(&reference);
+        if let Ok(payload) = serde_json::from_str::<SendPayload>(&payload) {
+            self.release_mail_blobs(payload.blob_refs()).await;
         }
         Ok(())
     }
@@ -603,11 +569,8 @@ impl Db {
                 .await?;
         }
         tx.commit().await?;
-        for reference in serde_json::from_str::<SendPayload>(&payload)
-            .map(|payload| payload.blob_refs())
-            .unwrap_or_default()
-        {
-            let _ = self.blobs.remove(&reference);
+        if let Ok(payload) = serde_json::from_str::<SendPayload>(&payload) {
+            self.release_mail_blobs(payload.blob_refs()).await;
         }
         Ok(())
     }
@@ -688,7 +651,9 @@ impl Db {
             return Ok(());
         }
         let mut payload = self.read_send_payload(operation_id, &payload).await?;
-        let raw_ref = self.blobs.put(raw)?;
+        let raw = raw.to_vec();
+        let blobs = self.blobs.clone();
+        let raw_ref = self.message_file_task(move || blobs.put(&raw)).await?;
         payload.raw_ref = Some(raw_ref.clone());
         let updated = async {
             let mut tx = self.begin_write().await?;
@@ -728,7 +693,7 @@ impl Db {
         {
             Ok(true) => return Ok(()),
             Ok(false) => {
-                let _ = self.blobs.remove(&raw_ref);
+                self.release_mail_blobs(vec![raw_ref]).await;
             }
             Err(_) => {}
         }
@@ -744,84 +709,120 @@ impl Db {
         {
             return Ok(parsed);
         }
-        let legacy: OutgoingMessage = serde_json::from_str(payload)?;
-        let message_id = legacy
-            .message_id
-            .clone()
-            .unwrap_or_else(|| fixed_message_id(&legacy.from));
-        let body_ref = self.blobs.put(
-            serde_json::to_string(&SendBody {
-                body_text: legacy.body_text.clone(),
-                body_html: legacy.body_html.clone(),
-            })?
-            .as_bytes(),
-        )?;
-        let mut attachments = Vec::new();
-        for item in &legacy.attachments {
-            attachments.push(SendPayloadAttachment {
-                filename: item.filename.clone(),
-                mime_type: item.mime_type.clone(),
-                blob_ref: self.blobs.put(&item.data)?,
-                size: item.data.len() as i64,
-            });
+        let converted = self
+            .write_outgoing_payload(serde_json::from_str(payload)?)
+            .await?;
+        let updated: Result<_> = async {
+            Ok(sqlx::query(
+                "UPDATE outbox_ops SET payload=?, fixed_message_id=coalesce(fixed_message_id, ?)
+              WHERE id=? AND payload=?",
+            )
+            .bind(serde_json::to_string(&converted)?)
+            .bind(&converted.message_id)
+            .bind(operation_id)
+            .bind(payload)
+            .execute(&self.write_pool)
+            .await?)
         }
-        let payload = SendPayload {
-            version: SEND_PAYLOAD_VERSION,
-            from: legacy.from,
-            to: legacy.to,
-            cc: legacy.cc,
-            bcc: legacy.bcc,
-            subject: legacy.subject,
-            message_id: message_id.clone(),
-            body_ref,
-            attachments,
-            headers: legacy.headers,
-            raw_ref: None,
-        };
-        sqlx::query(
-            "UPDATE outbox_ops SET payload=?, fixed_message_id=coalesce(fixed_message_id, ?)
-              WHERE id=?",
-        )
-        .bind(serde_json::to_string(&payload)?)
-        .bind(&message_id)
-        .bind(operation_id)
-        .execute(&self.write_pool)
-        .await?;
-        Ok(payload)
+        .await;
+        if updated
+            .as_ref()
+            .is_ok_and(|result| result.rows_affected() == 1)
+        {
+            return Ok(converted);
+        }
+        self.release_mail_blobs(converted.blob_refs()).await;
+        updated?;
+        let stored: String = sqlx::query_scalar("SELECT payload FROM outbox_ops WHERE id=?")
+            .bind(operation_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(serde_json::from_str(&stored)?)
+    }
+
+    async fn write_outgoing_payload(&self, message: OutgoingMessage) -> Result<SendPayload> {
+        let blobs = self.blobs.clone();
+        self.message_file_task(move || {
+            let body = SendBody {
+                body_text: message.body_text,
+                body_html: message.body_html,
+            };
+            let body_ref = blobs.put(&serde_json::to_vec(&body)?)?;
+            let message_id = message
+                .message_id
+                .unwrap_or_else(|| fixed_message_id(&message.from));
+            let mut payload = SendPayload {
+                version: SEND_PAYLOAD_VERSION,
+                from: message.from,
+                to: message.to,
+                cc: message.cc,
+                bcc: message.bcc,
+                subject: message.subject,
+                message_id,
+                body_ref,
+                attachments: Vec::new(),
+                headers: message.headers,
+                raw_ref: None,
+            };
+            for item in message.attachments {
+                match blobs.put(&item.data) {
+                    Ok(blob_ref) => payload.attachments.push(SendPayloadAttachment {
+                        filename: item.filename,
+                        mime_type: item.mime_type,
+                        blob_ref,
+                        size: item.data.len() as i64,
+                    }),
+                    Err(error) => {
+                        for reference in payload.blob_refs() {
+                            let _ = blobs.remove(&reference);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(payload)
+        })
+        .await
     }
 
     /// Собрать письмо операции обратно из хранилища больших объектов.
     pub async fn outgoing_from_payload(&self, payload: &SendPayload) -> Result<OutgoingMessage> {
-        let body: SendBody = serde_json::from_slice(&self.blobs.get(&payload.body_ref)?)?;
-        let mut attachments = Vec::new();
-        for item in &payload.attachments {
-            attachments.push(OutgoingAttachment {
-                filename: item.filename.clone(),
-                mime_type: item.mime_type.clone(),
-                data: self.blobs.get(&item.blob_ref)?,
-            });
-        }
-        Ok(OutgoingMessage {
-            from: payload.from.clone(),
-            to: payload.to.clone(),
-            cc: payload.cc.clone(),
-            bcc: payload.bcc.clone(),
-            subject: payload.subject.clone(),
-            body_text: body.body_text,
-            body_html: body.body_html,
-            attachments,
-            message_id: Some(payload.message_id.clone()),
-            headers: payload.headers.clone(),
+        let payload = payload.clone();
+        let blobs = self.blobs.clone();
+        self.message_file_task(move || {
+            let body: SendBody = serde_json::from_slice(&blobs.get(&payload.body_ref)?)?;
+            let mut attachments = Vec::new();
+            for item in &payload.attachments {
+                attachments.push(OutgoingAttachment {
+                    filename: item.filename.clone(),
+                    mime_type: item.mime_type.clone(),
+                    data: blobs.get(&item.blob_ref)?,
+                });
+            }
+            Ok(OutgoingMessage {
+                from: payload.from,
+                to: payload.to,
+                cc: payload.cc,
+                bcc: payload.bcc,
+                subject: payload.subject,
+                body_text: body.body_text,
+                body_html: body.body_html,
+                attachments,
+                message_id: Some(payload.message_id),
+                headers: payload.headers,
+            })
         })
+        .await
     }
 
     /// Точные байты письма, уже переданные серверу: их дозаписывает в папку с
     /// ролью `sent` операция дозаписи копии.
-    pub fn sent_append_bytes(&self, payload: &SendPayload) -> Result<Vec<u8>> {
-        let reference = payload.raw_ref.as_deref().ok_or_else(|| {
+    pub async fn sent_append_bytes(&self, payload: &SendPayload) -> Result<Vec<u8>> {
+        let reference = payload.raw_ref.clone().ok_or_else(|| {
             crate::Error::AccountConfig("у дозаписи копии нет сохранённых байтов письма".into())
         })?;
-        self.blobs.get(reference)
+        let blobs = self.blobs.clone();
+        self.message_file_task(move || blobs.get(&reference)).await
     }
 
     /// Сколько секунд до ближайшего письма, для которого закончится и окно

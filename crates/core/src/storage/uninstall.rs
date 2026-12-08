@@ -1,4 +1,5 @@
 use super::INSTALLATION_DATABASE_FILES;
+use super::blobs::is_hex_name;
 use crate::{Error, Result};
 use std::fs;
 use std::io::ErrorKind;
@@ -84,7 +85,7 @@ impl ArchiveFiles {
             for entry in fs::read_dir(&blobs)? {
                 let entry = entry?;
                 let prefix = entry.file_name();
-                if !prefix.to_str().is_some_and(|name| hex_name(name, 2)) {
+                if !prefix.to_str().is_some_and(|name| is_hex_name(name, 2)) {
                     continue;
                 }
                 let shard = entry.path();
@@ -94,7 +95,7 @@ impl ArchiveFiles {
                     if file
                         .file_name()
                         .to_str()
-                        .is_some_and(|name| hex_name(name, 46))
+                        .is_some_and(|name| is_hex_name(name, 46))
                     {
                         expect_entry(&file.path(), false)?;
                         archive.files.push(file.path());
@@ -134,13 +135,6 @@ impl ArchiveFiles {
         }
         Ok(())
     }
-}
-
-fn hex_name(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|byte| matches!(byte,b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn expect_entry(path: &Path, directory: bool) -> Result<bool> {

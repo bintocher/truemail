@@ -634,7 +634,10 @@ async fn confirmation_write_can_be_retried_without_replacing_the_accepted_copy()
         .unwrap();
     let payload = db.read_send_payload(operation.id, &payload).await.unwrap();
     assert_eq!(kind_of(&db, operation.id).await, "append_sent");
-    assert_eq!(db.sent_append_bytes(&payload).unwrap(), b"accepted MIME");
+    assert_eq!(
+        db.sent_append_bytes(&payload).await.unwrap(),
+        b"accepted MIME"
+    );
     db.close().await;
 }
 
@@ -1164,7 +1167,7 @@ async fn delivered_message_becomes_a_copy_append_before_the_copy_is_attempted() 
     );
     let parsed: SendPayload = serde_json::from_str(&payload).expect("данные дозаписи копии");
     assert_eq!(
-        db.sent_append_bytes(&parsed).expect("байты письма"),
+        db.sent_append_bytes(&parsed).await.expect("байты письма"),
         b"MIME-BYTES".to_vec()
     );
     // S-025, S-052: дозапись копии повторной отправки получателю не создаёт,
@@ -1737,6 +1740,26 @@ async fn legacy_scheduled_payload_moves_to_the_blob_store_and_gets_its_message_i
     .fetch_one(&db.write_pool)
     .await
     .expect("операция старого формата");
+
+    sqlx::query(
+        "CREATE TRIGGER reject_legacy_conversion BEFORE UPDATE OF payload ON outbox_ops
+                 BEGIN SELECT RAISE(FAIL, 'test legacy conversion failure'); END",
+    )
+    .execute(&db.write_pool)
+    .await
+    .unwrap();
+    assert!(db.read_send_payload(operation_id, &legacy).await.is_err());
+    assert!(db.blobs.references().unwrap().is_empty());
+    let unchanged: String = sqlx::query_scalar("SELECT payload FROM outbox_ops WHERE id=?")
+        .bind(operation_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, legacy);
+    sqlx::query("DROP TRIGGER reject_legacy_conversion")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
 
     let payload = db
         .read_send_payload(operation_id, &legacy)

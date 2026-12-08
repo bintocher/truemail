@@ -3375,7 +3375,7 @@ impl AccountManager {
         operation: &crate::storage::repo::OutboxOperation,
     ) -> Result<Vec<u8>> {
         match serde_json::from_str::<crate::model::SendPayload>(&operation.payload) {
-            Ok(payload) if payload.raw_ref.is_some() => self.db.sent_append_bytes(&payload),
+            Ok(payload) if payload.raw_ref.is_some() => self.db.sent_append_bytes(&payload).await,
             _ => sent_append_raw(&operation.payload),
         }
     }
