@@ -41,21 +41,123 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 type QuitDraftReceipt = (String, tokio::sync::oneshot::Sender<bool>);
 
 type ManualRefreshQueues = HashMap<(u64, i64), VecDeque<Option<i64>>>;
+type AccountJobKey = (u64, i64);
+pub type AccountJobs = Arc<tokio::sync::Mutex<HashSet<AccountJobKey>>>;
+
+struct AccountJob {
+    active: AccountJobs,
+    key: AccountJobKey,
+}
+
+impl AccountJob {
+    async fn start(active: &AccountJobs, key: AccountJobKey) -> Option<Self> {
+        active.lock().await.insert(key).then(|| Self {
+            active: active.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for AccountJob {
+    fn drop(&mut self) {
+        let key = self.key;
+        release_job(&self.active, move |active| {
+            active.remove(&key);
+        });
+    }
+}
+
+fn release_job<T: Send + 'static>(
+    active: &Arc<tokio::sync::Mutex<T>>,
+    clear: impl FnOnce(&mut T) + Send + 'static,
+) {
+    if let Ok(mut data) = active.try_lock() {
+        clear(&mut data);
+    } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let active = active.clone();
+        runtime.spawn(async move {
+            let mut data = active.lock().await;
+            clear(&mut data);
+        });
+    }
+}
+
+struct ManualRefreshJob {
+    pending: Arc<tokio::sync::Mutex<ManualRefreshQueues>>,
+    key: AccountJobKey,
+    done: bool,
+}
+
+impl Drop for ManualRefreshJob {
+    fn drop(&mut self) {
+        if !self.done {
+            let key = self.key;
+            release_job(&self.pending, move |pending| {
+                pending.remove(&key);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod account_job_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_releases_a_job_and_leaves_the_new_generation_registered() {
+        let active = AccountJobs::default();
+        let old = AccountJob::start(&active, (1, 5)).await.unwrap();
+        let current = AccountJob::start(&active, (2, 5)).await.unwrap();
+        let running = tokio::spawn(async move {
+            let _old = old;
+            std::future::pending::<()>().await;
+        });
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        let entries = active.lock().await;
+        assert!(!entries.contains(&(1, 5)));
+        assert!(entries.contains(&(2, 5)));
+        drop(entries);
+        drop(current);
+        assert!(active.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_panic_releases_the_waiting_queue() {
+        let key = (3, 5);
+        let pending = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+            key,
+            VecDeque::from([Some(8)]),
+        )])));
+        let job = ManualRefreshJob {
+            pending: pending.clone(),
+            key,
+            done: false,
+        };
+        let task = tokio::spawn(async move {
+            let _job = job;
+            panic!("искусственный отказ проверки");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(pending.lock().await.is_empty());
+    }
+}
 
 /// Общее состояние приложения — ядро.
 pub struct AppState {
     pub log_dir: std::path::PathBuf,
     pub core: tokio::sync::RwLock<Option<Arc<Core>>>,
     pub oauth: tokio::sync::Mutex<HashMap<String, PendingOAuth>>,
-    pub syncing: Arc<tokio::sync::Mutex<HashSet<i64>>>,
-    pub manual_mail_refresh: tokio::sync::Mutex<ManualRefreshQueues>,
-    pub body_prefetch_jobs: tokio::sync::Mutex<HashSet<(u64, i64)>>,
+    pub syncing: AccountJobs,
+    pub manual_mail_refresh: Arc<tokio::sync::Mutex<ManualRefreshQueues>>,
+    pub body_prefetch_jobs: AccountJobs,
     // Отдельный флаг занятости для aux-синхронизации (календарь/контакты/задачи),
     // чтобы тяжёлый почтовый sync Gmail не блокировал обновление календаря и наоборот.
-    pub syncing_aux: Arc<tokio::sync::Mutex<HashSet<i64>>>,
-    pub watching: Arc<tokio::sync::Mutex<HashSet<i64>>>,
+    pub syncing_aux: AccountJobs,
+    pub watching: AccountJobs,
     pub generation: Arc<std::sync::atomic::AtomicU64>,
     pub maintenance_generation: std::sync::atomic::AtomicU64,
+    pub maintenance_jobs: AccountJobs,
     pub storage_work: Arc<tokio::sync::RwLock<()>>,
     pub outbox_work: Arc<tokio::sync::RwLock<()>>,
     pub api_server: Arc<tokio::sync::Mutex<Option<truemail_core::api::RunningApiServer>>>,
@@ -66,7 +168,7 @@ pub struct AppState {
     pub quit_draft_receipt: tokio::sync::Mutex<Option<QuitDraftReceipt>>,
     pub window_behavior: std::sync::Mutex<crate::window_behavior::WindowBehavior>,
     // Гарантирует единственный фоновый цикл напоминаний о встречах.
-    pub reminders_started: Arc<std::sync::atomic::AtomicBool>,
+    pub reminder_jobs: AccountJobs,
     // Куда прижимать окно уведомлений; кэш настройки notify_position,
     // чтобы позиционирование не лезло в БД (оно синхронное).
     pub notify_anchor: Arc<std::sync::Mutex<NotifyAnchor>>,
@@ -1654,16 +1756,12 @@ async fn gmail_realtime_loop(core: Arc<Core>, app: AppHandle, account_id: i64, g
             }
             // Если стартовая или ручная синхронизация ещё идёт, сохраняем новые
             // ID в pending и ждём. Показывать последнее старое письмо из БД нельзя.
-            let free = {
-                let mut guard = state.syncing.lock().await;
-                guard.insert(account.id)
-            };
-            if !free {
+            let Some(job) = AccountJob::start(&state.syncing, (generation, account.id)).await
+            else {
                 continue;
-            }
+            };
             let synced = core.accounts.sync_mail_inbox(&account).await;
             if matches!(synced, Err(truemail_core::Error::AccountWorkBusy)) {
-                state.syncing.lock().await.remove(&account.id);
                 continue;
             }
             let mail_finished_at = chrono::Utc::now().timestamp_millis();
@@ -1689,7 +1787,7 @@ async fn gmail_realtime_loop(core: Arc<Core>, app: AppHandle, account_id: i64, g
                         "truemail-sync-state",
                         serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "mail_finished_at": mail_finished_at}),
                     );
-                    state.syncing.lock().await.remove(&account.id);
+                    drop(job);
                     emit_account_data(&app, account.id, "mail");
                     notify_new_mail(
                         &app,
@@ -1719,7 +1817,6 @@ async fn gmail_realtime_loop(core: Arc<Core>, app: AppHandle, account_id: i64, g
                     );
                     outcome["mail_finished_at"] = mail_finished_at.into();
                     let _ = app.emit("truemail-sync-state", outcome);
-                    state.syncing.lock().await.remove(&account.id);
                     tracing::warn!(account = %truemail_core::logging::mask_email(&account.email), %error, "Gmail realtime: не удалось загрузить новые письма");
                 }
             }
@@ -4091,27 +4188,36 @@ fn refresh_auxiliary_after_write(
     tokio::spawn(async move {
         let acquired = tokio::time::timeout(std::time::Duration::from_secs(90), async {
             loop {
-                {
-                    let mut accounts = active.lock().await;
-                    if generation.load(std::sync::atomic::Ordering::SeqCst) != original {
-                        return false;
-                    }
-                    if accounts.insert(account.id) {
-                        return true;
-                    }
+                if generation.load(std::sync::atomic::Ordering::SeqCst) != original {
+                    return None;
+                }
+                if let Some(job) = AccountJob::start(&active, (original, account.id)).await {
+                    return Some(job);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
         })
         .await;
-        if !matches!(acquired, Ok(true)) {
-            if confirmed {
+        let Ok(Some(job)) = acquired else {
+            if confirmed && generation.load(std::sync::atomic::Ordering::SeqCst) == original {
                 let _ = app.emit("truemail-aux-write-sync-warning", account.id);
             }
             return;
+        };
+        let state = app.state::<AppState>();
+        let _storage = state.storage_work.read().await;
+        if generation.load(std::sync::atomic::Ordering::SeqCst) != original
+            || !state
+                .core
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &core))
+        {
+            return;
         }
         let result = refresh_auxiliary(&core, &account).await;
-        active.lock().await.remove(&account.id);
+        drop(job);
         match result {
             Ok(()) => {
                 emit_account_data(&app, account.id, "auxiliary");
@@ -4732,9 +4838,6 @@ async fn restart_storage_tasks(app: &AppHandle, state: &AppState, path: &std::pa
         .generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     state.watching.lock().await.clear();
-    state
-        .reminders_started
-        .store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit(
         "truemail-storage-moved",
         path.to_string_lossy().into_owned(),
@@ -4778,8 +4881,8 @@ pub async fn clear_local_data(state: State<'_, AppState>, scope: String) -> CmdR
 }
 
 struct StorageMaintenance<'a> {
-    _mail: tokio::sync::MutexGuard<'a, HashSet<i64>>,
-    _aux: tokio::sync::MutexGuard<'a, HashSet<i64>>,
+    _mail: tokio::sync::MutexGuard<'a, HashSet<AccountJobKey>>,
+    _aux: tokio::sync::MutexGuard<'a, HashSet<AccountJobKey>>,
     _outbox: tokio::sync::RwLockWriteGuard<'a, ()>,
     _storage: tokio::sync::RwLockWriteGuard<'a, ()>,
 }
@@ -4824,11 +4927,10 @@ fn schedule_body_prefetch<R: tauri::Runtime>(app: &AppHandle<R>, core: Arc<Core>
         let state: State<'_, AppState> = app.state();
         let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
         let key = (generation, account_id);
-        if !state.body_prefetch_jobs.lock().await.insert(key) {
+        let Some(_job) = AccountJob::start(&state.body_prefetch_jobs, key).await else {
             return;
-        }
+        };
         let result = run_body_prefetch(&app, &state, &core, key).await;
-        state.body_prefetch_jobs.lock().await.remove(&key);
         if let Err(error) = result {
             tracing::debug!(
                 account_id,
@@ -4913,17 +5015,22 @@ async fn enqueue_mail_refresh<R: tauri::Runtime>(
         start
     };
     if start {
-        tokio::spawn(run_mail_refresh(app, account_id, generation));
+        let job = ManualRefreshJob {
+            pending: state.manual_mail_refresh.clone(),
+            key: (generation, account_id),
+            done: false,
+        };
+        tokio::spawn(run_mail_refresh(app, job));
     }
 }
 
-async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64, generation: u64) {
+async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, mut job: ManualRefreshJob) {
     let state: State<'_, AppState> = app.state();
-    let key = (generation, account_id);
+    let key = job.key;
+    let (generation, account_id) = key;
     loop {
         let _storage = state.storage_work.read().await;
         if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
-            state.manual_mail_refresh.lock().await.remove(&key);
             return;
         }
         let Some(folder_id) = state
@@ -4946,6 +5053,7 @@ async fn run_mail_refresh<R: tauri::Runtime>(app: AppHandle<R>, account_id: i64,
         let done = folders.is_empty();
         if done {
             pending.remove(&key);
+            job.done = true;
         }
         // Отправить итог прежде, чем команда примет новый запрос этой пары.
         match result {
@@ -5043,12 +5151,12 @@ fn schedule_jmap_catchup<R: tauri::Runtime>(
         let Ok(account) = account_by_id(&core, account_id).await else {
             return;
         };
-        if !account.enabled
-            || account.backend_kind != BackendKind::Jmap
-            || !state.syncing.lock().await.insert(account_id)
-        {
+        if !account.enabled || account.backend_kind != BackendKind::Jmap {
             return;
         }
+        let Some(_job) = AccountJob::start(&state.syncing, (generation, account_id)).await else {
+            return;
+        };
         let result = core.accounts.sync_mail_account(&account).await;
         if !matches!(result, Err(truemail_core::Error::AccountWorkBusy)) {
             let _ = core
@@ -5057,7 +5165,6 @@ fn schedule_jmap_catchup<R: tauri::Runtime>(
                 .await;
             emit_account_data(&app, account.id, "mail");
         }
-        state.syncing.lock().await.remove(&account_id);
     });
 }
 
@@ -5076,13 +5183,10 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
         {
             continue;
         }
-        let mut syncing = state.syncing.lock().await;
-        if !syncing.insert(account.id) {
+        let Some(job) = AccountJob::start(&state.syncing, (generation, account.id)).await else {
             continue;
-        }
-        drop(syncing);
+        };
         let sync_core = core.clone();
-        let sync_set = state.syncing.clone();
         let sync_app = app.clone();
         let sync_notified = state.notified_messages.clone();
         let sync_mail_failures = state.mail_failures.clone();
@@ -5091,6 +5195,11 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
             serde_json::json!({"account_id": account.id, "scope": "mail", "status": "syncing"}),
         );
         tokio::spawn(async move {
+            let running = sync_app.state::<AppState>();
+            let _storage = running.storage_work.read().await;
+            if running.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
             tracing::info!(account = %truemail_core::logging::mask_email(&account.email), provider = ?account.provider, "mail-sync начат");
             if account.provider == truemail_core::model::Provider::Exchange {
                 match sync_core.accounts.sync_mail_inbox_delta(&account).await {
@@ -5120,7 +5229,7 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
             }
             let mail = sync_core.accounts.sync_mail_account(&account).await;
             if matches!(mail, Err(truemail_core::Error::AccountWorkBusy)) {
-                sync_set.lock().await.remove(&account.id);
+                drop(job);
                 settle_deferred_mail_status(&sync_app, account.id);
                 return;
             }
@@ -5160,7 +5269,7 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
             };
             state["mail_finished_at"] = mail_finished_at.into();
             let _ = sync_app.emit("truemail-sync-state", state);
-            sync_set.lock().await.remove(&account.id);
+            drop(job);
             emit_account_data(&sync_app, account.id, "mail");
             if succeeded {
                 schedule_body_prefetch(&sync_app, sync_core, account.id);
@@ -5193,13 +5302,11 @@ async fn spawn_auxiliary_account(
     {
         return;
     }
-    let mut syncing = state.syncing_aux.lock().await;
-    if !syncing.insert(account.id) {
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let Some(job) = AccountJob::start(&state.syncing_aux, (generation, account.id)).await else {
         return;
-    }
-    drop(syncing);
+    };
     let sync_core = core.clone();
-    let sync_set = state.syncing_aux.clone();
     let sync_app = app.clone();
     let sync_calendar_notified = state.notified_calendar_changes.clone();
     let _ = app.emit(
@@ -5207,6 +5314,11 @@ async fn spawn_auxiliary_account(
         serde_json::json!({"account_id": account.id, "scope": "auxiliary", "status": "syncing"}),
     );
     tokio::spawn(async move {
+        let running = sync_app.state::<AppState>();
+        let _storage = running.storage_work.read().await;
+        if running.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
         tracing::info!(account = %truemail_core::logging::mask_email(&account.email), provider = ?account.provider, "aux-sync начат");
         let sync_result = sync_core.accounts.sync_auxiliary_account(&account).await;
         let auxiliary_finished_at = chrono::Utc::now().timestamp_millis();
@@ -5235,7 +5347,7 @@ async fn spawn_auxiliary_account(
         };
         state["auxiliary_finished_at"] = auxiliary_finished_at.into();
         let _ = sync_app.emit("truemail-sync-state", state);
-        sync_set.lock().await.remove(&account.id);
+        drop(job);
         emit_account_data(&sync_app, account.id, "auxiliary");
     });
 }
@@ -5261,50 +5373,70 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
     let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
     if state
         .maintenance_generation
-        .swap(generation, std::sync::atomic::Ordering::SeqCst)
+        .load(std::sync::atomic::Ordering::SeqCst)
         != generation
+        && let Some(job) = AccountJob::start(&state.maintenance_jobs, (generation, 0)).await
     {
         let maintenance_core = core.clone();
         let app = app.clone();
         tokio::spawn(async move {
+            let _job = job;
             let state: State<'_, AppState> = app.state();
             let _storage = state.storage_work.read().await;
-            if !state
-                .core
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &maintenance_core))
+            if state
+                .maintenance_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == generation
+                || !state
+                    .core
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &maintenance_core))
             {
                 return;
             }
+            let mut completed = true;
             if let Err(error) = maintenance_core.db.resume_stage_jobs().await {
+                completed = false;
                 tracing::warn!(
                     error_kind = error.code(),
                     "фоновые правила будут продолжены позже"
                 );
             }
             if let Err(error) = maintenance_core.accounts.prune_all_caches_on_start().await {
+                completed = false;
                 tracing::warn!(
                     error_kind = error.code(),
                     "обслуживание срока хранения отложено"
                 );
             }
             if let Err(error) = maintenance_core.db.collect_startup_orphans().await {
+                completed = false;
                 tracing::warn!(error_kind = error.code(), "проверка файлов отложена");
+            }
+            if completed {
+                state
+                    .maintenance_generation
+                    .store(generation, std::sync::atomic::Ordering::SeqCst);
             }
         });
     }
     // Единый фоновый цикл напоминаний о встречах (не зависит от аккаунтов почты).
-    if !state
-        .reminders_started
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
+    if let Some(job) = AccountJob::start(&state.reminder_jobs, (generation, 0)).await {
         let reminder_core = core.clone();
         let reminder_app = app.clone();
         tokio::spawn(async move {
-            let _ = reminder_core.db.purge_completed_message_tasks().await;
-            show_missed_task_reminders(&reminder_core, &reminder_app).await;
+            let _job = job;
+            {
+                let state = reminder_app.state::<AppState>();
+                let _storage = state.storage_work.read().await;
+                if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                    return;
+                }
+                let _ = reminder_core.db.purge_completed_message_tasks().await;
+                show_missed_task_reminders(&reminder_core, &reminder_app).await;
+            }
             reminders_loop(reminder_core, reminder_app, generation).await;
         });
     }
@@ -5312,22 +5444,21 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         if !account.enabled {
             continue;
         }
-        let mut watching = state.watching.lock().await;
-        if !watching.insert(account.id) {
+        let Some(watch_job) = AccountJob::start(&state.watching, (generation, account.id)).await
+        else {
             continue;
-        }
-        drop(watching);
+        };
 
         // Gmail работает через отдельный лёгкий REST polling. Для остальных
         // транспорт сам выбирает IDLE, короткий EWS watchdog или иной механизм
         // ожидания. Exchange SyncFolderItems остаётся инкрементальным.
         if account.provider == Provider::Gmail {
-            tokio::spawn(gmail_realtime_loop(
-                core.clone(),
-                app.clone(),
-                account.id,
-                generation,
-            ));
+            let core = core.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _watch_job = watch_job;
+                gmail_realtime_loop(core, app, account.id, generation).await;
+            });
         } else {
             let watch_core = core.clone();
             let watch_syncing = state.syncing.clone();
@@ -5339,6 +5470,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
             let watch_mail_failures = state.mail_failures.clone();
             let generation = watch_generation.load(std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
+                let _watch_job = watch_job;
                 let mut retry_delay = std::time::Duration::from_secs(2);
                 loop {
                     if watch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
@@ -5356,14 +5488,17 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                         Ok(()) => {
                             let _ = watch_app.emit("truemail-sync-state", serde_json::json!({"account_id": watch_account.id, "scope": "mail", "status": "syncing"}));
                             retry_delay = std::time::Duration::from_secs(2);
-                            loop {
-                                let mut syncing = watch_syncing.lock().await;
-                                if syncing.insert(watch_account.id) {
-                                    break;
+                            let job = loop {
+                                if let Some(job) = AccountJob::start(
+                                    &watch_syncing,
+                                    (generation, watch_account.id),
+                                )
+                                .await
+                                {
+                                    break job;
                                 }
-                                drop(syncing);
                                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            }
+                            };
                             // Exchange идёт через delta-путь напрямую, остальные транспорты -
                             // через sync_mail_inbox (тонкая обёртка над тем же delta-путём).
                             // Оба возвращают InboxSyncResult - решение об уведомлении
@@ -5380,7 +5515,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                                 watch_core.accounts.sync_mail_inbox(&watch_account).await
                             };
                             if matches!(inbox_sync, Err(truemail_core::Error::AccountWorkBusy)) {
-                                watch_syncing.lock().await.remove(&watch_account.id);
+                                drop(job);
                                 settle_deferred_mail_status(&watch_app, watch_account.id);
                                 continue;
                             }
@@ -5479,7 +5614,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                             let mut state = error_state.unwrap_or_else(|| serde_json::json!({"account_id": watch_account.id, "scope": "mail", "status": "ready"}));
                             state["mail_finished_at"] = mail_finished_at.into();
                             let _ = watch_app.emit("truemail-sync-state", state);
-                            watch_syncing.lock().await.remove(&watch_account.id);
+                            drop(job);
                             if mail_changed {
                                 emit_account_data(&watch_app, watch_account.id, "mail");
                             }
@@ -7185,12 +7320,10 @@ async fn spawn_initial_mail_sync(
     }
     schedule_start_realtime(app);
     spawn_auxiliary_account(app, state, &core, account.clone()).await;
-    let mut syncing = state.syncing.lock().await;
-    if !syncing.insert(account.id) {
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let Some(job) = AccountJob::start(&state.syncing, (generation, account.id)).await else {
         return;
-    }
-    drop(syncing);
-    let sync_set = state.syncing.clone();
+    };
     let sync_app = app.clone();
     let sync_mail_failures = state.mail_failures.clone();
     let _ = app.emit(
@@ -7198,9 +7331,14 @@ async fn spawn_initial_mail_sync(
         serde_json::json!({"account_id": account.id, "scope": "mail", "status": "syncing"}),
     );
     tokio::spawn(async move {
+        let running = sync_app.state::<AppState>();
+        let _storage = running.storage_work.read().await;
+        if running.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
         let mail_result = core.accounts.sync_initial_mail_account(&account).await;
         if matches!(mail_result, Err(truemail_core::Error::AccountWorkBusy)) {
-            sync_set.lock().await.remove(&account.id);
+            drop(job);
             settle_deferred_mail_status(&sync_app, account.id);
             return;
         }
@@ -7244,7 +7382,7 @@ async fn spawn_initial_mail_sync(
         };
         sync_state["mail_finished_at"] = mail_finished_at.into();
         let _ = sync_app.emit("truemail-sync-state", sync_state);
-        sync_set.lock().await.remove(&account.id);
+        drop(job);
         emit_account_data(&sync_app, account.id, "mail");
         if mail_result.is_ok() {
             schedule_body_prefetch(&sync_app, core, account.id);
