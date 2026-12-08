@@ -442,8 +442,11 @@ pub fn keys_initialized() -> Result<bool> {
 
 pub fn remove_installation_keys() -> Result<()> {
     remove_installation_key_material()?;
-    delete_credential(DATA_DIR_KEYCHAIN_KEY)?;
-    Ok(())
+    remove_stored_data_dir()
+}
+
+pub fn remove_stored_data_dir() -> Result<()> {
+    delete_credential(DATA_DIR_KEYCHAIN_KEY)
 }
 
 /// Удалить ключи новой установки, сохранив ранее выбранный каталог базы.

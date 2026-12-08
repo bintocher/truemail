@@ -5249,6 +5249,15 @@ impl Db {
             .await
     }
 
+    pub async fn read_event_snapshot(&self, reference: &str) -> Result<String> {
+        let blobs = self.blobs.clone();
+        let reference = reference.to_owned();
+        self.message_file_task(move || {
+            String::from_utf8(blobs.get(&reference)?).map_err(|_| crate::Error::EditConflict)
+        })
+        .await
+    }
+
     /// Извлечь содержимое вложения по индексу (Attachment.id) из raw-MIME письма.
     /// Возвращает (имя файла, mime-тип, байты).
     pub async fn attachment_bytes(
@@ -5328,7 +5337,7 @@ impl Db {
         let rows: Vec<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
             "{PAGE} SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
-                    categories, url, organizer, sequence, remote_url, etag
+                    categories, url, organizer, sequence, remote_url, etag, ical_ref
              FROM event_page ORDER BY dtstart, id",
         )))
         .bind(limit)
@@ -5414,7 +5423,7 @@ impl Db {
         let Some(row): Option<EventRow> = sqlx::query_as(
             "SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
-                    categories, url, organizer, sequence, remote_url, etag
+                    categories, url, organizer, sequence, remote_url, etag, ical_ref
              FROM events WHERE id=?",
         )
         .bind(event_id)
@@ -10411,6 +10420,18 @@ struct EventRow {
     sequence: i64,
     remote_url: Option<String>,
     etag: Option<String>,
+    ical_ref: Option<String>,
+}
+
+pub fn event_edit_version(
+    etag: Option<&str>,
+    remote_url: Option<&str>,
+    ical_ref: Option<&str>,
+) -> Option<String> {
+    etag.map(str::to_owned).or_else(|| {
+        remote_url.filter(|url| url.starts_with("https://") || url.starts_with("http://"))?;
+        Some(format!("ical:{}", ical_ref?))
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -10445,7 +10466,11 @@ impl From<EventRow> for Event {
             id: Some(row.id),
             calendar_id: row.calendar_id,
             uid: row.uid,
-            edit_version: row.etag,
+            edit_version: event_edit_version(
+                row.etag.as_deref(),
+                row.remote_url.as_deref(),
+                row.ical_ref.as_deref(),
+            ),
             summary: row.summary,
             description,
             location: row.location,

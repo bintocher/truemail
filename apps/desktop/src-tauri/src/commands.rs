@@ -2129,11 +2129,28 @@ pub async fn bootstrap_status(state: State<'_, AppState>) -> CmdResult<Bootstrap
 
 use truemail_core::storage::INSTALLATION_DATABASE_FILES;
 
+fn ensure_archive_destination_empty(path: &std::path::Path) -> std::io::Result<()> {
+    for name in INSTALLATION_DATABASE_FILES.iter().copied().chain(["blobs"]) {
+        match path.join(name).symlink_metadata() {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "в выбранной папке уже есть данные truemail",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Блокировка остаётся у попытки до удаления её ресурсов или открытия ядра.
 struct StorageInstallation {
     _storage: tokio::sync::OwnedRwLockWriteGuard<()>,
     new_database: Option<PathBuf>,
     new_keys: bool,
+    previous_path: Option<Option<PathBuf>>,
 }
 
 impl StorageInstallation {
@@ -2146,19 +2163,30 @@ impl StorageInstallation {
             _storage: storage,
             new_database: None,
             new_keys: false,
+            previous_path: None,
         })
+    }
+
+    fn remember_target(&mut self, path: &std::path::Path) -> CmdResult<()> {
+        if truemail_core::crypto::keys_initialized()? {
+            return Err(api_error("В системном хранилище уже есть ключи truemail"));
+        }
+        let previous = truemail_core::crypto::load_data_dir()?;
+        truemail_core::crypto::store_data_dir(path)?;
+        self.previous_path = Some(previous);
+        Ok(())
     }
 
     fn reserve_database(&mut self, path: &std::path::Path) -> CmdResult<()> {
         let existing =
             || api_error("В выбранной папке уже есть данные truemail. Выберите другую папку.");
-        for name in INSTALLATION_DATABASE_FILES.iter().copied().chain(["blobs"]) {
-            match path.join(name).symlink_metadata() {
-                Ok(_) => return Err(existing()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(truemail_core::Error::from(error).into()),
+        ensure_archive_destination_empty(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                existing()
+            } else {
+                truemail_core::Error::from(error).into()
             }
-        }
+        })?;
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2174,23 +2202,13 @@ impl StorageInstallation {
         Ok(())
     }
 
-    async fn finish(
-        mut self,
-        app: &AppHandle,
-        state: &AppState,
-        path: &std::path::Path,
-        core: Core,
-    ) -> CmdResult<()> {
+    async fn finish(mut self, app: &AppHandle, state: &AppState, core: Core) -> CmdResult<()> {
         let mut current = state.core.write().await;
-        if let Err(error) = truemail_core::crypto::store_data_dir(path) {
-            drop(current);
-            core.db.close().await;
-            return Err(error.into());
-        }
         let core = Arc::new(core);
         *current = Some(core.clone());
         self.new_database = None;
         self.new_keys = false;
+        self.previous_path = None;
         drop(current);
         spawn_charset_repair(core);
         schedule_start_realtime(app);
@@ -2207,6 +2225,18 @@ impl Drop for StorageInstallation {
                 error_kind = error.code(),
                 "не удалось удалить ключи незавершённой установки"
             );
+        }
+        if let Some(previous) = self.previous_path.take() {
+            let result = match previous {
+                Some(path) => truemail_core::crypto::store_data_dir(&path),
+                None => truemail_core::crypto::remove_stored_data_dir(),
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    error_kind = error.code(),
+                    "не удалось восстановить путь незавершённой установки"
+                );
+            }
         }
         if let Some(path) = self.new_database.take() {
             for name in INSTALLATION_DATABASE_FILES {
@@ -2267,6 +2297,7 @@ mod storage_installation_tests {
             _storage: lock.clone().write_owned().await,
             new_database: None,
             new_keys: false,
+            previous_path: None,
         };
 
         assert!(installation.reserve_database(&directory).is_err());
@@ -2283,6 +2314,7 @@ mod storage_installation_tests {
             _storage: lock.clone().write_owned().await,
             new_database: None,
             new_keys: false,
+            previous_path: None,
         };
         installation.reserve_database(&directory).unwrap();
         assert!(database.is_file());
@@ -2312,6 +2344,7 @@ pub async fn initialize_storage(
         message: format!("Не удалось создать папку данных: {error}"),
     })?;
     installation.reserve_database(&path)?;
+    installation.remember_target(&path)?;
     truemail_core::crypto::initialize_keys_from_entropy(&entropy)?;
     installation.new_keys = true;
     drop(entropy);
@@ -2328,7 +2361,7 @@ pub async fn initialize_storage(
         initialized.db.close().await;
         return Err(error.into());
     }
-    installation.finish(&app, &state, &path, initialized).await
+    installation.finish(&app, &state, initialized).await
 }
 
 #[tauri::command]
@@ -2382,6 +2415,7 @@ pub async fn restore_key_backup(
             message: "В выбранной папке нет truemail.db".into(),
         });
     }
+    installation.remember_target(&data_dir)?;
     let installation = tokio::task::spawn_blocking(move || {
         let serialized = std::fs::read_to_string(&backup_path)
             .map_err(|error| api_error(format!("Не удалось прочитать резервную копию: {error}")))?;
@@ -2402,7 +2436,7 @@ pub async fn restore_key_backup(
             ),
         })?;
     crate::window_behavior::load_settings(&state, &opened.db).await;
-    installation.finish(&app, &state, &data_dir, opened).await
+    installation.finish(&app, &state, opened).await
 }
 
 #[tauri::command]
@@ -4311,6 +4345,7 @@ pub async fn create_event(
                 uid: key.as_deref(),
                 remote_url: None,
                 etag: None,
+                calendar_snapshot: None,
             },
             &input,
         )
@@ -4331,8 +4366,15 @@ pub async fn update_event(
 ) -> CmdResult<()> {
     let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
-    let row: (i64, String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT c.account_id, c.url, e.uid, e.remote_url, e.etag
+    let row: (
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT c.account_id, c.url, e.uid, e.remote_url, e.etag, e.ical_ref
          FROM events e JOIN calendars c ON c.id=e.calendar_id WHERE e.id=?",
     )
     .bind(event_id)
@@ -4340,7 +4382,19 @@ pub async fn update_event(
     .await
     .map_err(truemail_core::Error::from)?
     .ok_or(truemail_core::Error::EditConflict)?;
-    truemail_core::account::verify_edit_version(expected_version.as_deref(), row.4.as_deref())?;
+    let edit_version = truemail_core::storage::repo::event_edit_version(
+        row.4.as_deref(),
+        row.3.as_deref(),
+        row.5.as_deref(),
+    );
+    truemail_core::account::verify_edit_version(
+        expected_version.as_deref(),
+        edit_version.as_deref(),
+    )?;
+    let snapshot = match (row.4.as_deref(), row.5.as_deref()) {
+        (None, Some(reference)) => Some(core.db.read_event_snapshot(reference).await?),
+        _ => None,
+    };
     let account = account_by_id(&core, row.0).await?;
     // Через AccountManager, а не свободной функцией: для Exchange нужны
     // ews_url и username из аккаунта, которых у свободной функции нет.
@@ -4351,7 +4405,8 @@ pub async fn update_event(
             RemoteObject {
                 uid: row.2.as_deref(),
                 remote_url: row.3.as_deref(),
-                etag: expected_version.as_deref(),
+                etag: row.4.as_deref(),
+                calendar_snapshot: snapshot.as_deref(),
             },
             &input,
         )
@@ -4438,6 +4493,7 @@ pub async fn respond_to_event(
                 uid: context.event.uid.as_deref(),
                 remote_url: context.remote_url.as_deref(),
                 etag: context.etag.as_deref(),
+                calendar_snapshot: None,
             },
             &context.event,
             response,
@@ -4534,6 +4590,7 @@ pub async fn create_contact(
                 uid: key.as_deref(),
                 remote_url: None,
                 etag: None,
+                calendar_snapshot: None,
             },
             &input,
         )
@@ -4586,6 +4643,7 @@ pub async fn update_contact(
                 uid: row.1.as_deref(),
                 remote_url: row.2.as_deref(),
                 etag: expected_version.as_deref(),
+                calendar_snapshot: None,
             },
             &input,
         )
@@ -4705,11 +4763,7 @@ pub async fn move_storage(
     std::fs::create_dir_all(&target).map_err(|e| ApiError {
         message: format!("Не удалось создать папку: {e}"),
     })?;
-    if target.join("truemail.db").exists() || target.join("blobs").exists() {
-        return Err(ApiError {
-            message: "В выбранной папке уже есть данные truemail".into(),
-        });
-    }
+    ensure_archive_destination_empty(&target).map_err(|error| api_error(error.to_string()))?;
     let current = core(&state).await?;
     let sending: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM outbox_ops WHERE status='processing' AND op_kind IN ('send','append_sent'))",
@@ -4799,12 +4853,7 @@ fn copy_storage_for_move(
         if has_blobs {
             copy_dir(&source.join("blobs"), &staging.join("blobs"))?;
         }
-        if target.join("blobs").exists() || target.join("truemail.db").exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "в целевом каталоге появились данные",
-            ));
-        }
+        ensure_archive_destination_empty(target)?;
         if has_blobs {
             std::fs::rename(staging.join("blobs"), target.join("blobs"))?;
         }
@@ -5285,7 +5334,7 @@ pub async fn sync_accounts(app: AppHandle, state: State<'_, AppState>) -> CmdRes
                     reset_mail_failures(&sync_mail_failures, account.id).await;
                     let warnings =
                         sync_warning_values(&account, "mail", &result.warnings, &attempted_at);
-                    serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "warnings": warnings, "retries_exhausted": false})
+                    serde_json::json!({"account_id": account.id, "scope": "mail", "status": "ready", "all_mail_folders": true, "warnings": warnings, "retries_exhausted": false})
                 }
                 Err(error) => {
                     let safe_error =

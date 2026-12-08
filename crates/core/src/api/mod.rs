@@ -1067,7 +1067,7 @@ fn tool_schema(name: &str) -> Value {
             json!({"type":"object","properties":{"folder_id":{"type":"integer"}},"required":["folder_id"]}),
         ),
         "send" => {
-            json!({"type":"object","required":["account_id","to"],"properties":{
+            json!({"type":"object","required":["account_id"],"properties":{
                 "account_id":{"type":"integer"},"to":{"type":"array","items":{"type":"string"}},
                 "cc":{"type":"array","items":{"type":"string"}},"bcc":{"type":"array","items":{"type":"string"}},
                 "subject":{"type":"string"},"body_text":{"type":"string"},"body_html":{"type":["string","null"]},

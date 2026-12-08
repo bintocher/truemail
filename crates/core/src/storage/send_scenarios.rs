@@ -1005,6 +1005,11 @@ async fn external_send_reuses_its_key_before_and_after_delivery() {
         assert_eq!(receipt["duplicate"], true);
     }
     assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    let cc_only = result(http.post(&url).bearer_auth(token).json(&serde_json::json!({
+        "account_id":account,"cc":["copy@example.test"],"subject":"Copy only",
+    })))
+    .await;
+    assert_eq!(cc_only["status"], "pending");
     resumed.stop().await;
     db.close().await;
 }
@@ -1208,6 +1213,49 @@ async fn delivered_message_becomes_a_copy_append_before_the_copy_is_attempted() 
         db.blobs.references().expect("перечень объектов").is_empty(),
         "после успеха хранилище письма не держит"
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn accepted_smtp_delivery_recovers_after_a_persistent_database_write_failure() {
+    let mut db = open_test_db("send-confirmation-recovery").await;
+    let email = "owner@example.test";
+    let account = seed_account(&db, email).await;
+    let queued = db
+        .queue_outgoing_send(account, letter(email), SEND_ORIGIN_ORDINARY, None, 0)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER reject_confirmation BEFORE UPDATE OF op_kind ON outbox_ops
+                 WHEN new.op_kind='append_sent' BEGIN SELECT RAISE(FAIL,'confirmation unavailable'); END")
+        .execute(&db.write_pool).await.unwrap();
+    let backend = FakeBackend::failing_append(&db);
+    assert_eq!(transmit(&db, account, email, &backend).await, 1);
+    assert_eq!(backend.sends(), 1);
+    assert_eq!(kind_of(&db, queued.operation_id).await, "send");
+    db.reopen().await;
+    assert_eq!(
+        status_of(&db, queued.operation_id).await,
+        SEND_STATUS_PROCESSING
+    );
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    sqlx::query("DROP TRIGGER reject_confirmation")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    let (protected, restored) = db.recover_send_receipts(Some(account)).await.unwrap();
+    assert!(protected.is_empty());
+    assert_eq!(restored, 1);
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    let copy = db
+        .claim_outbox_operations(account, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(copy.op_kind, "append_sent");
+    let payload: SendPayload = serde_json::from_str(&copy.payload).unwrap();
+    assert_eq!(db.sent_append_bytes(&payload).await.unwrap(), b"MIME-BYTES");
+    assert_eq!(backend.sends(), 1);
     db.close().await;
 }
 

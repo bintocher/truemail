@@ -263,7 +263,14 @@ fn winhttp_failure(message: &str) -> Option<(ErrorKind, &'static str)> {
 
 fn backend_error(kind: &str, message: impl ToString) -> Error {
     let message = message.to_string();
-    let backend = format!("ews-{kind}");
+    let backend = if ["0x80072ee7", "0x80072efd"]
+        .iter()
+        .any(|code| message.trim().eq_ignore_ascii_case(code))
+    {
+        "ews-connect".to_owned()
+    } else {
+        format!("ews-{kind}")
+    };
     // Код транспорта остаётся в тексте: поддержке он нужен, а человеку рядом
     // с ним стоит причина словами.
     match winhttp_failure(&message) {
@@ -271,6 +278,16 @@ fn backend_error(kind: &str, message: impl ToString) -> Error {
             Error::classified_backend(backend, error_kind, format!("{reason} ({message})"))
         }
         None => Error::Backend { backend, message },
+    }
+}
+
+fn ews_send_failure(error: Error) -> super::SendFailure {
+    if error.backend() == Some("ews-connect") {
+        super::SendFailure::before_handoff(error)
+    } else if error.kind() == ErrorKind::NetworkUnavailable {
+        super::SendFailure::after_handoff(error)
+    } else {
+        super::request_failure(error)
     }
 }
 
@@ -640,8 +657,10 @@ fn change_ids(xml: &str, item_kind: &str) -> Result<(Vec<String>, Vec<String>)> 
             continue;
         };
         if action.tag_name().name() == "Delete" {
+            changed.remove(id);
             deleted.insert(id.to_owned());
         } else {
+            deleted.remove(id);
             changed.insert(id.to_owned());
         }
     }
@@ -911,7 +930,10 @@ impl EwsBackend {
             );
             let response = self.soap(password, "SyncFolderHierarchy", &body).await?;
             state = Some(sync_state(&response)?);
-            let (_, page_deleted) = change_ids(&response, "FolderId")?;
+            let (page_changed, page_deleted) = change_ids(&response, "FolderId")?;
+            for id in page_changed {
+                deleted.remove(&id);
+            }
             deleted.extend(page_deleted);
             if sync_page_complete(&response, "IncludesLastFolderInRange")? {
                 let mut deleted_folder_ids = deleted.into_iter().collect::<Vec<_>>();
@@ -980,8 +1002,14 @@ impl EwsBackend {
             let response = self.soap(password, "SyncFolderItems", &body).await?;
             state = Some(sync_state(&response)?);
             let (page_changed, page_deleted) = change_ids(&response, "ItemId")?;
-            changed.extend(page_changed);
-            deleted.extend(page_deleted);
+            for id in page_changed {
+                deleted.remove(&id);
+                changed.insert(id);
+            }
+            for id in page_deleted {
+                changed.remove(&id);
+                deleted.insert(id);
+            }
             if sync_page_complete(&response, "IncludesLastItemInRange")? {
                 let mut changed_ids = changed.into_iter().collect::<Vec<_>>();
                 let mut deleted_ids = deleted.into_iter().collect::<Vec<_>>();
@@ -1128,9 +1156,30 @@ impl EwsBackend {
     }
 
     async fn folders(&self, password: &str) -> Result<Vec<DiscoveredFolder>> {
-        let body = r#"<m:FindFolder Traversal="Deep"><m:FolderShape><t:BaseShape>Default</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="folder:ParentFolderId"/></t:AdditionalProperties></m:FolderShape><m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds></m:FindFolder>"#;
-        let response = self.soap(password, "FindFolder", body).await?;
-        parse_folders(&response)
+        let mut folders = Vec::new();
+        let mut offset = 0;
+        for _ in 0..1000 {
+            let body = format!(
+                r#"<m:FindFolder Traversal="Deep"><m:FolderShape><t:BaseShape>Default</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="folder:ParentFolderId"/></t:AdditionalProperties></m:FolderShape><m:IndexedPageFolderView MaxEntriesReturned="100" Offset="{offset}" BasePoint="Beginning"/><m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds></m:FindFolder>"#
+            );
+            let response = self.soap(password, "FindFolder", &body).await?;
+            let document =
+                Document::parse(&response).map_err(|error| backend_error("xml", error))?;
+            let root = document
+                .descendants()
+                .find(|node| node.has_tag_name("RootFolder"))
+                .ok_or_else(|| backend_error("folders", "Exchange не вернул страницу папок"))?;
+            let next = next_find_page(root, offset, "folders")?;
+            folders.extend(parse_folders(&response)?);
+            let Some(next) = next else {
+                return Ok(folders);
+            };
+            offset = next;
+        }
+        Err(backend_error(
+            "folders",
+            "Exchange не завершил выдачу папок",
+        ))
     }
 
     async fn discover_incremental(
@@ -1882,22 +1931,33 @@ fn archive_item_page(xml: &str, offset: usize) -> Result<(Vec<String>, Option<us
         .descendants()
         .find(|node| node.has_tag_name("RootFolder"))
         .ok_or_else(|| backend_error("archive", "Exchange не вернул страницу архива"))?;
+    Ok((
+        item_ids_under(root),
+        next_find_page(root, offset, "archive")?,
+    ))
+}
+
+fn next_find_page(
+    root: roxmltree::Node<'_, '_>,
+    offset: usize,
+    scope: &str,
+) -> Result<Option<usize>> {
     let next = match root.attribute("IncludesLastItemInRange") {
         Some("true" | "1") => None,
         Some("false" | "0") => Some(
             root.attribute("IndexedPagingOffset")
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|next| *next > offset)
-                .ok_or_else(|| backend_error("archive", "Exchange не продвинул страницу архива"))?,
+                .ok_or_else(|| backend_error(scope, "Exchange не продвинул страницу"))?,
         ),
         _ => {
             return Err(backend_error(
-                "archive",
-                "Exchange не подтвердил полноту страницы архива",
+                scope,
+                "Exchange не подтвердил полноту страницы",
             ));
         }
     };
-    Ok((item_ids_under(root), next))
+    Ok(next)
 }
 
 async fn collect_archive_ids<F>(
@@ -3830,15 +3890,7 @@ impl MailBackend for EwsBackend {
         let response = self
             .soap(credential, "CreateItem", &body)
             .await
-            .map_err(|error| {
-                // Один и тот же код WinHTTP охватывает отказ соединения и
-                // обрыв после передачи запроса.
-                if error.kind() == ErrorKind::NetworkUnavailable {
-                    super::SendFailure::after_handoff(error)
-                } else {
-                    super::request_failure(error)
-                }
-            })?;
+            .map_err(ews_send_failure)?;
         let confirmed = roxmltree::Document::parse(&response).is_ok_and(|document| {
             document.descendants().any(|node| {
                 node.has_tag_name("CreateItemResponseMessage")
@@ -3989,6 +4041,15 @@ impl EwsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_ews_change_determines_if_the_item_is_present() {
+        let xml = r#"<Changes><Update><ItemId Id="gone"/></Update><Delete><ItemId Id="gone"/></Delete>
+                   <Delete><ItemId Id="here"/></Delete><Create><ItemId Id="here"/></Create></Changes>"#;
+        let (changed, deleted) = change_ids(xml, "ItemId").unwrap();
+        assert_eq!(changed, ["here"]);
+        assert_eq!(deleted, ["gone"]);
+    }
 
     #[cfg(windows)]
     #[test]

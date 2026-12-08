@@ -91,10 +91,8 @@ type OAuthSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStrea
 const MESSAGE_FETCH_ITEMS: &str = "(UID BODY.PEEK[] FLAGS RFC822.SIZE INTERNALDATE)";
 const MESSAGE_PREVIEW_ITEMS: &str =
     "(UID BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048> FLAGS RFC822.SIZE INTERNALDATE)";
-/// Запас UID к странице догрузки: SEARCH отбирает по дню, поэтому в начало окна
-/// попадают письма дня курсора, которые ещё не прошли границу. При нехватке
-/// окно расширяется.
-const OLDER_PROBE_MARGIN: usize = 200;
+/// Число заголовков в одной проверке дат при догрузке архива.
+const ARCHIVE_DATE_BATCH: usize = 512;
 
 fn uid_set(uids: &[u32]) -> String {
     let mut sorted = uids.to_vec();
@@ -2680,7 +2678,7 @@ async fn fetch_header_dates<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug 
 /// Отобрать UID писем с датой курсора или старше. SEARCH отбирает по дню, так что
 /// письма дня курсора приходят вместе с более новыми - точную границу проверяем
 /// по заголовку Date (дешёвый FETCH без тела). Возвращает не больше `limit`
-/// самых свежих подходящих; окно расширяется, пока страница не набрана.
+/// самых свежих подходящих после просмотра всех потенциальных кандидатов.
 async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     session: &mut async_imap::Session<S>,
     folder_path: &str,
@@ -2691,15 +2689,12 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
     if uids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut window = limit + OLDER_PROBE_MARGIN;
+    let mut matched = Vec::new();
     // Забираем только заголовок Date - это десятки байт на письмо против
     // килобайтов у полного заголовка. Если сервер ответил без него, повторяем
     // запрос полной секцией: остаться без даты значит потерять границу страницы.
     let mut items = "(UID BODY.PEEK[HEADER.FIELDS (DATE)])";
-    loop {
-        let probe = &uids[uids.len().saturating_sub(window)..];
-        // Окно доходит до всей папки, поэтому спрошенные UID держим множеством:
-        // поиск по срезу на сотне тысяч писем стоил бы квадрата сравнений.
+    for probe in uids.chunks(ARCHIVE_DATE_BATCH) {
         let asked = probe
             .iter()
             .copied()
@@ -2718,41 +2713,34 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
             items = "(UID BODY.PEEK[HEADER])";
             fetched = fetch_header_dates(session, folder_path, probe, items).await?;
         }
-        let mut matched = fetched
-            .iter()
-            .filter_map(|fetch| {
-                let uid = fetch.uid?;
-                // Сервер шлёт в тот же поток обновления флагов по чужим письмам -
-                // берём только то, что сами спрашивали.
-                if !asked.contains(&uid) {
-                    return None;
-                }
-                match header_date(fetch) {
-                    Some(date) if date > cursor => None,
-                    Some(date) => Some((date, uid)),
-                    // Заголовок не прочитался - письмо берём: повторная запись
-                    // безвредна (save_discovered_messages идемпотентен), потеря
-                    // письма - нет. Ключом даём начало эпохи, чтобы такие письма
-                    // уходили в конец очереди и не вытесняли датированные из
-                    // страницы на каждом заходе.
-                    None => Some((chrono::DateTime::UNIX_EPOCH.fixed_offset(), uid)),
-                }
-            })
-            .collect::<Vec<_>>();
-        // Страница - самые свежие по дате письма, а не по UID: после переноса
-        // или копирования письма старое письмо может иметь наибольший UID, и
-        // отбор по UID уводил курсор далеко в прошлое, пропуская весь диапазон.
-        matched.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-        if matched.len() >= limit || probe.len() == uids.len() {
-            let start = matched.len().saturating_sub(limit);
-            return Ok(matched
-                .split_off(start)
-                .into_iter()
-                .map(|(_, uid)| uid)
-                .collect());
-        }
-        window = window.saturating_mul(4);
+        matched.extend(fetched.iter().filter_map(|fetch| {
+            let uid = fetch.uid?;
+            // Сервер шлёт в тот же поток обновления флагов по чужим письмам -
+            // берём только то, что сами спрашивали.
+            if !asked.contains(&uid) {
+                return None;
+            }
+            match header_date(fetch) {
+                Some(date) if date > cursor => None,
+                Some(date) => Some((date, uid)),
+                // Заголовок не прочитался - письмо берём: повторная запись
+                // безвредна (save_discovered_messages идемпотентен), потеря
+                // письма - нет. Ключом даём начало эпохи, чтобы такие письма
+                // уходили в конец очереди и не вытесняли датированные из
+                // страницы на каждом заходе.
+                None => Some((chrono::DateTime::UNIX_EPOCH.fixed_offset(), uid)),
+            }
+        }));
     }
+    // Недавно скопированное старое письмо может иметь UID больше всех новых.
+    matched.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    matched.dedup();
+    let start = matched.len().saturating_sub(limit);
+    Ok(matched
+        .into_iter()
+        .skip(start)
+        .map(|(_, uid)| uid)
+        .collect())
 }
 
 /// Догрузить ещё не известные письма, включая письма с датой курсора.

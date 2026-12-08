@@ -140,10 +140,29 @@ pub(crate) async fn transmit_with_backend(
             return 0;
         }
     };
+    let raw_for_receipt = match &outcome {
+        SendOutcome::SavedOnServer => None,
+        SendOutcome::NeedsSentAppend(raw) => Some(raw.as_slice()),
+    };
+    let recorded = match db
+        .save_send_receipt(operation.id, &payload, raw_for_receipt)
+        .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            warn_send(
+                account_email,
+                operation.id,
+                &error,
+                "не удалось сохранить отдельное подтверждение доставки",
+            );
+            false
+        }
+    };
     let raw = match outcome {
         SendOutcome::SavedOnServer => {
             if !complete_send(db, account_email, operation.id).await {
-                return 1;
+                return usize::from(recorded);
             }
             None
         }
@@ -160,12 +179,15 @@ pub(crate) async fn transmit_with_backend(
                     &error,
                     "сервер принял письмо, но подтверждение доставки не записано",
                 );
-                return 1;
+                return usize::from(recorded);
             }
             Some(raw)
         }
     };
     record_send_history(db, operation.account_id, &payload).await;
+    if recorded {
+        db.remove_send_receipt(operation.id).await;
+    }
     let Some(raw) = raw else {
         return 1;
     };
@@ -341,7 +363,11 @@ fn warn_send(account_email: &str, operation_id: i64, error: &crate::Error, messa
 
 /// Записать обращения к адресатам подтверждённой отправки и отметку своего
 /// письма (recipient-history.md S-009, S-010, S-014).
-async fn record_send_history(db: &Db, account_id: i64, payload: &crate::model::SendPayload) {
+pub(crate) async fn record_send_history(
+    db: &Db,
+    account_id: i64,
+    payload: &crate::model::SendPayload,
+) {
     let used_at = chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
@@ -3260,6 +3286,10 @@ impl AccountManager {
             return Ok(None);
         };
         let _lifecycle = work.lifecycle.read().await;
+        let (_, restored) = self.db.recover_send_receipts(Some(account.id)).await?;
+        if restored > 0 {
+            return Ok(Some(restored));
+        }
         let Some(operation) = self.db.claim_send_operation(account.id).await? else {
             return Ok(None);
         };

@@ -358,14 +358,17 @@ impl Db {
     /// передачи, в неопределённый итог (S-027). Выполняется при запуске: решение
     /// о повторе остаётся за пользователем.
     pub async fn recover_sending_operations(&self) -> Result<i64> {
+        let (protected, _) = self.recover_send_receipts(None).await?;
         let result = sqlx::query(
             "UPDATE outbox_ops
                 SET status='uncertain', next_attempt_at=NULL,
                     last_error=CASE WHEN op_kind='append_sent'
                         THEN 'программа завершилась во время сохранения копии в Отправленных, итог неизвестен'
                         ELSE 'программа завершилась во время передачи письма, итог неизвестен' END
-              WHERE op_kind IN ('send','append_sent') AND status='processing'",
+              WHERE op_kind IN ('send','append_sent') AND status='processing'
+                AND id NOT IN (SELECT value FROM json_each(?))",
         )
+        .bind(serde_json::to_string(&protected)?)
         .execute(&self.write_pool)
         .await?;
         Ok(result.rows_affected() as i64)

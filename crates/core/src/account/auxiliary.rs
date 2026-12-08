@@ -83,6 +83,7 @@ pub struct RemoteObject<'a> {
     pub uid: Option<&'a str>,
     pub remote_url: Option<&'a str>,
     pub etag: Option<&'a str>,
+    pub calendar_snapshot: Option<&'a str>,
 }
 
 pub fn verify_edit_version(expected: Option<&str>, current: Option<&str>) -> Result<()> {
@@ -638,11 +639,19 @@ async fn write_dav_event(
                 )
             })?
             .to_owned();
-        verify_edit_version(remote.etag, Some(&etag))?;
         let original = response
             .text()
             .await
             .map_err(|error| Error::from_reqwest("caldav", error))?;
+        if let Some(snapshot) = remote.calendar_snapshot {
+            if snapshot.replace("\r\n", "\n").trim_end()
+                != original.replace("\r\n", "\n").trim_end()
+            {
+                return Err(Error::EditConflict);
+            }
+        } else {
+            verify_edit_version(remote.etag, Some(&etag))?;
+        }
         (replace_dav_event(&original, &uid, input)?, Some(etag))
     };
     dav_write(

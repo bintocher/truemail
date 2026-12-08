@@ -5,6 +5,7 @@
 mod blobs;
 mod cache_policy;
 mod composer_draft;
+mod send_receipts;
 #[cfg(any(windows, test))]
 mod uninstall;
 #[cfg(windows)]

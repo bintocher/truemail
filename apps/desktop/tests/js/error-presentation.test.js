@@ -618,6 +618,16 @@ test('частичный успех удаляет прежнюю причину
   assert.equal(entries(app).length,0);
 });
 
+test('полная проверка очищает предупреждение ручного обновления папки', async () => {
+  const app=await errorApp();
+  app.sandbox.window.reportManualRefreshActivity('1:7',[{kind:'timeout',account_id:1}],undefined,10);
+  const sync=app.sandbox.window.handleSyncState;
+  sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:20});
+  assert.equal(entries(app).length,1);
+  sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:30,all_mail_folders:true});
+  assert.equal(entries(app).length,0);
+});
+
 test('S-008: повтор той же ошибки показывает счётчик, а не вторую запись', async () => {
   const app = await errorApp();
   const failure = {kind: 'timeout', account_id: 1, message: 'raw'};

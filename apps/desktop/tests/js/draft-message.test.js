@@ -1200,6 +1200,23 @@ test('подтверждение отправки прежней версии с
   assert.notEqual(newer.request_key, ui.callsOf('sendMessage')[0].args[1]);
 });
 
+test('подтверждение отложенной отправки сразу сохраняет правки новой версии', async () => {
+  let acknowledge;
+  const ui = await openMail({scheduleMessage: () => new Promise(resolve => { acknowledge = resolve; })});
+  await openLetter(ui, 22);
+  ui.byId('threadSendDraft').onclick();
+  await settle();
+  ui.evaluate("setRecipients('compTo',['mate@example.test']);const at=document.getElementById('compSendAt');at.classList.remove('hidden');at.value='2030-01-01T09:00';");
+  const scheduling=ui.byId('compSendLater').onclick();
+  await settle();
+  ui.evaluate("document.getElementById('compSubj').value='Правки отложенного';scheduleDraftSave()");
+  acknowledge({operation_id:501, account_id:1, cancel_until:null, draft_recorded:true});
+  await scheduling;
+  const saved=ui.callsOf('setSetting').filter(call=>call.args[0]==='composer_draft').at(-1);
+  assert.equal(JSON.parse(saved.args[1]).subject,'Правки отложенного');
+  assert.notEqual(JSON.parse(saved.args[1]).request_key,ui.callsOf('scheduleMessage')[0].args[3]);
+});
+
 test('S-036: unsubscribing by email from the list menu preserves the unsent letter', async () => {
   const ui = await openMail({
     getMessage: id => id === 12

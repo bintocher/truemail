@@ -231,11 +231,14 @@
     return withEntries(log, log.entries.filter(entry => !predicate(entry)));
   }
 
-  function resolveSync(log, accountId, scope, finishedAt, unresolvedKinds) {
+  function resolveSync(log, accountId, scope, finishedAt, unresolvedKinds, allMailFolders = false) {
     const entries = log.entries.flatMap(entry => {
       if (unresolvedKinds.has(entry.kind)) return entry;
       if (scope === 'mail' && entry.kind === 'mail_queue_busy' && Number(entry.accountId) === Number(accountId) &&
           entry.time <= finishedAt) return [];
+      if (scope === 'mail' && allMailFolders && entry.time <= finishedAt &&
+          Number(entry.accountId) === Number(accountId) && typeof entry.key === 'string' &&
+          entry.key.startsWith(`${accountId}:`)) return [];
       if (entry.syncScope !== scope || !entry.activeSyncIds?.includes(Number(accountId))) return entry;
       const activeSyncIds = entry.activeSyncIds.filter(id => id !== Number(accountId));
       return activeSyncIds.length ? {...entry, activeSyncIds} : [];

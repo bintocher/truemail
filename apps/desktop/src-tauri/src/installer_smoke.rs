@@ -63,6 +63,11 @@ fn windows_installer_maintains_archive_until_explicit_removal() {
     std::fs::create_dir_all(&data).unwrap();
     let keep = data.join("keep.txt");
     std::fs::write(&keep, b"unrelated").unwrap();
+    let profile = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("ru.gitverse.chernov.truemail");
+    std::fs::create_dir_all(&profile).unwrap();
+    let keep_profile = profile.join("keep-installer-smoke.txt");
+    std::fs::write(&keep_profile, b"unrelated").unwrap();
     install(&installer, &installed, false);
 
     crypto::initialize_keys_from_entropy(&[19_u8; 4096]).unwrap();
@@ -124,6 +129,7 @@ fn windows_installer_maintains_archive_until_explicit_removal() {
     assert!(!data.join("truemail.db").exists());
     assert!(!blob.exists());
     assert!(keep.is_file());
+    assert!(keep_profile.is_file());
     assert!(!crypto::keys_initialized().unwrap());
     assert!(crypto::load_data_dir().unwrap().is_none());
     assert!(SystemSecretStore.read(secret).is_none());

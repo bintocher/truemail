@@ -1,5 +1,6 @@
 use super::INSTALLATION_DATABASE_FILES;
 use super::blobs::is_hex_name;
+use super::send_receipts::{RECEIPT_DIR, owned_receipt_name};
 use crate::{Error, Result};
 use std::fs;
 use std::io::ErrorKind;
@@ -82,6 +83,17 @@ impl ArchiveFiles {
         };
         let blobs = archive.root.join("blobs");
         if expect_entry(&blobs, true)? {
+            let receipts = blobs.join(RECEIPT_DIR);
+            if expect_entry(&receipts, true)? {
+                for entry in fs::read_dir(&receipts)? {
+                    let entry = entry?;
+                    if entry.file_name().to_str().is_some_and(owned_receipt_name) {
+                        expect_entry(&entry.path(), false)?;
+                        archive.files.push(entry.path());
+                    }
+                }
+                archive.directories.push(receipts);
+            }
             for entry in fs::read_dir(&blobs)? {
                 let entry = entry?;
                 let prefix = entry.file_name();

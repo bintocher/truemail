@@ -19,6 +19,9 @@ pub struct BlobStore {
 }
 
 impl BlobStore {
+    pub(super) fn receipt_dir(&self) -> PathBuf {
+        self.root.join(super::send_receipts::RECEIPT_DIR)
+    }
     pub fn new(root: PathBuf, crypto: Arc<StorageCrypto>) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
         Ok(Self {

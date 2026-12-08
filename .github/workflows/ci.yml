@@ -77,10 +77,13 @@ jobs:
           cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
           (cd apps/desktop/src-tauri && cargo tauri build --config tauri.unsigned.conf.json --bundles deb,rpm,appimage)
           set -- target/release/bundle/appimage/*.AppImage
-          test "$#" -eq 1 && test -f "$1"
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo 'Ожидался один пакет AppImage' >&2
+            exit 1
+          fi
           appimage="$PWD/$1"
-          dpkg-deb --fsys-tarfile target/release/bundle/deb/*.deb | tar -tf - | grep -Fx './usr/bin/truemail'
-          rpm -qlp target/release/bundle/rpm/*.rpm | grep -Fx '/usr/bin/truemail'
+          dpkg-deb --fsys-tarfile target/release/bundle/deb/*.deb | tar -tf - | grep -Ex '(\./)?usr/bin/truemail'
+          rpm -qlp target/release/bundle/rpm/*.rpm | grep -Ex '/(usr/)?bin/truemail'
           scratch=$(mktemp -d)
           trap 'rm -f -- "$scratch/update.key" "$scratch/update.key.pub"' EXIT
           (cd "$scratch" && "$appimage" --appimage-extract > /dev/null && test -f squashfs-root/usr/bin/truemail)

@@ -459,7 +459,8 @@ function currentSyncOutcomeTime(state,scope){
 function resolveActivitySync(scope,state,finishedAt,unresolvedKinds){
   if(state.account_id==null)return;
   rememberSyncToast(scope,{account_id:state.account_id,status:'ready',unresolvedKinds});
-  activityLog=activityModel.resolveSync(activityLog,state.account_id,scope,finishedAt,unresolvedKinds);
+  activityLog=activityModel.resolveSync(activityLog,state.account_id,scope,finishedAt,unresolvedKinds,
+    state.all_mail_folders===true&&unresolvedKinds.size===0);
 }
 window.handleSyncState=function(state){
   if(!state)return;
@@ -1465,8 +1466,9 @@ async function settleDraftLink(){
   if(draftLinkCheck&&draftLinkCheck.generation===composerGeneration)await draftLinkCheck.check;
 }
 // Когда очередь приняла прежнюю версию, сразу сохраняем правки или новое письмо.
-function saveLetterOfEditor(){
-  if(letterHandedOver(composerGeneration)||!composerHasContent())return;
+function saveLetterOfEditor(acceptedGeneration){
+  if(composerGeneration===handedOverGeneration||
+    (composerGeneration===handingOverGeneration&&composerGeneration!==acceptedGeneration)||!composerHasContent())return;
   return saveDraftNow().catch(error=>{window.tm?.uiLog?.(`the letter of the editor was not saved after another letter went out: ${error?.message||error}`);});
 }
 // The generation of the editor whose letter the queue has already taken, and the
@@ -1536,7 +1538,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
     handedOverGeneration=generation;
     clearTimeout(draftSaveTimer);
     resetComposer();showView('mailView');
-  }else finalized=saveLetterOfEditor();
+  }else finalized=saveLetterOfEditor(generation);
   showUndoSendCard(queued,request);
   if(sentDraft!==null)draftQueued(sentDraft,queued?.draft_recorded,queued?.draft_cleanup_failed);
   await finalized;
@@ -1571,7 +1573,7 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
         draftBeingSent=null;
         status.textContent=L(`Запланировано (задача ${id})`,`Scheduled (task ${id})`);status.dataset.kind='success';
         setTimeout(()=>{if(ownsEditorVersion(generation,key)){resetComposer();showView('mailView');}},700);
-      }else await saveLetterOfEditor();
+      }else await saveLetterOfEditor(generation);
     }catch(error){if(generation!==composerGeneration)return;status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}
   }finally{if(handingOverGeneration===generation)handingOverGeneration=null;}
 });

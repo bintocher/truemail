@@ -1143,7 +1143,7 @@ impl JmapBackend {
             )
             .await
             .map_err(super::request_failure)?;
-        confirm_submission(&submission).map_err(super::SendFailure::after_handoff)
+        confirm_submission(&submission)
     }
 }
 
@@ -1429,19 +1429,25 @@ impl MailBackend for JmapBackend {
                 .ids
                 .into_iter()
                 .filter(|id| !known.contains(id))
-                .take(limit)
                 .collect::<Vec<_>>();
-            return self
-                .discover_messages(
-                    &session,
-                    credential,
-                    account_id,
-                    &ids,
-                    Some(folder_path),
-                    None,
-                )
-                .await
-                .map(|(messages, _)| messages);
+            let mut messages = Vec::new();
+            for chunk in ids.chunks(limit) {
+                let (batch, _) = self
+                    .discover_messages(
+                        &session,
+                        credential,
+                        account_id,
+                        chunk,
+                        Some(folder_path),
+                        None,
+                    )
+                    .await?;
+                messages.extend(batch.into_iter().take(limit - messages.len()));
+                if messages.len() == limit {
+                    break;
+                }
+            }
+            return Ok(messages);
         }
         let before = crate::storage::repo::parse_utc_time(before)
             .ok_or_else(|| Error::AccountConfig("JMAP: неверная дата догрузки".into()))?
@@ -1575,15 +1581,25 @@ fn confirm_updated(args: &Value, request: &Value) -> Result<()> {
     Ok(())
 }
 
-fn confirm_submission(response: &Value) -> Result<()> {
-    let args = named_method_args(response, "submission", "EmailSubmission/set")?;
-    ensure_set_succeeded(args, "EmailSubmission/set")?;
-    let id = required_string(&args["created"]["send"], "id")?;
+fn confirm_submission(response: &Value) -> std::result::Result<(), super::SendFailure> {
+    let args = named_method_args(response, "submission", "EmailSubmission/set")
+        .map_err(super::SendFailure::after_handoff)?;
+    if let Err(error) = ensure_set_succeeded(args, "EmailSubmission/set") {
+        return Err(
+            if args["notCreated"]["send"].is_object() && args["created"]["send"].is_null() {
+                super::SendFailure::before_handoff(error)
+            } else {
+                super::SendFailure::after_handoff(error)
+            },
+        );
+    }
+    let id = required_string(&args["created"]["send"], "id")
+        .map_err(super::SendFailure::after_handoff)?;
     if id.is_empty() {
-        return Err(backend_error(
+        return Err(super::SendFailure::after_handoff(backend_error(
             "submission",
             "сервер вернул пустой идентификатор отправки",
-        ));
+        )));
     }
     Ok(())
 }
