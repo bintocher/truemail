@@ -103,8 +103,7 @@ fn windows_installer_maintains_archive_until_explicit_removal() {
 }
 
 fn tempfile_path(parent: &Path) -> std::path::PathBuf {
-    use rand::Rng as _;
-    let name = format!("truemail-installer-{:x}", rand::rng().random::<u128>());
+    let name = format!("truemail-installer-{:x}", rand::random::<u128>());
     let path = parent.join(name);
     std::fs::create_dir(&path).unwrap();
     path
