@@ -424,20 +424,17 @@ impl Db {
                 .unwrap_or_else(|| format!("local:{}", row.id));
             // S-053: повторный разбор того же письма пользуется уже созданной
             // записью ответа и второй отправки не ставит.
-            let inserted = sqlx::query(
+            let reply_id: Option<i64> = sqlx::query_scalar(
                 "INSERT OR IGNORE INTO out_of_office_replies(account_id, recipient_key,
                                                              source_message_key, state)
-                 VALUES(?, ?, ?, 'queued')",
+                 VALUES(?, ?, ?, 'queued') RETURNING id",
             )
             .bind(row.account_id)
             .bind(&key)
             .bind(&source_key)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            if inserted.rows_affected() == 0 {
-                continue;
-            }
-            let reply_id = inserted.last_insert_rowid();
+            let Some(reply_id) = reply_id else { continue };
             // S-048, S-052: окно молчания проверяется запросом внутри той же
             // неделимой операции - ограничение схемы не может зависеть от
             // текущего времени.

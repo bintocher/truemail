@@ -32,6 +32,7 @@ sha2.workspace = true
 anyhow.workspace = true
 rfd.workspace = true
 sqlx.workspace = true
+sqlx-turso-core.workspace = true
 chrono.workspace = true
 rand.workspace = true
 zeroize.workspace = true

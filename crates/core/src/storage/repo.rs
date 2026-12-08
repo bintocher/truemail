@@ -665,7 +665,7 @@ impl Db {
         Ok(())
     }
 
-    /// Remove files no longer reachable from SQLite and report broken links.
+    /// Remove files no longer reachable from the database and report broken links.
     /// Run before background synchronization starts, so the reference snapshot
     /// cannot race a writer.
     pub async fn garbage_collect_blobs(&self) -> Result<(usize, Vec<String>)> {
@@ -683,6 +683,92 @@ impl Db {
             }
         }
         Ok((removed, missing))
+    }
+
+    /// Copy the encrypted files reachable from the imported profile.
+    pub async fn import_legacy_blobs(&self, source: std::path::PathBuf) -> Result<usize> {
+        let references = self.referenced_blobs().await?;
+        if references.is_empty() {
+            return Ok(0);
+        }
+        let store = self.blobs.clone();
+        let missing: Vec<String> = self
+            .message_file_task(move || {
+                let source = match source.canonicalize() {
+                    Ok(path) => path,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(references.into_iter().collect());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let mut missing = Vec::new();
+                for reference in references {
+                    match store.import_encrypted(&source, &reference) {
+                        Ok(()) => {}
+                        Err(crate::Error::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            missing.push(reference);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(missing)
+            })
+            .await?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let outgoing = self.outgoing_blob_references().await?;
+        let missing_set: std::collections::HashSet<_> = missing.iter().collect();
+        if outgoing
+            .iter()
+            .any(|reference| missing_set.contains(reference))
+        {
+            return Err(crate::Error::Other(
+                "В прежнем профиле отсутствует файл письма из исходящей очереди".into(),
+            ));
+        }
+        let mut tx = self.begin_write().await?;
+        for batch in missing.chunks(128) {
+            let values = serde_json::to_string(batch)?;
+            let required: bool = sqlx::query_scalar(
+                "WITH local_mail AS (
+                    SELECT m.id, m.raw_blob_ref FROM messages m JOIN folders f ON f.id=m.folder_id
+                    WHERE m.draft=1 OR f.role IN ('drafts','outbox')
+                       OR (m.uid<=0 AND m.remote_id IS NULL)
+                 ), required AS (
+                    SELECT raw_blob_ref AS ref FROM local_mail
+                    UNION ALL SELECT a.blob_ref FROM attachments a JOIN local_mail m ON m.id=a.message_id
+                    UNION ALL SELECT vcard_ref FROM contacts
+                    UNION ALL SELECT ical_ref FROM events
+                    UNION ALL SELECT blob_ref FROM composer_draft_files
+                 )
+                 SELECT EXISTS(SELECT 1 FROM required WHERE ref IN (SELECT value FROM json_each(?)))",
+            )
+            .bind(&values)
+            .fetch_one(&mut *tx)
+            .await?;
+            if required {
+                return Err(crate::Error::Other(
+                    "В прежнем профиле отсутствует файл локального письма, черновика, контакта или события"
+                        .into(),
+                ));
+            }
+            // Copies on the mail server can be fetched again. Keep the saved
+            // list, preview and index even though the file itself is missing.
+            sqlx::query("UPDATE messages SET body_fetched=0 WHERE raw_blob_ref IN (SELECT value FROM json_each(?))")
+                .bind(&values)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE attachments SET fetched=0 WHERE blob_ref IN (SELECT value FROM json_each(?))")
+                .bind(&values)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(missing.len())
     }
 
     async fn referenced_blobs(&self) -> Result<std::collections::HashSet<String>> {
@@ -1138,19 +1224,20 @@ impl Db {
             .bind(batch)
             .fetch_all(&mut *tx)
             .await?;
-            let Some((last, _)) = old.last() else {
+            if old.is_empty() {
                 tx.commit().await?;
                 return Ok(removed);
-            };
-            after = *last;
+            }
             let ids = old.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-            let mut refs: Vec<String> = sqlx::query_scalar(
-                "SELECT blob_ref FROM attachments
+            let attachments: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT message_id, blob_ref FROM attachments
                  WHERE blob_ref IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))",
             )
             .bind(serde_json::to_string(&ids)?)
             .fetch_all(&mut *tx)
             .await?;
+            let mut refs = Vec::new();
+            let mut deleted = 0;
             for (id, raw_ref) in old {
                 refs.extend(raw_ref);
                 preserve_message_traits(&mut tx, id, &limits, None).await?;
@@ -1158,12 +1245,22 @@ impl Db {
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
+                after = id;
+                deleted += 1;
+                if started.elapsed() >= std::time::Duration::from_millis(25) {
+                    break;
+                }
             }
+            refs.extend(
+                attachments
+                    .into_iter()
+                    .filter_map(|(id, reference)| (id <= after).then_some(reference)),
+            );
             tx.commit().await?;
-            removed += ids.len();
+            removed += deleted;
             tracing::debug!(
                 account_id,
-                deleted = ids.len(),
+                deleted,
                 tx_ms = started.elapsed().as_millis() as u64,
                 "порция очистки кэша завершена"
             );
@@ -3214,6 +3311,19 @@ impl Db {
                 } else {
                     raw_ref.clone()
                 };
+                // Turso does not accept subqueries in UPSERT assignments.
+                // Read the pending intentions under the same writer transaction.
+                let (keep_seen, keep_flag) = if let Some(old) = &old_ref {
+                    let pending: (i64, i64) = sqlx::query_as(concat!(
+                        "SELECT coalesce(max(coalesce(json_extract(o.payload,'$.sets_seen'),1)=1),0),
+                                coalesce(max(coalesce(json_extract(o.payload,'$.sets_flagged'),1)=1),0)
+                         FROM outbox_ops o WHERE o.message_id=? AND o.op_kind='flag' AND o.status IN ",
+                        unfinished_flag_op_sql!(),
+                    )).bind(old.id).fetch_one(&mut *tx).await?;
+                    (is_jmap && pending.0 != 0, pending.1 != 0)
+                } else {
+                    (false, false)
+                };
                 sqlx::query(concat!(
                     // backfilled намеренно не входит в DO UPDATE SET: письмо,
                     // уже лежавшее в базе, не должно стать "догруженным" из-за
@@ -3227,18 +3337,8 @@ impl Db {
                         from_addr=excluded.from_addr, to_addrs=excluded.to_addrs, cc_addrs=excluded.cc_addrs,
                         subject=excluded.subject, preview=excluded.preview, date=excluded.date, size=excluded.size,
                         received_at_ms=coalesce(excluded.received_at_ms,messages.received_at_ms),
-                        seen=CASE WHEN ? AND EXISTS(
-                            SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
-                             AND o.op_kind='flag' AND o.status IN ", unfinished_flag_op_sql!(),
-                        " AND coalesce(json_extract(o.payload,'$.sets_seen'),1)=1
-                        ) THEN messages.seen ELSE excluded.seen END,
-                        flagged=CASE WHEN EXISTS(
-                            SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
-                             AND o.op_kind='flag' AND o.status IN ",
-                        unfinished_flag_op_sql!(),
-                        flag_op_changes_flag_sql!("o."),
-                        "
-                        ) THEN messages.flagged ELSE excluded.flagged END,
+                        seen=CASE WHEN ? THEN messages.seen ELSE excluded.seen END,
+                        flagged=CASE WHEN ? THEN messages.flagged ELSE excluded.flagged END,
                         answered=excluded.answered,
                         draft=excluded.draft,
                         has_attachments=CASE WHEN messages.body_fetched=1 AND excluded.body_fetched=0 THEN messages.has_attachments ELSE excluded.has_attachments END,
@@ -3274,7 +3374,8 @@ impl Db {
                 .bind(uidvalidity)
                 .bind(local_id)
                 .bind(source.received_at_ms)
-                .bind(is_jmap)
+                .bind(keep_seen)
+                .bind(keep_flag)
                 .execute(&mut *tx).await?;
                 active_refs.insert(effective_ref.clone());
                 if preserve_full_body {
@@ -3384,14 +3485,13 @@ impl Db {
         }
         self.release_mail_blobs(stale_refs.into_iter().collect())
             .await;
-        // Импорт не знает, какая реализация поиска выбрана приложением. Даже
-        // SQLite FTS обновляется через единый контракт SearchIndex, поэтому
-        // переход на другой индекс не потребует искать прямые SQL-записи.
-        use crate::search::{Fts5Index, SearchIndex};
-        let index = Fts5Index::new(self.clone());
+        // Тело сохраняется вместе с документом, слова индексируются в фоне.
+        use crate::search::{SearchIndex, TursoSearch};
+        let index = TursoSearch::new(self.clone());
         for (message_id, body_text) in indexed_bodies {
             index.index_body(message_id, &body_text).await?;
         }
+        index.schedule_refresh();
         // recipient-history.md S-001, S-006: адресная книга письмами больше не
         // пополняется. Адреса, которым пользователь действительно писал,
         // попадают в историю получателей из папок с ролью sent.
@@ -3418,7 +3518,7 @@ impl Db {
         if messages.is_empty() {
             return Ok(());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
             "SELECT ml.message_id, l.name FROM message_labels ml
              JOIN labels l ON l.id = ml.label_id WHERE ml.message_id IN (",
         );
@@ -3440,7 +3540,7 @@ impl Db {
                 message.labels = names;
             }
         }
-        let mut details = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut details = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
             "SELECT m.id, m.pinned_at, t.due_at,
                     CASE WHEN t.state IS NOT NULL THEN t.state
                          WHEN m.flagged=1 THEN 'active' END,
@@ -3730,8 +3830,9 @@ impl Db {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut query =
-            sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE messages SET snoozed_until = ");
+        let mut query = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
+            "UPDATE messages SET snoozed_until = ",
+        );
         query.push_bind(until);
         query.push(" WHERE id IN (");
         let mut separated = query.separated(",");
@@ -3854,17 +3955,16 @@ impl Db {
             }
             return Ok(id);
         }
-        Ok(sqlx::query(
+        Ok(sqlx::query_scalar(
             "INSERT INTO message_templates(account_id, name, subject, body_html)
-             VALUES(?, ?, ?, ?)",
+             VALUES(?, ?, ?, ?) RETURNING id",
         )
         .bind(account_id)
         .bind(name)
         .bind(subject)
         .bind(body_html)
-        .execute(&self.write_pool)
-        .await?
-        .last_insert_rowid())
+        .fetch_one(&self.write_pool)
+        .await?)
     }
 
     pub async fn delete_message_template(&self, id: i64, account_id: i64) -> Result<bool> {
@@ -3883,7 +3983,7 @@ impl Db {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
             "SELECT id, account_id, folder_id, thread_id, uid, rfc822_message_id,
                     from_name, from_addr, to_addrs, cc_addrs, subject, preview, date, size,
                     seen, flagged, answered, draft, has_attachments, dkim_pass, spf_pass, dmarc_pass
@@ -3920,7 +4020,7 @@ impl Db {
         if remote_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
             "SELECT id FROM messages WHERE pinned_at IS NULL
                AND (snoozed_until IS NULL OR snoozed_until <= datetime('now'))
                AND NOT EXISTS (SELECT 1 FROM outbox_ops o WHERE o.message_id=messages.id
@@ -4043,7 +4143,7 @@ impl Db {
     /// выглядел бы как "закреплённых писем нет" и прятал бы ошибку.
     async fn pinned_messages_for_view(
         &self,
-        snapshot: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        snapshot: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         view_kind: &str,
         view_value: Option<&str>,
         rows: Vec<MessageRow>,
@@ -4471,7 +4571,7 @@ impl Db {
         if message_ids.is_empty() {
             return Ok(0);
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
             "UPDATE message_tasks SET reminder_shown_at=datetime('now'), updated_at=datetime('now')
               WHERE message_id IN (",
         );
@@ -4783,7 +4883,7 @@ impl Db {
     }
 
     async fn cache_message(
-        writer: &mut sqlx::SqliteConnection,
+        writer: &mut sqlx_turso_core::TursoConnection,
         message_id: i64,
         reference: &str,
         full: &MessageFull,
@@ -5492,7 +5592,7 @@ impl Db {
     /// Отметка о прочтении ставит ту же операцию и важности не касается, а
     /// значение сервера придерживает только настоящее изменение важности.
     async fn queue_flag_sync(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         message_id: i64,
         account_id: i64,
         folder_path: &str,
@@ -6222,17 +6322,16 @@ impl Db {
                 .await?;
             id
         } else {
-            sqlx::query(
+            sqlx::query_scalar(
                 "INSERT INTO quick_steps(name,icon,sort_order,hotkey_slot,state)
-                 VALUES(?,?,?,?,'ok')",
+                 VALUES(?,?,?,?,'ok') RETURNING id",
             )
             .bind(input.name.trim())
             .bind(input.icon.trim())
             .bind(input.sort_order)
             .bind(input.hotkey_slot)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?
-            .last_insert_rowid()
         };
         for (position, action) in input.actions.iter().enumerate() {
             sqlx::query(
@@ -6384,7 +6483,7 @@ impl Db {
     /// счётчиком.
     async fn run_quick_step_chain(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         step: &QuickStep,
         snapshot: &RuleMessageSnapshot,
         report: &mut QuickStepReport,
@@ -6823,7 +6922,7 @@ impl Db {
     /// правила: иначе правило сразу оказалось бы в состоянии внимания.
     async fn check_rule_action_targets(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         rule: &MailRuleInput,
         action: &MailRuleAction,
     ) -> Result<()> {
@@ -7038,7 +7137,7 @@ impl Db {
     /// (S-031 - S-034).
     async fn apply_rules_to_message(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         rules: &[MailRule],
         snapshot: &RuleMessageSnapshot,
         mode: RuleRunMode,
@@ -7125,7 +7224,7 @@ impl Db {
     /// (S-041 - S-043).
     async fn apply_local_action(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         action: &MailRuleAction,
         snapshot: &RuleMessageSnapshot,
         flags: &mut MessageFlags,
@@ -7200,7 +7299,7 @@ impl Db {
     /// Уводящее действие всегда идёт через общую точку постановки операции.
     async fn apply_takeaway(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         rule: &MailRule,
         action: &MailRuleAction,
         snapshot: &RuleMessageSnapshot,
@@ -7612,18 +7711,17 @@ impl Db {
                 .await?;
                 id
             } else {
-                sqlx::query(
+                sqlx::query_scalar(
                     "INSERT INTO smart_folders(stable_id, name, icon, is_builtin, enabled, sort_order)
-                     VALUES(?, ?, ?, 0, ?, ?)",
+                     VALUES(?, ?, ?, 0, ?, ?) RETURNING id",
                 )
                 .bind(stable_id)
                 .bind(folder.name.trim())
                 .bind(&folder.icon)
                 .bind(folder.enabled)
                 .bind(index as i64)
-                .execute(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?
-                .last_insert_rowid()
             };
             sqlx::query("DELETE FROM smart_conditions WHERE smart_folder_id=?")
                 .bind(database_id)
@@ -7903,9 +8001,9 @@ impl Db {
             .await?;
             contact_id
         } else {
-            let result = sqlx::query(
+            sqlx::query_scalar(
                 "INSERT INTO contacts(account_id, uid, display_name, first_name, last_name, organization)
-                 VALUES(?, ?, ?, ?, ?, ?)",
+                 VALUES(?, ?, ?, ?, ?, ?) RETURNING id",
             )
             .bind(account_id)
             .bind(format!("local:{}", uuid::Uuid::new_v4()))
@@ -7913,9 +8011,8 @@ impl Db {
             .bind(&input.first_name)
             .bind(&input.last_name)
             .bind(&input.organization)
-            .execute(&mut *tx)
-            .await?;
-            result.last_insert_rowid()
+            .fetch_one(&mut *tx)
+            .await?
         };
         sqlx::query("DELETE FROM contact_emails WHERE contact_id=?")
             .bind(id)
@@ -8189,7 +8286,7 @@ impl Db {
                    )
                 UNION
                 SELECT m.id FROM messages m
-                 JOIN messages_fts f ON f.rowid = m.id
+                 JOIN message_search f ON f.rowid = m.id
                  WHERE m.id > ? AND m.raw_blob_ref IS NOT NULL
                    AND (coalesce(f.body,'') LIKE '%' || char(0x1B) || '%' OR coalesce(f.body,'') LIKE '%' || char(0xFFFD) || '%')
              )
@@ -8313,7 +8410,7 @@ impl Db {
         // SearchIndex::index_body: тот пишет отдельным соединением write_pool,
         // а busy_timeout в проекте нулевой - вызов из открытой транзакции
         // немедленно упёрся бы в занятую базу (S-004).
-        sqlx::query("UPDATE messages_fts SET body = ? WHERE rowid = ?")
+        sqlx::query("UPDATE message_search SET body = ? WHERE rowid = ?")
             .bind(&body_text)
             .bind(message_id)
             .execute(&mut *tx)
@@ -8350,7 +8447,7 @@ impl Db {
             // Порядок кандидатов (S-006): сначала письма с непустой датой по
             // убыванию даты, письма без даты считаются самыми старыми; при
             // равных датах побеждает письмо с наибольшим id.
-            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            let mut query = sqlx::QueryBuilder::<sqlx_turso_core::Turso>::new(
                 "SELECT from_name FROM messages WHERE account_id = ",
             );
             query.push_bind(account_id);
@@ -8386,7 +8483,7 @@ impl Db {
 /// Новое действие пользователя заменяет отклонённое намерение по тому же
 /// полю во всех проекциях JMAP Email. Другое поле остаётся на ручной повтор.
 async fn supersede_failed_jmap_flag(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     remote_id: &str,
     sets_flagged: bool,
@@ -8431,7 +8528,7 @@ async fn supersede_failed_jmap_flag(
 }
 
 async fn remember_dav_base(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     kind: &str,
     url: Option<&str>,
@@ -8445,7 +8542,7 @@ async fn remember_dav_base(
 }
 
 async fn queued_move_deadline(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     ids: &[i64],
 ) -> Result<Option<String>> {
     if ids.is_empty() {
@@ -9004,7 +9101,7 @@ const TASK_SYNC_FLAG_TRANSITION_SQL: &str = "state=CASE WHEN ? THEN 'active' \
 /// (specs/flag-due-dates.md, S-036), поэтому решение о переходе принимается в
 /// одном месте, а не у каждого вызывающего.
 async fn apply_task_flag_transition(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     reason: FlagChangeReason,
     flagged: bool,
@@ -9030,7 +9127,7 @@ async fn apply_task_flag_transition(
 }
 
 async fn read_message_task(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
 ) -> Result<MessageTask> {
     Ok(sqlx::query_as::<_, MessageTaskRow>(MESSAGE_TASK_BY_ID_SQL)
@@ -9092,7 +9189,7 @@ fn transferred_traits_key(account_id: i64, identity: TraitIdentity<'_>) -> Strin
 /// единственного совпадения по `Message-ID` в ящике ещё нет: приметы сработают,
 /// когда та же почта придёт с сервера (restore_transferred_message_traits).
 async fn store_transferred_message_traits(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     identity: TraitIdentity<'_>,
     mut traits: TransferredMessageTraits,
@@ -9136,7 +9233,7 @@ enum QuickStepTarget {
 }
 
 async fn resolve_quick_step_target(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     action: &MailRuleAction,
     snapshot: &RuleMessageSnapshot,
 ) -> Result<QuickStepTarget> {
@@ -9176,7 +9273,7 @@ async fn resolve_quick_step_target(
 }
 
 async fn message_traits_at_risk(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     account_id: i64,
 ) -> Result<bool> {
@@ -9224,7 +9321,7 @@ async fn message_traits_at_risk(
 /// выбирать не из чего, и пользователь предупреждён об этом заранее
 /// (flag-due-dates.md, S-082 и S-083).
 async fn preserve_message_traits(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     limits: &LimitSet,
     target_folder: Option<i64>,
@@ -9242,7 +9339,7 @@ async fn preserve_message_traits(
 /// У проекций JMAP один серверный ID. Берём самую раннюю из тех, что
 /// останутся после текущей сверки, даже если на сервере к письму добавили папку.
 async fn confirmed_jmap_projection(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     survives: impl Fn(&str) -> bool,
 ) -> Result<Option<i64>> {
@@ -9267,7 +9364,7 @@ enum TraitDestination {
 /// Сервер подтвердил смену папок для конкретного JMAP Email. Если локальная
 /// сверка уже переместила письмо, его более новую проекцию не меняем.
 async fn complete_jmap_move(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     message_id: i64,
     payload: &serde_json::Value,
@@ -9348,7 +9445,7 @@ async fn complete_jmap_move(
 }
 
 async fn preserve_message_traits_to(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     limits: &LimitSet,
     destination: TraitDestination,
@@ -9390,6 +9487,7 @@ async fn preserve_message_traits_to(
         None => {
             let candidates: Vec<i64> = sqlx::query_scalar(
                 "SELECT id FROM messages WHERE account_id=? AND rfc822_message_id=? AND id<>?
+                  AND rfc822_message_id IS NOT NULL
                   AND (? IS NULL OR folder_id=?) LIMIT 2",
             )
             .bind(source.account_id)
@@ -9480,7 +9578,7 @@ async fn preserve_message_traits_to(
 /// Пометки JMAP относятся к серверному Email и сохраняются при смене его
 /// проекции. Перенос или удаление папки остаются операциями над самой папкой.
 async fn transfer_pending_jmap_flags(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     source_id: i64,
     target_id: i64,
 ) -> Result<()> {
@@ -9505,7 +9603,7 @@ async fn transfer_pending_jmap_flags(
 }
 
 async fn apply_pending_jmap_flags(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     target_id: i64,
 ) -> Result<()> {
     let flags: (Option<bool>, Option<bool>) = sqlx::query_as(concat!(
@@ -9533,7 +9631,7 @@ async fn apply_pending_jmap_flags(
 /// Подтверждённая проекция JMAP может содержать только заголовки. Исходная
 /// строка будет удалена этой транзакцией: передаём ссылки раньше удаления.
 async fn transfer_cached_jmap_body(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     source_id: i64,
     target_id: i64,
 ) -> Result<Vec<String>> {
@@ -9564,7 +9662,7 @@ async fn transfer_cached_jmap_body(
         .bind(target_id)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE messages_fts SET body=coalesce((SELECT body FROM messages_fts WHERE rowid=?),body) WHERE rowid=?")
+    sqlx::query("UPDATE message_search SET body=coalesce((SELECT body FROM message_search WHERE rowid=?),body) WHERE rowid=?")
         .bind(source_id).bind(target_id).execute(&mut **tx).await?;
     let old_parts: Vec<Option<String>> =
         sqlx::query_scalar("DELETE FROM attachments WHERE message_id=? RETURNING blob_ref")
@@ -9584,7 +9682,7 @@ async fn transfer_cached_jmap_body(
 /// ящик мог набрать больше предела закреплённых писем (pin-message.md,
 /// S-007 и S-008).
 async fn set_pinned_within_limit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     pinned_at: &str,
     limits: &LimitSet,
@@ -9610,7 +9708,7 @@ async fn set_pinned_within_limit(
 }
 
 async fn restore_transferred_message_traits(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     identity: TraitIdentity<'_>,
     message_id: i64,
@@ -9690,7 +9788,7 @@ async fn restore_transferred_message_traits(
 /// Пока проекции нет, операции хранятся в outbox под прежними ID. Возвращаем
 /// связь и локальные флаги без пересоздания записи и сброса времени повтора.
 async fn restore_deferred_jmap_flags(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     remote_id: &str,
     target_id: i64,
@@ -9715,7 +9813,7 @@ async fn restore_deferred_jmap_flags(
 }
 
 async fn apply_transferred_message_traits(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
     traits: TransferredMessageTraits,
     limits: &LimitSet,
@@ -10469,7 +10567,7 @@ fn id_list(ids: &[i64]) -> String {
 /// связанные параметры приходят в `binds` - значения условий в текст запроса
 /// не попадают.
 async fn load_rule_snapshots(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     filter: &str,
     binds: Vec<i64>,
     limit: i64,
@@ -10537,7 +10635,7 @@ const FOLDER_ROLES_SQL: &str = "SELECT account_id, role FROM folders";
 /// Чтение из пула чтения до её открытия дало бы двум параллельным прогонам
 /// разных ящиков одну и ту же пачку писем (S-057).
 async fn load_mail_rules_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
 ) -> Result<Vec<MailRule>> {
     let rows: Vec<MailRuleRow> = sqlx::query_as(MAIL_RULES_SQL).fetch_all(&mut **tx).await?;
     let conditions: Vec<MailRuleConditionRow> = sqlx::query_as(MAIL_RULE_CONDITIONS_SQL)
@@ -10561,7 +10659,7 @@ async fn load_mail_rules_in_tx(
 /// письмо, чья операция дошла до отказа, навсегда выпало бы из автоматического
 /// прогона и из уведомлений (S-008, S-053).
 async fn clear_stage_result_of_operation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     operation_id: i64,
 ) -> Result<()> {
     sqlx::query(
@@ -10577,7 +10675,7 @@ async fn clear_stage_result_of_operation(
 // Older versions only stored the chosen role. A unique role unrelated to its
 // folder name is kept as a manual choice; name-based guesses are rediscovered.
 async fn restore_legacy_folder_overrides(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     discovered: &[crate::backend::DiscoveredFolder],
     is_imap: bool,
@@ -10622,7 +10720,7 @@ async fn restore_legacy_folder_overrides(
 }
 
 async fn remove_discovered_folder(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     folder_id: i64,
     limits: &LimitSet,
     active_jmap_paths: Option<&std::collections::HashSet<&str>>,
@@ -10667,7 +10765,7 @@ async fn remove_discovered_folder(
 }
 
 pub(crate) async fn infer_missing_folder_role(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     role: &str,
 ) -> Result<()> {
@@ -10712,7 +10810,7 @@ pub(crate) async fn infer_missing_folder_role(
 /// Папка роли в ящике: ровно одна, иначе правило переводится в состояние
 /// внимания, а разбор пачки продолжается (S-046).
 pub(crate) async fn resolve_role_folder(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     role: &str,
 ) -> Result<Option<(i64, String)>> {
@@ -10744,7 +10842,7 @@ pub(crate) async fn resolve_role_folder(
 /// Общая точка постановки операции увода: через неё идут стадии, правила и
 /// действия пользователя (S-003, S-006, S-007, S-012).
 pub(crate) async fn queue_takeaway_operation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message: &TakeawayMessage,
     target: &TakeawayTarget,
     actor: TakeawayActor,
@@ -10808,19 +10906,19 @@ pub(crate) async fn queue_takeaway_operation(
         "rule_id": rule_id,
         "user_action": actor == TakeawayActor::User,
     });
-    let inserted = sqlx::query(
+    let inserted = sqlx::query_scalar(
         "INSERT INTO outbox_ops(account_id, message_id, op_kind, payload, status, next_attempt_at)
-         VALUES(?, ?, ?, ?, 'pending', datetime('now', ?))",
+         VALUES(?, ?, ?, ?, 'pending', datetime('now', ?)) RETURNING id",
     )
     .bind(message.account_id)
     .bind(message.id)
     .bind(kind)
     .bind(payload.to_string())
     .bind(format!("+{delay_seconds} seconds"))
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await;
     match inserted {
-        Ok(result) => Ok(TakeawayOutcome::Queued(result.last_insert_rowid())),
+        Ok(id) => Ok(TakeawayOutcome::Queued(id)),
         // S-005: ограничение по одному уводу на письмо отвергло вставку -
         // письмо пропускается, а групповое действие и прогон продолжаются.
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
@@ -10831,7 +10929,7 @@ pub(crate) async fn queue_takeaway_operation(
 }
 
 async fn outbox_message_identity(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
 ) -> Result<(Option<i64>, Option<String>)> {
     Ok(
@@ -10843,7 +10941,7 @@ async fn outbox_message_identity(
 }
 
 async fn detach_stale_imap_operations(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     message_id: i64,
 ) -> Result<()> {
     sqlx::query(
@@ -10859,7 +10957,7 @@ async fn detach_stale_imap_operations(
 }
 
 async fn rename_folder_path(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     folder_id: i64,
     old_path: &str,
@@ -12519,7 +12617,7 @@ mod charset_repair_tests {
         db.close().await;
     }
 
-    /// Маркер только в `messages_fts.body`, остальное чистое (S-003, S-004).
+    /// Маркер только в `message_search.body`, остальное чистое (S-003, S-004).
     #[tokio::test]
     async fn detects_and_repairs_broken_fts_body() {
         let db = test_db().await;
@@ -12547,7 +12645,7 @@ mod charset_repair_tests {
             Some(&raw_ref),
         )
         .await;
-        sqlx::query("UPDATE messages_fts SET body = ? WHERE rowid = ?")
+        sqlx::query("UPDATE message_search SET body = ? WHERE rowid = ?")
             .bind(format!("Уник{FFFD}льноеслово"))
             .bind(message_id)
             .execute(&db.write_pool)
@@ -12560,7 +12658,7 @@ mod charset_repair_tests {
             .expect("repair pass");
         assert_eq!(fixed, 1);
 
-        let (body,): (String,) = sqlx::query_as("SELECT body FROM messages_fts WHERE rowid = ?")
+        let (body,): (String,) = sqlx::query_as("SELECT body FROM message_search WHERE rowid = ?")
             .bind(message_id)
             .fetch_one(&db.pool)
             .await
@@ -12619,7 +12717,7 @@ mod charset_repair_tests {
         .execute(&db.write_pool)
         .await
         .expect("insert broken attachment");
-        sqlx::query("UPDATE messages_fts SET body = ? WHERE rowid = ?")
+        sqlx::query("UPDATE message_search SET body = ? WHERE rowid = ?")
             .bind(format!("Текст{FFFD} письма"))
             .bind(message_id)
             .execute(&db.write_pool)
@@ -12661,7 +12759,7 @@ mod charset_repair_tests {
                 .expect("read filename");
         assert_eq!(filename, "report.txt");
 
-        let (body,): (String,) = sqlx::query_as("SELECT body FROM messages_fts WHERE rowid = ?")
+        let (body,): (String,) = sqlx::query_as("SELECT body FROM message_search WHERE rowid = ?")
             .bind(message_id)
             .fetch_one(&db.pool)
             .await
@@ -13171,7 +13269,7 @@ mod charset_repair_tests {
     /// проверяем не колонку, а сам поисковый путь через MATCH (S-004).
     #[tokio::test]
     async fn repaired_message_is_found_by_search() {
-        use crate::search::{Fts5Index, SearchIndex};
+        use crate::search::{SearchIndex, TursoSearch};
 
         let db = test_db().await;
         let account_id = seed_account(&db).await;
@@ -13203,7 +13301,7 @@ mod charset_repair_tests {
             .await
             .expect("repair pass");
 
-        let index = Fts5Index::new(db.clone());
+        let index = TursoSearch::new(db.clone());
         let by_subject = index
             .search("квартальный", 10)
             .await

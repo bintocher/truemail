@@ -145,8 +145,13 @@ impl SweepScope {
 
     fn bind<'q, T>(
         &'q self,
-        mut query: sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments>,
-    ) -> sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments> {
+        mut query: sqlx::query::QueryAs<
+            'q,
+            sqlx_turso_core::Turso,
+            T,
+            sqlx_turso_core::TursoArguments,
+        >,
+    ) -> sqlx::query::QueryAs<'q, sqlx_turso_core::Turso, T, sqlx_turso_core::TursoArguments> {
         query = query.bind(&self.address);
         if let Some(account_id) = self.account_id {
             query = query.bind(account_id);
@@ -165,7 +170,7 @@ impl Db {
     /// Последнее письмо отправителя: наибольшая дата, а при равных датах -
     /// наибольший локальный номер.
     async fn last_message_of_sender(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         address: &str,
         account_id: Option<i64>,
         sweep_archive: bool,

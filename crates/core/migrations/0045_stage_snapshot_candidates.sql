@@ -9,7 +9,7 @@ CREATE TABLE stage_snapshot_messages (
     key        TEXT    NOT NULL,
     message_id INTEGER NOT NULL,
     PRIMARY KEY(key, message_id)
-) WITHOUT ROWID;
+);
 
 -- Отложенные письма прохода: письмо с чужой незавершённой операцией
 -- повторяется по своему номеру, поэтому движение общего курсора не выводит
@@ -19,7 +19,7 @@ CREATE TABLE stage_job_deferrals (
     job_id     INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
     PRIMARY KEY(kind, job_id, message_id)
-) WITHOUT ROWID;
+);
 
 -- Номер операции возврата: возврат завершается по её результату, а не по
 -- постановке в очередь, иначе отчёт обещал бы письмо, оставшееся в корзине.

@@ -4,7 +4,7 @@ members = [
     "crates/core",
     "apps/desktop/src-tauri",
 ]
-exclude = ["vendor/libsqlite3-sys"]
+exclude = ["vendor/libsqlite3-sys", "vendor/sqlx-turso-core"]
 
 [workspace.package]
 version = "0.3.13"
@@ -28,11 +28,8 @@ socket2 = "0.6.5"
 # rfd's default backend (xdg-portal) cannot be combined with the gtk3 backend
 # enabled by tauri-plugin-dialog.
 rfd = { version = "0.17.2", default-features = false, features = ["gtk3"] }
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono"] }
-# SQLx 0.9 требует libsqlite3-sys <0.38. Локальный patch сохраняет совместимый
-# Rust API 0.37.0, но собирает SQLCipher 4.17.0 / SQLite 3.53.3 из vendor.
-# Фича статически собирает SQLCipher и OpenSSL одинаково на всех платформах.
-libsqlite3-sys = { version = "0.37.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "macros", "migrate", "chrono"] }
+sqlx-turso-core = { path = "vendor/sqlx-turso-core", features = ["chrono", "migrate"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.23.5", features = ["v4", "serde"] }
 axum = "0.8.8"
@@ -65,11 +62,6 @@ keyring = "4.1.4"
 chacha20poly1305 = "0.11.0"
 rand = "0.10.2"
 argon2 = "0.6.0"
-
-[patch.crates-io]
-# libsqlite3-sys 0.38.x не удовлетворяет диапазону SQLx 0.9 (`<0.38`).
-# Этот совместимый patch обновляет только bundled SQLCipher amalgamation.
-libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 
 # Проверки: полные отладочные символы в тестовых бинарях не нужны, а их
 # линковка - главный едок памяти при сборке (один крупный тестовый бинарь

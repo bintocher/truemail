@@ -61,11 +61,11 @@ CREATE INDEX IF NOT EXISTS idx_outbox_ready
 
 -- При удалении родителя каскад SQLite может не вызвать DELETE-trigger FTS в
 -- зависимости от recursive_triggers. BEFORE-trigger удаляет индекс заранее.
-CREATE TRIGGER IF NOT EXISTS messages_fts_folder_bd BEFORE DELETE ON folders BEGIN
-    DELETE FROM messages_fts
+CREATE TRIGGER IF NOT EXISTS message_search_folder_bd BEFORE DELETE ON folders BEGIN
+    DELETE FROM message_search
      WHERE rowid IN (SELECT id FROM messages WHERE folder_id = old.id);
 END;
-CREATE TRIGGER IF NOT EXISTS messages_fts_account_bd BEFORE DELETE ON accounts BEGIN
-    DELETE FROM messages_fts
+CREATE TRIGGER IF NOT EXISTS message_search_account_bd BEFORE DELETE ON accounts BEGIN
+    DELETE FROM message_search
      WHERE rowid IN (SELECT id FROM messages WHERE account_id = old.id);
 END;

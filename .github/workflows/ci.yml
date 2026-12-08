@@ -3,7 +3,7 @@ name: Rust CI
 # Проверки разработки и запросов на слияние в обе рабочие ветки.
 on:
   push:
-    branches: [dev]
+    branches: [dev, experiment/turso-storage]
   pull_request:
     branches: [dev, main]
     types: [opened, synchronize, reopened, ready_for_review, edited]
@@ -41,6 +41,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Перенос профиля SQLCipher в Turso
+        run: |
+          cargo test --manifest-path tools/legacy-import/Cargo.toml --locked
+          cargo build --manifest-path tools/legacy-import/Cargo.toml --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: truemail-import-linux-${{ runner.arch }}
+          path: tools/legacy-import/target/debug/truemail-import
+          if-no-files-found: error
       - uses: actions/setup-node@v7
         with:
           # Не ниже 22: раскрытие маски в node --test появилось там. На Node 20
@@ -86,6 +95,13 @@ jobs:
         run: |
           .\scripts\dev.ps1 -Check
           cargo test --workspace --locked
+          cargo test --manifest-path tools/legacy-import/Cargo.toml --locked
+          cargo build --manifest-path tools/legacy-import/Cargo.toml --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: truemail-import-windows-${{ runner.arch }}
+          path: tools/legacy-import/target/debug/truemail-import.exe
+          if-no-files-found: error
 
   macos:
     # arm64 (Apple Silicon): macOS-специфичные ветки (keychain, tray,
@@ -100,3 +116,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Перенос профиля SQLCipher в Turso
+        run: |
+          cargo test --manifest-path tools/legacy-import/Cargo.toml --locked
+          cargo build --manifest-path tools/legacy-import/Cargo.toml --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: truemail-import-macos-${{ runner.arch }}
+          path: tools/legacy-import/target/debug/truemail-import
+          if-no-files-found: error

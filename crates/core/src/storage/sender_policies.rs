@@ -204,7 +204,7 @@ impl Db {
 
     /// Прочитать списки и собственные адреса ящиков в память.
     async fn load_policy_set(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     ) -> Result<SenderPolicySet> {
         let rows: Vec<(i64, String, String, String)> =
             sqlx::query_as("SELECT id, kind, value, decision FROM sender_policies")

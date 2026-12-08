@@ -45,7 +45,8 @@ impl Core {
         db.blobs.track_startup_writes();
         db.migrate().await?;
 
-        let search: Arc<dyn search::SearchIndex> = Arc::new(search::Fts5Index::new(db.clone()));
+        let search = Arc::new(search::TursoSearch::new(db.clone()));
+        search.schedule_refresh();
 
         let accounts = account::AccountManager::new(db.clone());
 

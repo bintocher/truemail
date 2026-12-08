@@ -181,17 +181,17 @@ pub async fn create_client(
     entry
         .set_password(&token)
         .map_err(|error| Error::Keyring(error.to_string()))?;
-    let inserted = sqlx::query(
-        "INSERT INTO api_clients(name, token_ref, token_hash, caps) VALUES(?, ?, ?, ?)",
+    let inserted: sqlx::Result<i64> = sqlx::query_scalar(
+        "INSERT INTO api_clients(name, token_ref, token_hash, caps) VALUES(?, ?, ?, ?) RETURNING id",
     )
     .bind(name)
     .bind(&token_ref)
     .bind(token_hash(&token))
     .bind(serde_json::to_string(&caps)?)
-    .execute(&core.db.write_pool)
+    .fetch_one(&core.db.write_pool)
     .await;
     let id = match inserted {
-        Ok(result) => result.last_insert_rowid(),
+        Ok(id) => id,
         Err(error) => {
             let _ = entry.delete_credential();
             return Err(error.into());
@@ -311,20 +311,39 @@ async fn execute_tool(core: &Core, name: &str, arguments: Value) -> Result<Value
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::AccountConfig("query не указан".into()))?;
-            let limit = arguments.get("limit").and_then(Value::as_i64).unwrap_or(50);
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(50)
+                .clamp(1, 500);
+            let include_status = arguments
+                .get("include_status")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut ids = Vec::new();
+            let mut incomplete = false;
             for variant in crate::search::layout_variants(query) {
                 if let Some(fts_query) = crate::search::prefix_query(&variant) {
-                    for id in core.search.search(&fts_query, limit.clamp(1, 500)).await? {
+                    let found = if include_status {
+                        let result = core.search.search_with_status(&fts_query, limit).await?;
+                        incomplete |= result.incomplete;
+                        result.ids
+                    } else {
+                        core.search.search(&fts_query, limit).await?
+                    };
+                    for id in found {
                         if !ids.contains(&id) {
                             ids.push(id);
                         }
                     }
                 }
             }
-            Ok(serde_json::to_value(
-                core.db.list_messages_by_ids(&ids).await?,
-            )?)
+            let messages = serde_json::to_value(core.db.list_messages_by_ids(&ids).await?)?;
+            if include_status {
+                Ok(json!({"messages":messages,"incomplete":incomplete}))
+            } else {
+                Ok(messages)
+            }
         }
         "get_message" => {
             let id = required_i64(&arguments, "message_id")?;
@@ -568,7 +587,11 @@ async fn mcp(
 fn tool_schema(name: &str) -> Value {
     match name {
         "search" => {
-            json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]})
+            json!({"type":"object","properties":{
+                "query":{"type":"string"},"limit":{"type":"integer"},
+                "include_status":{"type":"boolean","default":false,
+                    "description":"Вернуть объект с messages и incomplete. При incomplete=true дальнейшая индексация может дополнить выдачу."}
+            },"required":["query"]})
         }
         "get_message" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"}},"required":["message_id"]})
@@ -648,5 +671,59 @@ impl From<serde_json::Error> for HttpError {
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({"error": self.message}))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{SearchIndex, SearchResult};
+
+    struct LayoutSearch;
+
+    #[async_trait::async_trait]
+    impl SearchIndex for LayoutSearch {
+        async fn index_body(&self, _: i64, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn search(&self, _: &str, _: i64) -> Result<Vec<i64>> {
+            Ok(Vec::new())
+        }
+
+        async fn search_with_status(&self, query: &str, _: i64) -> Result<SearchResult> {
+            Ok(SearchResult {
+                ids: Vec::new(),
+                incomplete: query == "\"еуые\"*",
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn search_status_is_optional_and_combines_keyboard_layouts() {
+        let db = crate::storage::repo::test_storage::open_test_db("api-search-status").await;
+        let core = Core {
+            db: (*db).clone(),
+            search: Arc::new(LayoutSearch),
+            crypto: Arc::new(crate::crypto::StorageCrypto::from_key([8; 32])),
+            accounts: crate::account::AccountManager::new((*db).clone()),
+        };
+        let legacy = execute_tool(&core, "search", json!({"query":"test"}))
+            .await
+            .unwrap();
+        assert_eq!(legacy, json!([]));
+        let partial = execute_tool(
+            &core,
+            "search",
+            json!({"query":"test","include_status":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial, json!({"messages":[],"incomplete":true}));
+        let complete = execute_tool(&core, "search", json!({"query":"zz","include_status":true}))
+            .await
+            .unwrap();
+        assert_eq!(complete, json!({"messages":[],"incomplete":false}));
+        db.close().await;
     }
 }

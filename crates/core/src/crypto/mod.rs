@@ -1,6 +1,6 @@
 //! Шифрование локального хранилища (at-rest).
 //!
-//! SQLCipher шифрует всю SQLite-базу, а XChaCha20-Poly1305 — отдельные
+//! Turso шифрует файл базы, а XChaCha20-Poly1305 — отдельные
 //! блобы. Оба постоянных ключа выводятся только из движений мыши в
 //! визарде первого запуска, системного CSPRNG и хранятся в keychain.
 //!
@@ -86,7 +86,7 @@ pub struct StorageCrypto {
     legacy_cipher: ChaCha20Poly1305,
 }
 
-/// Отдельный 256-битный ключ SQLCipher. В SQLite и файлах приложения не
+/// Отдельный 256-битный ключ базы. В файлах приложения не
 /// сохраняется: источник истины — системный keychain текущего пользователя.
 pub struct DatabaseKey([u8; 32]);
 
@@ -100,23 +100,33 @@ impl DatabaseKey {
     pub fn open() -> Result<Self> {
         load_key(DATABASE_KEYCHAIN_KEY)?
             .map(Self)
-            .ok_or_else(|| Error::Crypto("ключ SQLCipher ещё не создан".into()))
+            .ok_or_else(|| Error::Crypto("ключ базы ещё не создан".into()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_key(key: [u8; 32]) -> Self {
+    /// Use a supplied installation key, for an isolated migration fixture.
+    pub fn from_key(key: [u8; 32]) -> Self {
         Self(key)
     }
 
-    /// SQLCipher raw-key literal: 32 байта уже случайны, дополнительный PBKDF
-    /// для пользовательской парольной фразы здесь не требуется.
-    pub(crate) fn pragma_value(&self) -> String {
-        // SQLCipher raw-key syntax intentionally has two quote layers:
-        // PRAGMA key = "x'<64 hex digits>'".
-        let mut value = String::with_capacity(69);
+    /// Key for Turso, derived in a separate domain from the old database key.
+    pub(crate) fn turso_hex_key(&self) -> zeroize::Zeroizing<String> {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, &self.0)
+            .expand(b"truemail/turso/aes256gcm/v1", key.as_mut())
+            .expect("32-byte HKDF output");
+        let mut result = zeroize::Zeroizing::new(String::with_capacity(64));
+        for byte in key.iter() {
+            write!(&mut *result, "{byte:02x}").expect("write to String");
+        }
+        result
+    }
+
+    /// The offline importer uses the original SQLCipher key format.
+    pub fn legacy_sqlcipher_pragma(&self) -> zeroize::Zeroizing<String> {
+        let mut value = zeroize::Zeroizing::new(String::with_capacity(69));
         value.push_str("\"x'");
         for byte in self.0 {
-            write!(&mut value, "{byte:02X}").expect("write to String");
+            write!(&mut *value, "{byte:02X}").expect("write to String");
         }
         value.push_str("'\"");
         value
@@ -131,7 +141,8 @@ impl StorageCrypto {
         Ok(Self::from_key(key_bytes))
     }
 
-    pub(crate) fn from_key(mut key_bytes: [u8; 32]) -> Self {
+    /// Use a supplied installation key, for an isolated migration fixture.
+    pub fn from_key(mut key_bytes: [u8; 32]) -> Self {
         let cipher = XChaCha20Poly1305::new_from_slice(&key_bytes)
             .expect("XChaCha20-Poly1305 accepts a 256-bit key");
         let legacy_cipher = ChaCha20Poly1305::new_from_slice(&key_bytes)
@@ -383,6 +394,18 @@ fn open_backup(serialized: &str, password: &str) -> Result<BackupKeys> {
     Ok(keys)
 }
 
+/// Open both keys for an offline profile import without updating the keyring.
+pub fn import_keys_from_backup(
+    serialized: &str,
+    password: &str,
+) -> Result<(StorageCrypto, DatabaseKey)> {
+    let keys = open_backup(serialized, password)?;
+    Ok((
+        StorageCrypto::from_key(keys.storage),
+        DatabaseKey::from_key(keys.database),
+    ))
+}
+
 /// Export both installation keys as a password-encrypted, portable JSON file.
 /// The returned string never contains plaintext keys.
 pub fn export_key_backup(password: &str) -> Result<String> {
@@ -397,7 +420,7 @@ pub fn export_key_backup(password: &str) -> Result<String> {
         database: [0_u8; 32],
     };
     keys.database = load_key(DATABASE_KEYCHAIN_KEY)?
-        .ok_or_else(|| Error::Crypto("ключ SQLCipher ещё не создан".into()))?;
+        .ok_or_else(|| Error::Crypto("ключ базы ещё не создан".into()))?;
     seal_backup(
         &keys.storage,
         &keys.database,
@@ -522,6 +545,20 @@ mod tests {
         let restored = open_backup(&serialized, "correct horse battery").expect("open backup");
         assert_eq!(restored.storage, storage);
         assert_eq!(restored.database, database);
+        let (cipher, database_key) =
+            import_keys_from_backup(&serialized, "correct horse battery").expect("open for import");
+        let content_cipher = StorageCrypto::from_key(storage);
+        let encrypted = content_cipher.encrypt_with_aad(b"file", b"ref").unwrap();
+        assert_eq!(
+            cipher.decrypt_with_aad(&encrypted, b"ref").unwrap(),
+            b"file"
+        );
+        assert_eq!(
+            database_key.legacy_sqlcipher_pragma().as_str(),
+            DatabaseKey::from_key(database)
+                .legacy_sqlcipher_pragma()
+                .as_str(),
+        );
     }
 
     #[test]

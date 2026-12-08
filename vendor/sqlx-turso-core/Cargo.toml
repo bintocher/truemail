@@ -1,0 +1,42 @@
+[package]
+name = "sqlx-turso-core"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+repository = "https://github.com/avencera/sqlx-turso"
+publish = false
+
+[features]
+default = ["runtime-tokio"]
+runtime-tokio = ["sqlx-core/_rt-tokio"]
+any = ["sqlx-core/any"]
+sync = ["turso/sync"]
+fts = ["turso/fts"]
+migrate = ["sqlx-core/migrate"]
+offline = ["dep:serde", "dep:serde_json", "sqlx-core/offline"]
+macros = ["offline", "dep:sqlx-macros-core", "sqlx-macros-core/macros", "sqlx-macros-core/_rt-tokio", "sqlx-macros-core/sqlx-toml"]
+chrono = ["dep:chrono", "sqlx-core/chrono"]
+json = ["dep:serde", "dep:serde_json", "sqlx-core/json"]
+time = ["dep:time", "sqlx-core/time"]
+uuid = ["dep:uuid", "sqlx-core/uuid"]
+
+[dependencies]
+chrono = { version = "0.4.45", optional = true }
+either = "1.16.0"
+futures-core = "0.3.32"
+futures-util = "0.3.32"
+log = "0.4.30"
+percent-encoding = "2.3.2"
+serde = { version = "1.0.228", optional = true }
+serde_json = { version = "1.0.150", optional = true }
+sqlx-core = { version = "=0.9.1", features = ["offline"] }
+sqlx-macros-core = { version = "=0.9.1", optional = true }
+time = { version = "0.3.47", optional = true }
+tokio = "1.52.3"
+turso = { version = "=0.8.4", default-features = false }
+url = "2.5.8"
+uuid = { version = "1.23.1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["macros", "rt"] }

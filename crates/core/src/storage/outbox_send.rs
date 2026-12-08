@@ -907,7 +907,7 @@ impl Db {
 }
 
 async fn release_unsent_draft(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     operation_id: i64,
 ) -> Result<()> {
     sqlx::query(
@@ -929,7 +929,7 @@ async fn release_unsent_draft(
 /// записывает запись ответа и ставит отправку одной неделимой операцией
 /// (specs/out-of-office.md, S-052).
 pub(crate) async fn insert_send_operation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     account_id: i64,
     payload: &SendPayload,
     origin: &str,

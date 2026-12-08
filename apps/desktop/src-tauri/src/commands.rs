@@ -36,6 +36,7 @@ use truemail_core::model::{
 use truemail_core::storage::repo::{
     CalendarChange, CalendarChangeKind, CalendarSummary, MailSyncOutcome,
 };
+use truemail_core::storage::{BLOB_DIRECTORY, DATABASE_FILENAME, LEGACY_DATABASE_FILENAME};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type QuitDraftReceipt = (String, tokio::sync::oneshot::Sender<bool>);
@@ -1962,9 +1963,9 @@ pub async fn initialize_storage(
     std::fs::create_dir_all(&path).map_err(|error| ApiError {
         message: format!("Не удалось создать папку данных: {error}"),
     })?;
-    if path.join("truemail.db").exists() {
+    if path.join(DATABASE_FILENAME).exists() || path.join(LEGACY_DATABASE_FILENAME).exists() {
         return Err(ApiError {
-            message: "В выбранной папке уже есть truemail.db, но ключи этой установки не найдены. Выберите другую папку.".into(),
+            message: "В выбранной папке уже есть база truemail, но ключи этой установки не найдены. Выберите другую папку.".into(),
         });
     }
     let probe = path.join(format!(".truemail-write-test-{}", std::process::id()));
@@ -1998,9 +1999,9 @@ pub async fn initialize_storage(
                 ".encrypted.migrating",
                 ".plaintext.migrating",
             ] {
-                let _ = std::fs::remove_file(path.join(format!("truemail.db{suffix}")));
+                let _ = std::fs::remove_file(path.join(format!("{}{suffix}", DATABASE_FILENAME)));
             }
-            let blobs = path.join("blobs");
+            let blobs = path.join(BLOB_DIRECTORY);
             if blobs
                 .read_dir()
                 .is_ok_and(|mut entries| entries.next().is_none())
@@ -2065,10 +2066,10 @@ pub async fn restore_key_backup(
             message: "Выберите полные пути к архиву и резервной копии".into(),
         });
     }
-    if !data_dir.join("truemail.db").is_file() {
+    if !data_dir.join(DATABASE_FILENAME).is_file() {
         password.zeroize();
         return Err(ApiError {
-            message: "В выбранной папке нет truemail.db".into(),
+            message: "В выбранной папке нет файла Turso".into(),
         });
     }
     let serialized = std::fs::read_to_string(&backup_path).map_err(|error| {
@@ -2632,6 +2633,7 @@ pub fn notify_close(app: AppHandle, has_more: bool) -> CmdResult<()> {
     if !has_more && let Some(window) = app.get_webview_window("notify") {
         let _ = window.hide();
         // Скрытое прозрачное окно поверх всех не должно ловить курсор.
+        #[cfg(not(target_os = "linux"))]
         let _ = window.set_ignore_cursor_events(true);
     }
     Ok(())
@@ -4324,15 +4326,15 @@ pub async fn storage_status(state: State<'_, AppState>) -> CmdResult<StorageStat
     let _ = core(&state).await?;
     let data_dir = truemail_core::crypto::load_data_dir()?.unwrap_or_else(super::default_data_dir);
     tokio::task::spawn_blocking(move || {
-        let database_bytes = ["truemail.db", "truemail.db-wal", "truemail.db-shm"]
+        let database_bytes = ["", "-wal", ".tshm"]
             .iter()
-            .map(|name| {
-                std::fs::metadata(data_dir.join(name))
+            .map(|suffix| {
+                std::fs::metadata(data_dir.join(format!("{DATABASE_FILENAME}{suffix}")))
                     .map(|m| m.len())
                     .unwrap_or(0)
             })
             .sum();
-        let blob_bytes = dir_size(&data_dir.join("blobs"));
+        let blob_bytes = dir_size(&data_dir.join(BLOB_DIRECTORY));
         StorageStatus {
             data_dir: data_dir.to_string_lossy().into_owned(),
             total_bytes: database_bytes + blob_bytes,
@@ -4376,7 +4378,10 @@ pub async fn move_storage(
     std::fs::create_dir_all(&target).map_err(|e| ApiError {
         message: format!("Не удалось создать папку: {e}"),
     })?;
-    if target.join("truemail.db").exists() || target.join("blobs").exists() {
+    if target.join(DATABASE_FILENAME).exists()
+        || target.join(LEGACY_DATABASE_FILENAME).exists()
+        || target.join(BLOB_DIRECTORY).exists()
+    {
         return Err(ApiError {
             message: "В выбранной папке уже есть данные truemail".into(),
         });
@@ -4414,8 +4419,15 @@ pub async fn move_storage(
         )
         .await);
     }
-    let copy_result = copy_storage_for_move(&source, &target)
-        .map_err(|error| api_error(format!("Не удалось скопировать хранилище: {error}")));
+    let copy_result = tokio::task::spawn_blocking({
+        let source = source.clone();
+        let target = target.clone();
+        move || copy_storage_for_move(&source, &target)
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result.map_err(|error| error.to_string()))
+    .map_err(|error| api_error(format!("Не удалось скопировать хранилище: {error}")));
     if let Err(error) = copy_result {
         return Err(restore_storage_after_error(&app, &state, &source, error).await);
     }
@@ -4453,24 +4465,29 @@ fn copy_storage_for_move(
     let staging = target.join(format!(".truemail-transfer-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&staging)?;
     let result = (|| {
-        std::fs::copy(source.join("truemail.db"), staging.join("truemail.db"))?;
-        let has_blobs = source.join("blobs").exists();
+        std::fs::copy(
+            source.join(DATABASE_FILENAME),
+            staging.join(DATABASE_FILENAME),
+        )?;
+        let has_blobs = source.join(BLOB_DIRECTORY).exists();
         if has_blobs {
-            copy_dir(&source.join("blobs"), &staging.join("blobs"))?;
+            copy_dir(&source.join(BLOB_DIRECTORY), &staging.join(BLOB_DIRECTORY))?;
         }
-        if target.join("blobs").exists() || target.join("truemail.db").exists() {
+        if target.join(BLOB_DIRECTORY).exists() || target.join(DATABASE_FILENAME).exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "в целевом каталоге появились данные",
             ));
         }
         if has_blobs {
-            std::fs::rename(staging.join("blobs"), target.join("blobs"))?;
+            std::fs::rename(staging.join(BLOB_DIRECTORY), target.join(BLOB_DIRECTORY))?;
         }
-        if let Err(error) = std::fs::rename(staging.join("truemail.db"), target.join("truemail.db"))
-        {
+        if let Err(error) = std::fs::rename(
+            staging.join(DATABASE_FILENAME),
+            target.join(DATABASE_FILENAME),
+        ) {
             if has_blobs {
-                let _ = std::fs::rename(target.join("blobs"), staging.join("blobs"));
+                let _ = std::fs::rename(target.join(BLOB_DIRECTORY), staging.join(BLOB_DIRECTORY));
             }
             return Err(error);
         }
@@ -5021,6 +5038,22 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         .swap(generation, std::sync::atomic::Ordering::SeqCst)
         != generation
     {
+        let mut search_updates = truemail_core::search::TursoSearch::index_updates(&core.db);
+        let search_app = app.clone();
+        let search_generation = state.generation.clone();
+        tokio::spawn(async move {
+            loop {
+                if search_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                    break;
+                }
+                // Индексация могла завершиться до запуска наблюдателя.
+                let revision = *search_updates.borrow_and_update();
+                let _ = search_app.emit("truemail-search-index-ready", revision);
+                if search_updates.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
         let maintenance_core = core.clone();
         let app = app.clone();
         tokio::spawn(async move {

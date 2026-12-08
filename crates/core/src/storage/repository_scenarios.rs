@@ -249,7 +249,7 @@ async fn assert_jmap_offline_parts(db: &Db, message_id: i64, saved: &(i64, Strin
     .unwrap();
     assert_eq!(row, (saved.0, saved.1.clone(), true));
     assert_eq!(db.blobs.get(&saved.1).unwrap(), b"Attachment content");
-    let indexed: String = sqlx::query_scalar("SELECT body FROM messages_fts WHERE rowid=?")
+    let indexed: String = sqlx::query_scalar("SELECT body FROM message_search WHERE rowid=?")
         .bind(message_id)
         .fetch_one(&db.pool)
         .await
@@ -2420,9 +2420,9 @@ async fn a_saved_letter_keeps_its_attachment_body_and_search_entry() {
         Some("из кэша")
     );
 
-    use crate::search::{Fts5Index, SearchIndex};
+    use crate::search::{SearchIndex, TursoSearch};
     assert!(
-        Fts5Index::new(db.clone())
+        TursoSearch::new(db.clone())
             .search("Invitation", db.limit(LIMIT_MESSAGE_PAGE))
             .await
             .expect("искать по телу письма")
@@ -2954,8 +2954,8 @@ async fn deleting_an_account_clears_its_search_index() {
     let kept_folder = seed_folder(&db, kept, "INBOX", Some("inbox")).await;
     seed_message(&db, kept, kept_folder, 1, "тайный договор").await;
 
-    use crate::search::{Fts5Index, SearchIndex};
-    let search = Fts5Index::new(db.clone());
+    use crate::search::{SearchIndex, TursoSearch};
+    let search = TursoSearch::new(db.clone());
     let page = db.limit(LIMIT_MESSAGE_PAGE);
     assert!(
         search
@@ -3018,7 +3018,7 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
 
     let core = Arc::new(crate::Core {
         db: db.clone(),
-        search: Arc::new(crate::search::Fts5Index::new(db.clone())),
+        search: Arc::new(crate::search::TursoSearch::new(db.clone())),
         crypto: Arc::new(crate::crypto::StorageCrypto::from_key([7_u8; 32])),
         accounts: crate::account::AccountManager::new(db.clone()),
     });

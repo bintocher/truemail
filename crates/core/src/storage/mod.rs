@@ -1,4 +1,4 @@
-//! Локальное хранилище (SQLCipher через sqlx). Весь файл БД, включая WAL,
+//! Локальное хранилище (Turso через SQLx). Весь файл БД, включая WAL,
 //! метаданные и FTS, зашифрован; чувствительные значения дополнительно
 //! шифруются на уровне приложения.
 
@@ -52,22 +52,25 @@ pub use cache_policy::AccountCacheStatus;
 
 use crate::Result;
 use crate::crypto::{DatabaseKey, StorageCrypto};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePoolOptions};
-use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqlitePool};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use sqlx::ConnectOptions;
+use sqlx_turso_core::{
+    Turso, TursoConnectOptions, TursoEncryptionOptions, TursoPool, TursoPoolOptions,
+};
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Db {
     /// Пул для чтения. Читатели в WAL друг другу не мешают и идут параллельно.
-    pub pool: SqlitePool,
+    pub pool: TursoPool,
     /// Пул для записи, ровно одно соединение. SQLite физически допускает только
     /// одного писателя: пул сам выстраивает конкурирующие записи в очередь и
     /// отдаёт соединение по мере освобождения. Без него параллельные mail-sync
     /// и aux-sync дрались за блокировку и падали с "database is locked".
-    pub write_pool: SqlitePool,
+    pub write_pool: TursoPool,
     pub blobs: BlobStore,
+    pub(crate) search_work: Arc<crate::search::SearchWork>,
     /// Расшифровка и разбор писем занимают отдельные потоки с ограничением.
     message_parse_slots: Arc<tokio::sync::Semaphore>,
     message_file_slots: Arc<tokio::sync::Semaphore>,
@@ -79,9 +82,14 @@ pub struct Db {
     /// Рабочие значения настраиваемых пределов. Читаются из настроек один раз
     /// при открытии базы: пределы спрашивают в горячих местах - на каждом
     /// письме списка, на каждом условии правила, - а чтение настройки это
-    /// запрос к SQLCipher и расшифровка значения.
+    /// запрос к Turso и расшифровка значения.
     limits: Arc<std::sync::RwLock<crate::model::LimitSet>>,
 }
+
+pub const DATABASE_FILENAME: &str = "truemail.turso.db";
+pub const LEGACY_DATABASE_FILENAME: &str = "truemail.db";
+pub const BLOB_DIRECTORY: &str = "blobs-turso";
+pub const LEGACY_BLOB_DIRECTORY: &str = "blobs";
 
 const ENCRYPTED_SETTING_PREFIX: &[u8] = b"TMSET1\0";
 
@@ -95,61 +103,54 @@ const MIN_APP_VERSION_KEY: &str = "min_app_version";
 const MIN_COMPATIBLE_APP_VERSION: &str = "0.2.19";
 
 impl Db {
-    /// Открыть/создать базу в data_dir/truemail.db и blob-store в data_dir/blobs.
+    /// Открыть или создать базу Turso и её каталог зашифрованных файлов.
     pub async fn open(data_dir: &Path, crypto: Arc<StorageCrypto>) -> Result<Self> {
         let database_key = DatabaseKey::open()?;
         Self::open_with_database_key(data_dir, crypto, &database_key).await
     }
 
-    pub(crate) async fn open_with_database_key(
+    /// Open Turso using explicitly supplied keys, for staging an offline import.
+    pub async fn open_with_database_key(
         data_dir: &Path,
         crypto: Arc<StorageCrypto>,
         database_key: &DatabaseKey,
     ) -> Result<Self> {
-        let db_path = data_dir.join("truemail.db");
-        prepare_encrypted_database(&db_path, database_key).await?;
-
-        // Читателей столько, сколько ядер реально может читать параллельно.
-        // Больше смысла нет: чтение упирается в CPU и диск, а каждое лишнее
-        // соединение SQLCipher стоит дорогого key derivation при открытии.
-        // Меньше двух - параллельные чтения UI выстраиваются в очередь.
+        let db_path = data_dir.join(DATABASE_FILENAME);
+        if !db_path.exists() && data_dir.join(LEGACY_DATABASE_FILENAME).exists() {
+            return Err(crate::Error::Other(
+                "Найдена база SQLCipher. Сначала перенесите её утилитой truemail-import.".into(),
+            ));
+        }
+        if db_path.is_file() && has_plaintext_sqlite_header(&db_path)? {
+            return Err(crate::Error::Crypto("файл Turso не зашифрован".into()));
+        }
         let readers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4)
             .clamp(2, 8) as u32;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(readers)
-            // Открытие каждого соединения SQLCipher - это key derivation, а он
-            // намеренно медленный. На слабом диске или под нагрузкой (свежий
-            // запуск, антивирус, параллельная синхронизация) стандартных 30
-            // секунд sqlx не хватает, и пользователь получает ошибку открытия
-            // хранилища там, где нужно было просто подождать.
-            .acquire_timeout(std::time::Duration::from_secs(120))
-            .connect_with(encrypted_options(&db_path, database_key, true))
-            .await?;
-        // Единственное соединение = очередь записи. Ждать в ней можно сколько
-        // угодно: это ожидание своей очереди, а не блокировки, и оно не падает.
-        let write_pool = SqlitePoolOptions::new()
+        let options = encrypted_options(&db_path, database_key)?;
+        // Open the writer first. All connections use one encrypted file and
+        // writes keep the ordering of the outbox and synchronization queues.
+        let write_pool = TursoPoolOptions::new()
             .max_connections(1)
-            // Первая полная синхронизация календаря может занимать единственный
-            // SQLCipher-писатель дольше стандартных 30 секунд sqlx. Этот пул —
-            // очередь записи, поэтому ожидаем завершения активной транзакции,
-            // а не показываем пользователю ложную ошибку хранилища.
             .acquire_timeout(std::time::Duration::from_secs(10 * 60))
-            // Несколько аккаунтов завершают сетевую синхронизацию одновременно
-            // и штатно ждут единственного SQLCipher-писателя. До 30 секунд это
-            // нормальная очередь, а не медленное получение соединения.
             .acquire_slow_threshold(std::time::Duration::from_secs(30))
-            .connect_with(encrypted_options(&db_path, database_key, true))
+            .connect_with(options.clone())
             .await?;
-
-        verify_sqlcipher(&pool).await?;
-
-        let blobs = BlobStore::new(data_dir.join("blobs"), crypto.clone())?;
+        let pool = TursoPoolOptions::new()
+            .max_connections(readers)
+            .acquire_timeout(std::time::Duration::from_secs(120))
+            .connect_with(options)
+            .await?;
+        let (_,): (i64,) = sqlx::query_as("SELECT count(*) FROM sqlite_schema")
+            .fetch_one(&pool)
+            .await?;
+        let blobs = BlobStore::new(data_dir.join(BLOB_DIRECTORY), crypto.clone())?;
         Ok(Self {
             pool,
             write_pool,
             blobs,
+            search_work: Arc::default(),
             message_parse_slots: Arc::new(tokio::sync::Semaphore::new(readers as usize)),
             message_file_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             composer_files_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -174,29 +175,32 @@ impl Db {
     /// своей очереди в пуле. `BEGIN IMMEDIATE` вместо обычного deferred `BEGIN`:
     /// deferred стартует читателем и берёт снимок БД, а если к первой записи
     /// снимок устарел, SQLite отдаёт SQLITE_BUSY сразу, не дожидаясь ничего.
-    pub async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    pub async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Turso>> {
         let started = std::time::Instant::now();
         let transaction = self.write_pool.begin_with("BEGIN IMMEDIATE").await?;
         let wait = started.elapsed();
         if wait >= std::time::Duration::from_secs(1) {
             tracing::warn!(
                 writer_wait_ms = wait.as_millis() as u64,
-                "SQLCipher writer queue wait"
+                "Turso writer queue wait"
             );
         }
         Ok(transaction)
     }
 
-    /// Прогнать все миграции из crates/core/migrations.
-    pub async fn migrate(&self) -> Result<()> {
-        // S-080: отметка читается до мигратора. Мигратор запускается первым
-        // шагом и на слишком новой базе упал бы техническим текстом раньше
-        // любой прикладной проверки.
+    /// Apply only the Turso schema. An offline import uses this before copying data.
+    pub async fn migrate_schema(&self) -> Result<()> {
         self.check_min_app_version().await?;
         sqlx::migrate!("./migrations")
             .run(&self.write_pool)
             .await
             .map_err(migrator_error)?;
+        Ok(())
+    }
+
+    /// Прогнать миграции и восстановить состояние приложения.
+    pub async fn migrate(&self) -> Result<()> {
+        self.migrate_schema().await?;
         self.encrypt_legacy_settings().await?;
         self.finalize_settings_encryption().await?;
         if let Err(error) = self.migrate_composer_draft_files().await {
@@ -336,9 +340,10 @@ impl Db {
     /// UI восстанавливает состояние именно так: перечислять ключи на его стороне
     /// нельзя - забытый в списке ключ означает молча не восстановленную настройку.
     pub async fn all_settings(&self) -> Result<std::collections::HashMap<String, String>> {
-        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT key, value FROM settings")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT key, CAST(value AS BLOB) FROM settings")
+                .fetch_all(&self.pool)
+                .await?;
         rows.into_iter()
             .map(|(key, value)| Ok((key, self.decrypt_setting(&value)?)))
             .collect()
@@ -366,7 +371,7 @@ impl Db {
     /// Читается из памяти: перечень загружен при открытии базы и обновляется
     /// тем же путём, которым пользователь меняет значение. Пределы спрашивают
     /// в горячих местах - на каждом письме списка, на каждом условии правила,
-    /// - а чтение настройки это запрос к SQLCipher и расшифровка значения.
+    /// - а чтение настройки это запрос к Turso и расшифровка значения.
     pub fn limit(&self, key: &str) -> i64 {
         self.limit_set().get(key)
     }
@@ -443,9 +448,10 @@ impl Db {
     /// Однократно зашифровать значения из старых версий и значения по умолчанию
     /// миграции. Выполняется до того, как настройки становятся доступны UI.
     async fn encrypt_legacy_settings(&self) -> Result<()> {
-        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT key, value FROM settings")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT key, CAST(value AS BLOB) FROM settings")
+                .fetch_all(&self.pool)
+                .await?;
         let mut transaction = self.begin_write().await?;
         for (key, value) in rows {
             if value.starts_with(ENCRYPTED_SETTING_PREFIX) {
@@ -465,28 +471,12 @@ impl Db {
         Ok(())
     }
 
-    /// Старые открытые значения могли остаться в свободных страницах SQLite или
-    /// WAL. После первой зашифрованной миграции очищаем их и ставим маркер, чтобы
-    /// не выполнять VACUUM при каждом запуске.
+    /// Settings are encrypted twice: at application level and in Turso pages.
+    /// The new file never stores decrypted page contents on disk.
     async fn finalize_settings_encryption(&self) -> Result<()> {
-        let completed: Option<(String,)> = sqlx::query_as(
-            "SELECT value FROM storage_meta WHERE key = 'settings_encryption_v1_vacuumed'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if completed.is_some() {
-            return Ok(());
-        }
-
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        sqlx::query("INSERT INTO storage_meta(key,value) VALUES ('settings_ciphertext_v2','1') ON CONFLICT(key) DO NOTHING")
             .execute(&self.write_pool)
             .await?;
-        sqlx::query("VACUUM").execute(&self.write_pool).await?;
-        sqlx::query(
-            "INSERT INTO storage_meta(key, value) VALUES('settings_encryption_v1_vacuumed', '1')",
-        )
-        .execute(&self.write_pool)
-        .await?;
         Ok(())
     }
 }
@@ -534,89 +524,17 @@ fn version_is_newer(candidate: &str, baseline: &str) -> bool {
     false
 }
 
-fn encrypted_options(
-    path: &Path,
-    database_key: &DatabaseKey,
-    create: bool,
-) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
+fn encrypted_options(path: &Path, database_key: &DatabaseKey) -> Result<TursoConnectOptions> {
+    let key = database_key.turso_hex_key();
+    let encryption = TursoEncryptionOptions::new("aes256gcm", key.as_str())?;
+    Ok(TursoConnectOptions::new()
         .filename(path)
-        .create_if_missing(create)
-        // Sqlx гарантирует, что специальный SQLCipher PRAGMA key выполняется
-        // первым для каждого соединения пула.
-        .pragma("key", database_key.pragma_value())
-        .foreign_keys(true)
-        .pragma("secure_delete", "ON")
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        // Никаких ожиданий блокировки: писатель ровно один (см. Db::write_pool),
-        // читатели в WAL ему не мешают, конкурировать некому. Если SQLite всё же
-        // ответит "database is locked" - это баг очереди, и он должен падать
-        // громко, а не прятаться за таймаутом. Ноль обязателен явно: у sqlx
-        // значение по умолчанию - 5 секунд.
+        .create_if_missing(true)
+        .encryption_options(encryption)
+        .pragma("foreign_keys", Some("ON".into()))
+        .pragma("synchronous", Some("FULL".into()))
         .busy_timeout(std::time::Duration::ZERO)
-        .disable_statement_logging()
-}
-
-async fn verify_sqlcipher(pool: &SqlitePool) -> Result<()> {
-    let cipher_version: Option<(String,)> = sqlx::query_as("PRAGMA cipher_version")
-        .fetch_optional(pool)
-        .await?;
-    let cipher_version = cipher_version
-        .map(|row| row.0)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| crate::Error::Crypto("сборка SQLite не содержит SQLCipher".into()))?;
-    let (sqlite_version,): (String,) = sqlx::query_as("SELECT sqlite_version()")
-        .fetch_one(pool)
-        .await?;
-    ensure_version_at_least("SQLCipher", &cipher_version, (4, 17, 0))?;
-    ensure_version_at_least("SQLite", &sqlite_version, (3, 53, 3))?;
-    let _: (i64,) = sqlx::query_as("SELECT count(*) FROM sqlite_master")
-        .fetch_one(pool)
-        .await
-        .map_err(|error| {
-            crate::Error::Crypto(format!("не удалось открыть SQLCipher БД: {error}"))
-        })?;
-    tracing::info!(%cipher_version, %sqlite_version, "SQLCipher storage opened");
-    Ok(())
-}
-
-fn ensure_version_at_least(product: &str, actual: &str, minimum: (u64, u64, u64)) -> Result<()> {
-    let mut parts = actual
-        .split(|character: char| !character.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| part.parse::<u64>().ok());
-    let parsed = (
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default(),
-    );
-    if parsed < minimum {
-        return Err(crate::Error::Crypto(format!(
-            "{product} {actual} устарел; требуется не ниже {}.{}.{}",
-            minimum.0, minimum.1, minimum.2
-        )));
-    }
-    Ok(())
-}
-
-async fn prepare_encrypted_database(path: &Path, database_key: &DatabaseKey) -> Result<()> {
-    recover_interrupted_migration(path)?;
-    if path.is_file() {
-        if has_plaintext_sqlite_header(path)? {
-            migrate_plaintext_database(path, database_key).await?;
-        } else if migration_path(path, ".plaintext.migrating").exists() {
-            // Проверяем существующую замену с настоящим ключом, прежде чем
-            // уничтожить единственную открытую копию. WAL рабочей базы сохраняем.
-            if std::fs::metadata(path)?.len() == 0 {
-                return Err(crate::Error::Crypto(
-                    "после миграции зашифрованная база оказалась пустой".into(),
-                ));
-            }
-            verify_encrypted_file(path, database_key).await?;
-            purge_plaintext_backup(path);
-        }
-    }
-    Ok(())
+        .disable_statement_logging())
 }
 
 fn has_plaintext_sqlite_header(path: &Path) -> Result<bool> {
@@ -626,173 +544,6 @@ fn has_plaintext_sqlite_header(path: &Path) -> Result<bool> {
         return Ok(false);
     }
     Ok(&header == b"SQLite format 3\0")
-}
-
-async fn migrate_plaintext_database(path: &Path, database_key: &DatabaseKey) -> Result<()> {
-    let encrypted = migration_path(path, ".sqlcipher.tmp");
-    let backup = migration_path(path, ".plaintext.migrating");
-    if backup.exists() {
-        return Err(crate::Error::Crypto(
-            "рядом с открытой базой уже есть резервная копия миграции".into(),
-        ));
-    }
-    remove_database_files(&encrypted)?;
-    // Main connection deliberately has SQLITE_OPEN_CREATE disabled. ATTACH
-    // inherits those flags, so create the empty destination ourselves first.
-    std::fs::File::create(&encrypted)?;
-
-    let plain_options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .foreign_keys(false)
-        .disable_statement_logging();
-    let mut connection = SqliteConnection::connect_with(&plain_options).await?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&mut connection)
-        .await?;
-    let (user_version,): (i64,) = sqlx::query_as("PRAGMA user_version")
-        .fetch_one(&mut connection)
-        .await?;
-
-    let encrypted_path = escape_sql_literal(&encrypted.to_string_lossy());
-    let attach = format!(
-        "ATTACH DATABASE '{encrypted_path}' AS encrypted KEY {}",
-        database_key.pragma_value()
-    );
-    // Путь экранируется как SQL-литерал, а key состоит только из 64 hex-цифр.
-    sqlx::query(AssertSqlSafe(attach))
-        .execute(&mut connection)
-        .await?;
-    let export_result = sqlx::query("SELECT sqlcipher_export('encrypted')")
-        .execute(&mut connection)
-        .await;
-    if let Err(error) = export_result {
-        let _ = sqlx::query("DETACH DATABASE encrypted")
-            .execute(&mut connection)
-            .await;
-        connection.close().await?;
-        remove_database_files(&encrypted)?;
-        return Err(error.into());
-    }
-    // user_version прочитан как i64 из самой SQLite, поэтом инъекция невозможна.
-    sqlx::query(AssertSqlSafe(format!(
-        "PRAGMA encrypted.user_version = {user_version}"
-    )))
-    .execute(&mut connection)
-    .await?;
-    sqlx::query("DETACH DATABASE encrypted")
-        .execute(&mut connection)
-        .await?;
-    connection.close().await?;
-
-    remove_sidecars(path)?;
-    verify_encrypted_file(&encrypted, database_key).await?;
-    remove_sidecars(&encrypted)?;
-
-    std::fs::rename(path, &backup)?;
-    if let Err(error) = std::fs::rename(&encrypted, path) {
-        let _ = std::fs::rename(&backup, path);
-        return Err(error.into());
-    }
-    purge_plaintext_backup(path);
-    tracing::info!(database = %path.display(), "plaintext SQLite migrated to SQLCipher");
-    Ok(())
-}
-
-async fn verify_encrypted_file(path: &Path, database_key: &DatabaseKey) -> Result<()> {
-    if has_plaintext_sqlite_header(path)? {
-        return Err(crate::Error::Crypto(
-            "результат миграции SQLCipher остался открытым SQLite".into(),
-        ));
-    }
-    let options = encrypted_options(path, database_key, false);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await?;
-    verify_sqlcipher(&pool).await?;
-    pool.close().await;
-    Ok(())
-}
-
-fn purge_plaintext_backup(path: &Path) {
-    let backup = migration_path(path, ".plaintext.migrating");
-    for file in [
-        sidecar_path(&backup, "-wal"),
-        sidecar_path(&backup, "-shm"),
-        backup,
-    ] {
-        if let Err(error) = secure_remove_file(&file) {
-            tracing::error!(%error, "не удалось стереть открытую копию базы, повторим при запуске");
-            break;
-        }
-    }
-}
-
-fn recover_interrupted_migration(path: &Path) -> Result<()> {
-    let encrypted = migration_path(path, ".sqlcipher.tmp");
-    let backup = migration_path(path, ".plaintext.migrating");
-    if !path.exists() && backup.exists() {
-        std::fs::rename(&backup, path)?;
-    }
-    if path.exists() {
-        remove_database_files(&encrypted)?;
-    }
-    Ok(())
-}
-
-fn migration_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut value = path.as_os_str().to_owned();
-    value.push(suffix);
-    PathBuf::from(value)
-}
-
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut value = path.as_os_str().to_owned();
-    value.push(suffix);
-    PathBuf::from(value)
-}
-
-fn remove_sidecars(path: &Path) -> Result<()> {
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = sidecar_path(path, suffix);
-        if sidecar.exists() {
-            std::fs::remove_file(sidecar)?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_database_files(path: &Path) -> Result<()> {
-    remove_sidecars(path)?;
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn secure_remove_file(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
-    let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(0))?;
-    let zeros = [0_u8; 64 * 1024];
-    let mut remaining = len;
-    while remaining > 0 {
-        let count = remaining.min(zeros.len() as u64) as usize;
-        file.write_all(&zeros[..count])?;
-        remaining -= count as u64;
-    }
-    file.sync_all()?;
-    drop(file);
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-
-fn escape_sql_literal(value: &str) -> String {
-    value.replace('\'', "''")
 }
 
 #[cfg(test)]
@@ -1044,7 +795,7 @@ mod tests {
 
         db.close().await;
         drop(db);
-        let database_path = root.join("truemail.db");
+        let database_path = root.join(DATABASE_FILENAME);
         assert!(!has_plaintext_sqlite_header(&database_path).expect("read database header"));
         std::fs::remove_dir_all(root).expect("remove temp data dir");
     }
@@ -1070,30 +821,31 @@ mod tests {
             .run(&db.write_pool)
             .await
             .expect("run structural migrations");
-        let (before,): (Vec<u8>,) = sqlx::query_as("SELECT value FROM settings WHERE key='locale'")
-            .fetch_one(&db.pool)
-            .await
-            .expect("read structural migration value");
+        let (before,): (Vec<u8>,) =
+            sqlx::query_as("SELECT CAST(value AS BLOB) FROM settings WHERE key='locale'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("read structural migration value");
         assert_eq!(before, b"ru");
 
         // Db::migrate is the public contract and safely finishes an already
         // structurally migrated database.
         db.migrate().await.expect("complete application migration");
-        let (after,): (Vec<u8>,) = sqlx::query_as("SELECT value FROM settings WHERE key='locale'")
-            .fetch_one(&db.pool)
-            .await
-            .expect("read encrypted migration value");
+        let (after,): (Vec<u8>,) =
+            sqlx::query_as("SELECT CAST(value AS BLOB) FROM settings WHERE key='locale'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("read encrypted migration value");
         assert!(after.starts_with(ENCRYPTED_SETTING_PREFIX));
         assert_eq!(
             db.setting("locale").await.expect("decrypt locale"),
             Some("ru".into())
         );
-        let (completed,): (String,) = sqlx::query_as(
-            "SELECT value FROM storage_meta WHERE key='settings_encryption_v1_vacuumed'",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .expect("read completion marker");
+        let (completed,): (String,) =
+            sqlx::query_as("SELECT value FROM storage_meta WHERE key='settings_ciphertext_v2'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("read completion marker");
         assert_eq!(completed, "1");
 
         db.close().await;
@@ -1305,68 +1057,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plaintext_database_is_migrated_without_losing_data() {
-        let root =
-            std::env::temp_dir().join(format!("truemail-migration-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).expect("create temp data dir");
-        let database_path = root.join("truemail.db");
-        let options = SqliteConnectOptions::new()
-            .filename(&database_path)
-            .create_if_missing(true);
-        let mut plaintext = SqliteConnection::connect_with(&options)
-            .await
-            .expect("open plaintext database");
-        sqlx::query("CREATE TABLE legacy(value TEXT NOT NULL)")
-            .execute(&mut plaintext)
-            .await
-            .expect("create legacy table");
-        sqlx::query("INSERT INTO legacy(value) VALUES('preserved')")
-            .execute(&mut plaintext)
-            .await
-            .expect("insert legacy value");
-        sqlx::query("PRAGMA user_version = 7")
-            .execute(&mut plaintext)
-            .await
-            .expect("set user version");
-        plaintext.close().await.expect("close plaintext database");
-        assert!(has_plaintext_sqlite_header(&database_path).expect("read plaintext header"));
-        let original = std::fs::read(&database_path).unwrap();
-
-        let crypto = Arc::new(StorageCrypto::from_key(random_key()));
-        let database_key = DatabaseKey::from_key(random_key());
-        let db = Db::open_with_database_key(&root, crypto.clone(), &database_key)
-            .await
-            .expect("migrate and open database");
-        let (value,): (String,) = sqlx::query_as("SELECT value FROM legacy")
-            .fetch_one(&db.pool)
-            .await
-            .expect("read migrated value");
-        let (user_version,): (i64,) = sqlx::query_as("PRAGMA user_version")
-            .fetch_one(&db.pool)
-            .await
-            .expect("read migrated user version");
-        assert_eq!(value, "preserved");
-        assert_eq!(user_version, 7);
-        db.close().await;
-        assert!(!has_plaintext_sqlite_header(&database_path).expect("read encrypted header"));
-        let backup = migration_path(&database_path, ".plaintext.migrating");
-        std::fs::write(&backup, &original).unwrap();
-        let wrong_key = DatabaseKey::from_key(random_key());
-        assert!(
-            Db::open_with_database_key(&root, crypto.clone(), &wrong_key)
-                .await
-                .is_err()
-        );
-        assert_eq!(std::fs::read(&backup).unwrap(), original);
-        let reopened = Db::open_with_database_key(&root, crypto, &database_key)
-            .await
-            .unwrap();
-        assert!(
-            !backup.exists(),
-            "открытая копия остаётся рядом с исправной базой"
-        );
-        reopened.close().await;
-        std::fs::remove_dir_all(root).expect("remove temp data dir");
+    async fn a_legacy_profile_cannot_be_opened_as_an_empty_turso_database() {
+        let dir = std::env::temp_dir().join(format!("truemail-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let legacy = dir.join(LEGACY_DATABASE_FILENAME);
+        let source = b"existing SQLCipher file";
+        std::fs::write(&legacy, source).unwrap();
+        let db = Db::open_with_database_key(
+            &dir,
+            Arc::new(StorageCrypto::from_key(random_key())),
+            &DatabaseKey::from_key(random_key()),
+        )
+        .await;
+        assert!(db.is_err());
+        assert_eq!(std::fs::read(legacy).unwrap(), source);
+        assert!(!dir.join(DATABASE_FILENAME).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1477,7 +1183,7 @@ mod tests {
             .expect("folder id");
         sqlx::query("INSERT INTO messages(account_id, folder_id, uid, subject, preview) VALUES(?, ?, 1, 'secret subject', 'secret preview')")
             .bind(account.id).bind(folder_id).execute(&db.write_pool).await.expect("insert message");
-        let (before,): (i64,) = sqlx::query_as("SELECT count(*) FROM messages_fts")
+        let (before,): (i64,) = sqlx::query_as("SELECT count(*) FROM message_search")
             .fetch_one(&db.pool)
             .await
             .expect("fts count");
@@ -1690,9 +1396,9 @@ mod tests {
                 .as_deref(),
             Some("cached body")
         );
-        use crate::search::{Fts5Index, SearchIndex};
+        use crate::search::{SearchIndex, TursoSearch};
         assert!(
-            Fts5Index::new(db.clone())
+            TursoSearch::new(db.clone())
                 .search("Invitation", 10)
                 .await
                 .expect("search indexed MIME body")
@@ -1873,7 +1579,7 @@ mod tests {
         .expect("insert API test client");
         let api_core = Arc::new(crate::Core {
             db: db.clone(),
-            search: Arc::new(crate::search::Fts5Index::new(db.clone())),
+            search: Arc::new(crate::search::TursoSearch::new(db.clone())),
             crypto: crypto.clone(),
             accounts: crate::account::AccountManager::new(db.clone()),
         });
@@ -1945,7 +1651,7 @@ mod tests {
             .execute(&db.write_pool)
             .await
             .expect("delete account");
-        let (after,): (i64,) = sqlx::query_as("SELECT count(*) FROM messages_fts")
+        let (after,): (i64,) = sqlx::query_as("SELECT count(*) FROM message_search")
             .fetch_one(&db.pool)
             .await
             .expect("fts count after cascade");
@@ -2911,18 +2617,17 @@ mod tests {
                 .expect("inbox id");
         let mut message_ids = Vec::new();
         for uid in [41_i64, 42] {
-            let id = sqlx::query(
+            let id = sqlx::query_scalar(
                 "INSERT INTO messages(account_id, folder_id, uid, subject)
-                 VALUES(?, ?, ?, ?)",
+                 VALUES(?, ?, ?, ?) RETURNING id",
             )
             .bind(account.id)
             .bind(inbox_id)
             .bind(uid)
             .bind(format!("Message {uid}"))
-            .execute(&db.write_pool)
+            .fetch_one(&db.write_pool)
             .await
-            .expect("insert message")
-            .last_insert_rowid();
+            .expect("insert message");
             message_ids.push(id);
         }
 

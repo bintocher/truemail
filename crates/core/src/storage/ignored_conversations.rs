@@ -97,7 +97,7 @@ impl Db {
     /// завершается, когда новые идентификаторы перестают добавляться или набор
     /// достиг предела.
     pub(crate) async fn build_conversation_set(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         account_id: i64,
         seed: Vec<String>,
         max_ids: usize,
@@ -232,7 +232,7 @@ impl Db {
 
     /// Записи, которым уже принадлежит хотя бы один идентификатор набора.
     async fn conversation_owner(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         account_id: i64,
         ids: &[String],
     ) -> Result<Vec<i64>> {
@@ -259,7 +259,7 @@ impl Db {
     /// Локальные письма набора, которые уйдут в корзину: только рабочие папки
     /// этого ящика. Именно они попадают в снимок кандидатов (S-014).
     async fn conversation_candidates(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         account_id: i64,
         messages: &[i64],
     ) -> Result<Vec<i64>> {
@@ -446,7 +446,7 @@ impl Db {
     /// новом письме для слияния мало: заголовки приходят с письмом и
     /// подделываются, а слияние уносит чужую переписку в корзину (S-046).
     async fn linked_by_local_message(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         account_id: i64,
         set: &ConversationSet,
         keep: i64,
@@ -498,7 +498,7 @@ impl Db {
 
     /// Идентификаторы, принадлежащие записи.
     async fn conversation_id_set(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         conversation_id: i64,
     ) -> Result<HashSet<String>> {
         let rows: Vec<(String,)> = sqlx::query_as(
@@ -513,7 +513,7 @@ impl Db {
     /// Перенести идентификаторы, перемещения и задания второй записи в первую
     /// и удалить вторую (S-045).
     async fn merge_conversations(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         keep: i64,
         drop: i64,
     ) -> Result<()> {
@@ -546,7 +546,7 @@ impl Db {
     /// Предел набора приходит параметром: функция не метод базы, а держать
     /// второе чтение настройки внутри неделимой операции незачем.
     async fn store_conversation_ids(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         conversation_id: i64,
         account_id: i64,
         ids: &[String],
@@ -853,7 +853,7 @@ impl Db {
 
     /// Запомнить исходную папку и приметы письма до перемещения (S-020).
     async fn remember_move(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         conversation_id: i64,
         message: &StageMessage,
         outcome: &TakeawayOutcome,
@@ -894,7 +894,7 @@ impl Db {
     /// Состояние операции очереди. Выполненная операция из очереди удаляется,
     /// поэтому её отсутствие и означает успех.
     async fn operation_status(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         operation_id: i64,
     ) -> Result<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as("SELECT status FROM outbox_ops WHERE id=?")
@@ -907,7 +907,7 @@ impl Db {
     /// Записать состояние возврата письма и, когда он поставлен в очередь,
     /// номер его операции.
     async fn set_return_state(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         move_id: i64,
         state: &str,
         return_operation_id: Option<i64>,
@@ -1361,7 +1361,7 @@ impl Db {
 
     /// Запись, которой принадлежит хотя бы один идентификатор письма.
     async fn conversation_for_ids(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         account_id: i64,
         ids: &[String],
     ) -> Result<Option<(i64, String)>> {
@@ -1387,7 +1387,7 @@ impl Db {
     /// Набор, добравший предел идентификаторов, переводится в состояние
     /// частичного покрытия (S-028).
     async fn mark_partial_if_full(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         conversation_id: i64,
         max_ids: i64,
     ) -> Result<()> {

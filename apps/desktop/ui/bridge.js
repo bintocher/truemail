@@ -361,6 +361,9 @@ window.corePageSize = null;
     scheduleReload();
     window.scheduleStorageStatus?.();
   }).catch(console.error);
+  const searchIndexListener = tauri.event?.listen("truemail-search-index-ready", () => {
+    window.refreshActiveSearch?.();
+  }).catch(console.error);
   tauri.event?.listen("truemail-imap-reconciliation", event => window.handleImapReconciliation(event.payload)).catch(console.error);
   tauri.event?.listen("truemail-permanent-delete-unavailable", () => {
     showToast(L("Почтовый сервер не поддерживает безопасное удаление письма навсегда.",
@@ -407,6 +410,7 @@ window.corePageSize = null;
     changedMailAccounts.clear();
     window.resetManualMailRefresh?.();
     await window.reloadCoreData?.();
+    await searchIndexListener;
     await window.tm.startRealtime();
   }).catch(console.error);
 
@@ -598,7 +602,7 @@ window.corePageSize = null;
           releaseSnoozed,
           { timers: window },
         );
-        window.tm.startRealtime().catch(console.error);
+        Promise.resolve(searchIndexListener).then(() => window.tm.startRealtime()).catch(console.error);
         window.tm.syncAccounts().catch(console.error);
         window.tm.syncAuxiliaryAccounts().catch(console.error);
         // DAV не имеет push-канала: обновляем календарь и контакты отдельно,

@@ -115,7 +115,7 @@ impl Db {
     /// заведён по той же причине, что и прогресс правила: без него стадия
     /// заново разбирала бы всю историю писем на каждой синхронизации.
     pub(crate) async fn stage_cursor(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         stage: &str,
     ) -> Result<i64> {
         let stored: Option<(i64,)> =
@@ -129,7 +129,7 @@ impl Db {
     /// Двинуть курсор стадии вперёд. Назад он не откатывается: письмо, уже
     /// разобранное стадией, второй раз ей не достаётся.
     pub(crate) async fn set_stage_cursor(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         stage: &str,
         message_id: i64,
     ) -> Result<()> {
@@ -181,7 +181,7 @@ impl Db {
     /// сами номера писем, а не только их граница: по подтверждению в корзину
     /// уходят ровно те письма, которые были показаны пользователю.
     pub(crate) async fn save_stage_snapshot(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         kind: &str,
         payload: &str,
         max_message_id: i64,
@@ -226,7 +226,7 @@ impl Db {
     /// нельзя - между проверкой и удалением второе подтверждение израсходовало
     /// бы тот же ключ.
     pub(crate) async fn consume_stage_snapshot(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         key: &str,
         kind: &str,
         snapshot_hours: i64,
@@ -263,7 +263,7 @@ impl Db {
     /// уборки работают внутри чужой транзакции, а база настроек за ней не
     /// видна.
     async fn purge_stale_snapshots_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         kind: Option<&str>,
         snapshot_hours: i64,
     ) -> Result<()> {
@@ -310,7 +310,7 @@ impl Db {
     /// Отложить письмо до следующего прохода: его повторяют по номеру, поэтому
     /// движение общего курсора не выводит его из остатка навсегда (S-019).
     pub(crate) async fn defer_stage_message(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         kind: &str,
         job_id: i64,
         message_id: i64,
@@ -329,7 +329,7 @@ impl Db {
 
     /// Письмо обработано: откладывать его больше не нужно.
     pub(crate) async fn clear_stage_deferral(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         kind: &str,
         job_id: i64,
         message_id: i64,
@@ -345,7 +345,7 @@ impl Db {
 
     /// Задание закрыто: его отложенные письма больше никого не ждут.
     pub(crate) async fn clear_stage_deferrals(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         kind: &str,
         job_id: i64,
     ) -> Result<()> {
@@ -362,7 +362,7 @@ impl Db {
     /// навсегда - правила его больше не разбирают, а в уведомление о новой
     /// почте оно не попадает, хотя лежит во входящих.
     pub(crate) async fn cancel_marked_operations(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         marker: &str,
     ) -> Result<i64> {
         sqlx::query(
@@ -386,7 +386,7 @@ impl Db {
 
     /// Число перемещений по метке, которые отменить уже нельзя (S-042).
     pub(crate) async fn count_irreversible_operations(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
         marker: &str,
     ) -> Result<i64> {
         let row: (i64,) = sqlx::query_as(
@@ -401,7 +401,7 @@ impl Db {
 
     /// Наибольший номер письма: граница снимка кандидатов.
     pub(crate) async fn max_message_id(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut sqlx::Transaction<'_, sqlx_turso_core::Turso>,
     ) -> Result<i64> {
         let last_id = sqlx::query_scalar(
             "SELECT max(last_id,coalesce((SELECT max(id) FROM messages),0))

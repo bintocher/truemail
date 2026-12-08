@@ -92,12 +92,14 @@ function getStaticCmds(){const en=smartIsEnglish(),gAct=en?'Actions':'Дейст
 const paletteContactKeysCache=personSearch.createPersonSearchCache();
 window.invalidatePaletteContactCache=()=>paletteContactKeysCache.invalidate();
 let sel=0,currentCommands=[],searchHistory=[];
+let searchSerial=0,activeSearch=null,refreshAfterSearch=false;
+function searchMessageKey(message){return message.id??`${message.folder_id}:${message.uid}`;}
 function searchTerms(q){return q.split(/\s+/).filter(token=>token&&!/^from:/i.test(token)&&!/^has:attachments?$/i.test(token)).join(' ').trim();}
 function highlightMatch(value,q){const text=String(value||''),needle=searchTerms(q);if(!needle)return escapeHtml(text);const candidates=[needle,conv(needle.toLocaleLowerCase(),RU,EN),conv(needle.toLocaleLowerCase(),EN,RU)];let found=-1,length=0;for(const candidate of candidates){const index=text.toLocaleLowerCase().indexOf(candidate);if(index>=0){found=index;length=candidate.length;break;}}return found<0?escapeHtml(text):`${escapeHtml(text.slice(0,found))}<mark>${escapeHtml(text.slice(found,found+length))}</mark>${escapeHtml(text.slice(found+length))}`;}
 function buildResults(q,coreResults=[]){const base=[...getStaticCmds()];
   if(!q.trim())searchHistory.forEach(value=>base.unshift({g:wizardLocale==='en'?'Recent searches':'Недавние запросы',i:'search',t:value,a:()=>{openCmd();cmdInput.value=value;cmdInput.dispatchEvent(new Event('input'));}}));
   if(q.trim()){
-    coreResults.forEach(m=>base.push({g:smartIsEnglish()?'Messages':'Письма',i:'inbox',t:m.subject||(smartIsEnglish()?'(no subject)':'(без темы)'),sub:(m.from?.name||m.from?.email||'')+' · '+(m.preview||'').slice(0,80),searchHit:true,a:()=>{goMail();showMessage(m);}}));
+    coreResults.forEach(m=>base.push({g:smartIsEnglish()?'Messages':'Письма',i:'inbox',t:m.subject||(smartIsEnglish()?'(no subject)':'(без темы)'),sub:(m.from?.name||m.from?.email||'')+' · '+(m.preview||'').slice(0,80),messageKey:searchMessageKey(m),searchHit:true,a:()=>{goMail();showMessage(m);}}));
     coreContacts.forEach(c=>{const g=smartIsEnglish()?'Contacts':'Контакты';base.push({g,i:'people',t:c.display_name,sub:c.emails?.[0]?.email||'',a:goContacts,
       // Ключи транслитерации контакта считаются один раз и переиспользуются между
       // нажатиями клавиш (S-012); строка совпадает с той, что раньше шла в matchQ.
@@ -108,16 +110,62 @@ function buildResults(q,coreResults=[]){const base=[...getStaticCmds()];
   // кэшированным ключам, у остальных команд - обычный personMatches (S-017:
   // совпадение только через транслит не подсвечивается - см. highlightMatch).
   return q.trim()?base.filter(c=>c.searchHit||(terms&&(c.personKeys?termVariants.some(variant=>c.personKeys.some(key=>key.includes(variant))):personSearch.personMatches(c.t+' '+(c.sub||'')+' '+c.g,terms)))):base;}
-function renderCmd(q='',coreResults=[]){const f=buildResults(q,coreResults);currentCommands=f;sel=0;let html='',lg='';
+function renderCmd(q='',coreResults=[],keepSelection=false){
+  const previous=keepSelection?currentCommands[sel]:null;
+  const scrollTop=cmdlist.scrollTop;
+  const f=buildResults(q,coreResults);currentCommands=f;sel=0;let html='',lg='';
+  if(previous){
+    const index=f.findIndex(command=>previous.searchHit
+      ? command.searchHit&&command.messageKey===previous.messageKey
+      : !command.searchHit&&command.g===previous.g&&command.t===previous.t&&command.sub===previous.sub);
+    if(index>=0)sel=index;
+  }
   f.forEach((c,idx)=>{if(c.g!==lg){html+=`<div class="cmdgrp">${escapeHtml(c.g)}</div>`;lg=c.g;}const icon=Object.hasOwn(ic,c.i)?c.i:'inbox';
-    html+=`<div class="cmdrow${idx===0?' sel':''}" data-idx="${idx}"><i data-i="${icon}"></i><span class="ctitle">${highlightMatch(c.t,q)}</span>${c.sub?`<span class="csub">${highlightMatch(c.sub,q)}</span>`:''}<span class="ck">${(c.k||[]).map(k=>`<span class="kbd">${escapeHtml(k)}</span>`).join('')}</span></div>`;});
+    html+=`<div class="cmdrow${idx===sel?' sel':''}" data-idx="${idx}"><i data-i="${icon}"></i><span class="ctitle">${highlightMatch(c.t,q)}</span>${c.sub?`<span class="csub">${highlightMatch(c.sub,q)}</span>`:''}<span class="ck">${(c.k||[]).map(k=>`<span class="kbd">${escapeHtml(k)}</span>`).join('')}</span></div>`;});
   cmdlist.innerHTML=html||`<div class="cmdgrp">${smartIsEnglish()?'Nothing found':'Ничего не найдено'}</div>`;renderIcons(cmdlist);
+  if(keepSelection){cmdlist.scrollTop=scrollTop;cmdlist.querySelector('.cmdrow.sel')?.scrollIntoView?.({block:'nearest'});}
   cmdlist.querySelectorAll('.cmdrow').forEach(r=>r.onclick=()=>{const c=f[+r.dataset.idx];closeCmd();window.restoreActiveToShown?.();c?.a?.();});}
-function openCmd(){overlay.classList.add('open');cmdInput.value='';renderCmd();cmdInput.focus();}
-function closeCmd(){overlay.classList.remove('open');}
+function cancelPaletteSearch(){searchSerial++;activeSearch=null;refreshAfterSearch=false;}
+function openCmd(){cancelPaletteSearch();overlay.classList.add('open');cmdInput.value='';renderCmd();cmdInput.focus();}
+function closeCmd(){cancelPaletteSearch();overlay.classList.remove('open');}
 document.getElementById('searchBox').onclick=openCmd;
-let searchSerial=0;
-cmdInput.oninput=async()=>{const q=cmdInput.value,serial=++searchSerial;if(!q.trim()){renderCmd();return;}renderCmd(q,[]);try{const batches=await Promise.all(layoutQueries(q).map(value=>window.tm?.search(value)||[])),seen=new Set(),found=batches.flat().filter(item=>{const key=item.id??`${item.folder_id}:${item.uid}`;if(seen.has(key))return false;seen.add(key);return true;});if(serial===searchSerial){renderCmd(q,found);if(searchTerms(q).length>=2){searchHistory=[q,...searchHistory.filter(item=>item!==q)].slice(0,10);window.tm?.setSetting('search_history',JSON.stringify(searchHistory)).catch(console.error);}}}catch(e){console.error('search',e);}};
+async function runPaletteSearch(refresh=false){
+  const q=cmdInput.value;
+  if(refresh){
+    if(!overlay.classList.contains('open')||!q.trim())return;
+    if(activeSearch!==null){refreshAfterSearch=true;return;}
+  }else{
+    cancelPaletteSearch();
+    if(!q.trim()){renderCmd();return;}
+    renderCmd(q,[]);
+  }
+  const serial=++searchSerial;
+  activeSearch=serial;
+  try{
+    const batches=await Promise.all(layoutQueries(q).map(value=>window.tm?.search(value)||[]));
+    if(serial!==searchSerial)return;
+    const seen=new Set(),found=batches.flat().filter(message=>{
+      const key=searchMessageKey(message);
+      if(seen.has(key))return false;
+      seen.add(key);
+      return true;
+    });
+    renderCmd(q,found,refresh);
+    if(!refresh&&searchTerms(q).length>=2){
+      searchHistory=[q,...searchHistory.filter(item=>item!==q)].slice(0,10);
+      window.tm?.setSetting('search_history',JSON.stringify(searchHistory)).catch(console.error);
+    }
+  }catch(error){
+    if(serial===searchSerial)console.error('search',error);
+  }finally{
+    if(activeSearch===serial){
+      activeSearch=null;
+      if(refreshAfterSearch){refreshAfterSearch=false;void runPaletteSearch(true);}
+    }
+  }
+}
+cmdInput.oninput=()=>runPaletteSearch();
+window.refreshActiveSearch=()=>runPaletteSearch(true);
 overlay.onclick=e=>{if(e.target===overlay)closeCmd();};
 const activeKeybindings=new Map([
   ['toggle_window','Ctrl+Shift+M'],['compose_global','Ctrl+Shift+C'],['quick_search','Ctrl+Shift+F'],

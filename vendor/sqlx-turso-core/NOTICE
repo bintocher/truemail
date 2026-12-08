@@ -1,0 +1,3 @@
+Derived from avencera/sqlx-turso, commit b7e5fab909f5403f67f69d69d621f8f72e472a1f.
+Upstream declares MIT OR Apache-2.0. Distributed here under Apache-2.0.
+Modified for truemail and for the pinned SQLx and Turso versions.

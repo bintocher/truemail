@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "truemail-import"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+rpassword = "7.5"
+sha2 = "0.11"
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx-turso-core = { path = "../../vendor/sqlx-turso-core" }
+libsqlite3-sys = { version = "=0.37.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+truemail-core = { path = "../../crates/core" }
+zeroize = "1"
+
+[patch.crates-io]
+libsqlite3-sys = { path = "../../vendor/libsqlite3-sys" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

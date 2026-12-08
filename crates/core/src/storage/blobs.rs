@@ -7,7 +7,7 @@ use crate::crypto::StorageCrypto;
 use rand::Rng as _;
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -88,6 +88,43 @@ impl BlobStore {
     pub fn get(&self, reference: &str) -> Result<Vec<u8>> {
         let enc = std::fs::read(self.root.join(reference))?;
         self.crypto.decrypt_with_aad(&enc, reference.as_bytes())
+    }
+
+    pub(super) fn import_encrypted(&self, source_root: &Path, reference: &str) -> Result<()> {
+        use std::io::Write as _;
+
+        let (prefix, name) = reference
+            .split_once('/')
+            .filter(|(prefix, name)| {
+                prefix.len() == 2
+                    && name.len() == 46
+                    && prefix
+                        .bytes()
+                        .chain(name.bytes())
+                        .all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or_else(|| {
+                crate::Error::Other("Некорректная ссылка на зашифрованный файл".into())
+            })?;
+        let source = source_root.join(prefix).join(name).canonicalize()?;
+        if !source.starts_with(source_root) || !source.is_file() {
+            return Err(crate::Error::Other(
+                "Недопустимый путь к зашифрованному файлу".into(),
+            ));
+        }
+
+        let ciphertext = std::fs::read(source)?;
+        self.crypto
+            .decrypt_with_aad(&ciphertext, reference.as_bytes())?;
+        let destination = self.root.join(prefix);
+        std::fs::create_dir_all(&destination)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination.join(name))?;
+        file.write_all(&ciphertext)?;
+        file.sync_all()?;
+        Ok(())
     }
 
     /// Удалить blob.
