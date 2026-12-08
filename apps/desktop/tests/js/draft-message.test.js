@@ -868,6 +868,20 @@ test('a standard draft does not inherit the signature kind of a discarded reply'
   assert.equal(saved.signature_kind, 'new');
 });
 
+test('a cancelled reply restores the reply signature kind from its own quote header', async () => {
+  const ui = await openMail();
+  ui.evaluate("applyCancelledSendToComposer({subject:'Re: Тема',body_html:'<div class=\"mail-quote-head\">Цитата:</div><blockquote>Письмо</blockquote>'})");
+  assert.equal(ui.evaluate('draftPayload().signature_kind'), 'reply');
+});
+
+test('a nested quote header does not prevent inserting an automatic signature', async () => {
+  const ui = await openMail({listSignatures: () => [{kind: 'reply', enabled: true, body_html: '<p>Подпись ящика</p>'}]});
+  ui.evaluate("document.querySelector('.from-sel').innerHTML='<option value=\"1\">One</option>';document.querySelector('.from-sel').value='1';compEditEl.innerHTML='<blockquote><div class=\"mail-quote-head\">Вложенная цитата</div></blockquote>'");
+  await ui.evaluate("applyComposerSignature('reply')");
+  assert.match(ui.byId('compEdit').innerHTML, /Подпись ящика/);
+  assert.match(ui.byId('compEdit').innerHTML, /Вложенная цитата/);
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),
@@ -1495,6 +1509,22 @@ test('edits made while the scheduling confirmation is visible remain in the edit
   assert.equal(ui.byId('compSubj').value, 'Правки после подтверждения');
   const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
   assert.equal(JSON.parse(saved.args[1]).subject, 'Правки после подтверждения');
+});
+
+test('the scheduling confirmation does not close the editor while a selected file is loading', async () => {
+  let releaseFile;
+  const ui = await openMail({scheduleMessage: () => 77});
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо';const scheduled=document.getElementById('compSendAt');scheduled.classList.remove('hidden');scheduled.value='2030-01-01T09:00'");
+  await ui.byId('compSendLater').onclick();
+  const attachment = ui.context.queueCompFiles([{name:'file.txt',type:'text/plain',size:1,arrayBuffer:()=>new Promise(resolve=>{releaseFile=()=>resolve(Uint8Array.from([1]).buffer);})}]);
+  await settle();
+  const waiting = ui.clock.advance(800);
+  await settle();
+  assert.equal(ui.byId('compSubj').value, 'Первое письмо');
+  releaseFile();
+  await Promise.all([attachment, waiting]);
+  assert.deepEqual([...attachmentNames(ui)], ['file.txt']);
+  assert.equal(ui.byId('compSubj').value, 'Первое письмо');
 });
 
 test('S-036: unsubscribing by email from the list menu preserves the unsent letter', async () => {

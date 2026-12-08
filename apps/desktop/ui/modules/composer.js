@@ -62,11 +62,14 @@ window.composerFromValue=()=>composerFromAccount==null?'':String(composerFromAcc
 function installedComposerSignature(body){
   return Array.from(body.children).find(child=>child.classList.contains('composer-signature'))??null;
 }
+function composerQuoteHeader(){
+  return Array.from(compEditEl.children).find(child=>child.classList.contains('mail-quote-head'))??null;
+}
 function isUneditedComposerSignature(signature){
   return signature!==null&&signature.innerHTML===composerSignatureBaseline;
 }
 window.restoreComposerSignature=(unedited,kind)=>{
-  const legacyReply=kind==null&&Array.from(compEditEl.children).some(child=>child.classList.contains('mail-quote-head'));
+  const legacyReply=kind==null&&composerQuoteHeader()!==null;
   composerSignatureKind=kind==='reply'||legacyReply?'reply':'new';
   composerSignatureBaseline=unedited===true?installedComposerSignature(compEditEl)?.innerHTML??null:null;
 };
@@ -90,7 +93,7 @@ async function applyComposerSignature(kind=composerSignatureKind){
     node.className='composer-signature';
     node.innerHTML=editorSafeHtml(signature.body_html);
     composerSignatureBaseline=node.innerHTML;
-    const quote=compEditEl.querySelector('.mail-quote-head');
+    const quote=composerQuoteHeader();
     if(quote)compEditEl.insertBefore(node,quote);
     else compEditEl.appendChild(node);
     scheduleDraftSave();
@@ -1075,6 +1078,7 @@ function applyCancelledSendToComposer(message){
   setRecipientFieldVisible('compBcc',draft.bcc.length>0);
   document.getElementById('compSubj').value=draft.subject;
   compEditEl.innerHTML=editorSafeHtml(draft.body_html||escapeHtml(draft.body_text).replace(/\n/g,'<br>'));
+  window.restoreComposerSignature(false);
   composerAttachments=draft.attachments.map(attachmentForComposer);
   compAtt.innerHTML='';composerAttachments.forEach(renderComposerAttachment);
   scheduleDraftSave();
@@ -1356,6 +1360,7 @@ function applyDraftToComposer(request,textMissing=false){
   setRecipientFieldVisible('compCc',recipientModel.compCc.length>0);setRecipientFieldVisible('compBcc',recipientModel.compBcc.length>0);
   document.getElementById('compSubj').value=request.subject||'';
   compEditEl.innerHTML=editorSafeHtml(request.body_html);
+  window.restoreComposerSignature(false);
   composerTextMissing=textMissing===true;
   composerAttachments=request.attachments.map(attachmentForComposer);
   composerAttachments.forEach(renderComposerAttachment);
@@ -1689,7 +1694,10 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
         clearTimeout(draftSaveTimer);
         draftBeingSent=null;
         status.textContent=L(`Запланировано (задача ${id})`,`Scheduled (task ${id})`);status.dataset.kind='success';
-        setTimeout(()=>{if(ownsEditorVersion(generation,key)){resetComposer();showView('mailView');}},700);
+        setTimeout(async()=>{
+          await settleAttachments();
+          if(ownsEditorVersion(generation,key)){resetComposer();showView('mailView');}
+        },700);
       }else await saveLetterOfEditor(generation);
     }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation);if(!composerNeedsDeliveryReview){status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}}
   }finally{finishComposerHandoff(generation);}
