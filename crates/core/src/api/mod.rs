@@ -78,6 +78,16 @@ pub struct McpTool {
     pub required_cap: Capability,
 }
 
+impl McpTool {
+    fn authorize(&self, client: &ApiClient) -> Result<()> {
+        client.require(self.required_cap)?;
+        if self.name == "fetch_message_body" {
+            client.require(Capability::Read)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn mcp_tools() -> Vec<McpTool> {
     use Capability::*;
     vec![
@@ -88,8 +98,13 @@ pub fn mcp_tools() -> Vec<McpTool> {
         },
         McpTool {
             name: "get_message",
-            description: "Прочитать письмо",
+            description: "Прочитать сохранённое письмо",
             required_cap: Read,
+        },
+        McpTool {
+            name: "fetch_message_body",
+            description: "Загрузить письмо с почтового сервера и прочитать его",
+            required_cap: Network,
         },
         McpTool {
             name: "list_folders",
@@ -359,8 +374,16 @@ async fn execute_tool(
         }
         "get_message" => {
             let id = required_i64(&arguments, "message_id")?;
+            Ok(serde_json::to_value(
+                core.db.get_message_for_display(id).await?,
+            )?)
+        }
+        "fetch_message_body" => {
+            let id = required_i64(&arguments, "message_id")?;
             core.accounts.ensure_message_raw(id).await?;
-            Ok(serde_json::to_value(core.db.get_message(id).await?)?)
+            Ok(serde_json::to_value(
+                core.db.get_message_for_display(id).await?,
+            )?)
         }
         "list_folders" => {
             let account_id = required_i64(&arguments, "account_id")?;
@@ -458,7 +481,7 @@ async fn call_authorized(
 ) -> Result<Value> {
     let definition = tool(name)
         .ok_or_else(|| Error::AccountConfig(format!("неизвестный инструмент: {name}")))?;
-    if let Err(error) = client.profile.require(definition.required_cap) {
+    if let Err(error) = definition.authorize(&client.profile) {
         audit(
             core,
             Some(client.profile.id),
@@ -562,7 +585,7 @@ async fn rest_tools(
     let client = client_from_headers(&state.core, &headers).await?;
     let tools = mcp_tools()
         .into_iter()
-        .filter(|tool| client.profile.caps.contains(&tool.required_cap))
+        .filter(|tool| tool.authorize(&client.profile).is_ok())
         .collect::<Vec<_>>();
     audit(
         &state.core,
@@ -604,7 +627,7 @@ async fn mcp(
         "tools/list" => {
             let tools = mcp_tools()
                 .into_iter()
-                .filter(|tool| client.profile.caps.contains(&tool.required_cap))
+                .filter(|tool| tool.authorize(&client.profile).is_ok())
                 .map(|tool| json!({"name": tool.name, "description": tool.description, "inputSchema": tool_schema(tool.name)}))
                 .collect::<Vec<_>>();
             json!({"tools": tools})
@@ -634,7 +657,7 @@ fn tool_schema(name: &str) -> Value {
         "search" => {
             json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]})
         }
-        "get_message" => {
+        "get_message" | "fetch_message_body" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"}},"required":["message_id"]})
         }
         "list_folders" => {

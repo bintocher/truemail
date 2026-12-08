@@ -2998,6 +2998,11 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
     let account = seed_account(&db, "repo@example.test").await;
     let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
     let message = seed_message(&db, account, folder, 1, "Договор").await;
+    sqlx::query("UPDATE messages SET body_fetched=0, raw_blob_ref=NULL WHERE id=?")
+        .bind(message)
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
 
     // Ключ доступа хранится отпечатком: в базе его открытого вида нет.
     let token = "tm_integration_test_token";
@@ -3062,6 +3067,11 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
         .expect("разобрать перечень средств");
     let tools = tools["tools"].as_array().expect("перечень средств").clone();
     assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["name"] == "fetch_message_body")
+    );
+    assert!(
         tools.iter().any(|tool| tool["name"] == "list_messages"),
         "разрешённое чтение в перечне есть"
     );
@@ -3069,6 +3079,29 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
         !tools.iter().any(|tool| tool["name"] == "send"),
         "отправка ключу с одним чтением не показана"
     );
+
+    let message_request = serde_json::json!({"message_id": message});
+    let cached: serde_json::Value = http
+        .post(format!("{base}/v1/tools/get_message"))
+        .bearer_auth(token)
+        .json(&message_request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cached["body_fetched"], false);
+    let denied = http
+        .post(format!("{base}/v1/tools/fetch_message_body"))
+        .bearer_auth(token)
+        .json(&message_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
     assert_eq!(
         http.post(format!("{base}/v1/tools/label"))
