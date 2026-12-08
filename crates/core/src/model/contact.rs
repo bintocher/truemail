@@ -87,6 +87,8 @@ pub struct Contact {
     pub id: Option<i64>,
     pub account_id: Option<i64>,
     pub uid: Option<String>,
+    #[serde(default)]
+    pub edit_version: Option<String>,
     pub display_name: String,
     pub first_name: Option<String>,
     pub last_name: Option<String>,

@@ -7,8 +7,8 @@ mod google_services;
 mod oauth;
 pub use autoconfig::{ProviderConfig, autoconfig, discover_provider};
 pub use auxiliary::{
-    ContactInput, EventInput, RemoteObject, delete_contact, delete_event, write_contact,
-    write_event,
+    ContactInput, EventInput, RemoteObject, delete_contact, delete_event, verify_edit_version,
+    write_contact, write_event,
 };
 pub use dav::{
     AuxiliarySyncCursors, CollectionCursor, DavAuth, DavAuthScheme, DavCalendar, DavCollection,
@@ -2685,6 +2685,7 @@ impl AccountManager {
                         .update_calendar_item(
                             &credential,
                             Self::ews_item_id(url, "ews-event:")?,
+                            remote.etag,
                             input,
                         )
                         .await
@@ -2764,6 +2765,7 @@ impl AccountManager {
                         .update_contact_item(
                             &credential,
                             Self::ews_item_id(url, "ews-contact:")?,
+                            remote.etag,
                             input,
                         )
                         .await

@@ -583,6 +583,22 @@ fn is_invalid_sync_state(error: &Error) -> bool {
     error.to_string().contains("ErrorInvalidSyncStateData")
 }
 
+fn edit_conflict(error: Error) -> Error {
+    let message = error.to_string();
+    if [
+        "ErrorIrresolvableConflict",
+        "ErrorInvalidChangeKey",
+        "ErrorStaleObject",
+    ]
+    .iter()
+    .any(|code| message.contains(code))
+    {
+        Error::EditConflict
+    } else {
+        error
+    }
+}
+
 fn sync_state(xml: &str) -> Result<String> {
     let document = Document::parse(xml).map_err(|error| backend_error("sync-xml", error))?;
     document
@@ -1402,11 +1418,16 @@ impl EwsBackend {
         &self,
         password: &str,
         item_id: &str,
+        expected_version: Option<&str>,
         input: &EventInput,
     ) -> Result<()> {
         let (change_key, was_recurring) = self.calendar_item_state(password, item_id).await?;
+        crate::account::verify_edit_version(expected_version, Some(&change_key))?;
         let body = update_calendar_item_body(item_id, &change_key, input, was_recurring)?;
-        self.soap(password, "UpdateItem", &body).await.map(|_| ())
+        self.soap(password, "UpdateItem", &body)
+            .await
+            .map(|_| ())
+            .map_err(edit_conflict)
     }
 
     /// ChangeKey события и признак того, что на сервере это серия. Один GetItem
@@ -1472,11 +1493,16 @@ impl EwsBackend {
         &self,
         password: &str,
         item_id: &str,
+        expected_version: Option<&str>,
         input: &ContactInput,
     ) -> Result<()> {
         let previous = self.contact_remote_state(password, item_id).await?;
+        crate::account::verify_edit_version(expected_version, Some(&previous.change_key))?;
         let body = update_contact_item_body(item_id, &previous, input);
-        self.soap(password, "UpdateItem", &body).await.map(|_| ())
+        self.soap(password, "UpdateItem", &body)
+            .await
+            .map(|_| ())
+            .map_err(edit_conflict)
     }
 
     /// Прежнее состояние контакта на сервере: ChangeKey плюс ключи уже
@@ -2157,10 +2183,10 @@ fn parse_calendar_items(xml: &str) -> Result<Vec<DavEvent>> {
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "CalendarItem")
     {
-        let Some(id) = item
+        let Some((id, change_key)) = item
             .children()
             .find(|node| node.is_element() && node.tag_name().name() == "ItemId")
-            .and_then(|node| node.attribute("Id"))
+            .and_then(|node| Some((node.attribute("Id")?, node.attribute("ChangeKey"))))
         else {
             continue;
         };
@@ -2243,7 +2269,7 @@ fn parse_calendar_items(xml: &str) -> Result<Vec<DavEvent>> {
             organizer,
             sequence: 0,
             raw,
-            etag: None,
+            etag: change_key.map(str::to_owned),
         });
     }
     Ok(events)
@@ -2289,10 +2315,10 @@ fn parse_contacts(xml: &str) -> Result<Vec<DavContact>> {
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "Contact")
     {
-        let Some(id) = item
+        let Some((id, change_key)) = item
             .children()
             .find(|node| node.is_element() && node.tag_name().name() == "ItemId")
-            .and_then(|node| node.attribute("Id"))
+            .and_then(|node| Some((node.attribute("Id")?, node.attribute("ChangeKey"))))
         else {
             continue;
         };
@@ -2387,7 +2413,7 @@ fn parse_contacts(xml: &str) -> Result<Vec<DavContact>> {
             phones,
             addresses,
             raw,
-            etag: None,
+            etag: change_key.map(str::to_owned),
         });
     }
     Ok(contacts)
@@ -3192,7 +3218,7 @@ fn update_calendar_item_body(
             .push_str(r#"<t:DeleteItemField><t:FieldURI FieldURI="calendar:Recurrence"/></t:DeleteItemField>"#);
     }
     Ok(format!(
-        r#"<m:UpdateItem ConflictResolution="AutoResolve" SendMeetingInvitationsOrCancellations="{disposition}"><m:ItemChanges><t:ItemChange><t:ItemId Id="{}" ChangeKey="{}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#,
+        r#"<m:UpdateItem ConflictResolution="NeverOverwrite" SendMeetingInvitationsOrCancellations="{disposition}"><m:ItemChanges><t:ItemChange><t:ItemId Id="{}" ChangeKey="{}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#,
         escape(item_id),
         escape(change_key)
     ))
@@ -3458,7 +3484,7 @@ fn update_contact_item_body(
 ) -> String {
     let updates = contact_item_updates(input, previous);
     format!(
-        r#"<m:UpdateItem ConflictResolution="AutoResolve"><m:ItemChanges><t:ItemChange><t:ItemId Id="{}" ChangeKey="{}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#,
+        r#"<m:UpdateItem ConflictResolution="NeverOverwrite"><m:ItemChanges><t:ItemChange><t:ItemId Id="{}" ChangeKey="{}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#,
         escape(item_id),
         escape(&previous.change_key)
     )
@@ -3947,6 +3973,24 @@ impl EwsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_versions_come_from_the_exchange_projection() {
+        let events = parse_calendar_items(r#"<CalendarItem><ItemId Id="one" ChangeKey="event-1"/><Start>2026-12-08T10:00:00Z</Start></CalendarItem>"#).unwrap();
+        let contacts = parse_contacts(r#"<Contact><ItemId Id="two" ChangeKey="contact-1"/><DisplayName>Имя</DisplayName></Contact>"#).unwrap();
+        let event_version = events[0].etag.as_deref();
+        let contact_version = contacts[0].etag.as_deref();
+        assert!(crate::account::verify_edit_version(Some("event-1"), event_version).is_ok());
+        assert!(crate::account::verify_edit_version(Some("contact-1"), contact_version).is_ok());
+        assert!(matches!(
+            crate::account::verify_edit_version(Some("obsolete"), event_version),
+            Err(Error::EditConflict)
+        ));
+        assert!(matches!(
+            edit_conflict(backend_error("item", "ErrorIrresolvableConflict")),
+            Error::EditConflict
+        ));
+    }
 
     #[tokio::test]
     async fn archive_scroll_reads_every_exchange_page_at_the_boundary() {

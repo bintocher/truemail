@@ -940,7 +940,9 @@ async function submitAuxiliary(form,status,save,success){
     showToast(success);
     window.reloadAuxiliaryData?.().catch(console.error);
   }catch(error){
-    if(auxEditorKey===key){status.textContent=String(error?.message||error);status.dataset.kind='error';}
+    if(auxEditorKey===key){status.textContent=error?.kind==='auxiliary_edit_conflict'
+      ? L('Запись изменилась. Обновите список и откройте её заново.','The record changed. Refresh the list and reopen it.')
+      : String(error?.message||error);status.dataset.kind='error';}
   }finally{
     auxSaving=false;
     controls.forEach(control=>{control.disabled=false;});
@@ -1034,7 +1036,7 @@ eventForm.onsubmit=async event=>{
   const accountId=Number(document.getElementById('eventAccount').value);
   const calendarId=Number(document.getElementById('eventCalendar').value);
   await submitAuxiliary(eventForm,document.getElementById('eventStatus'),(key,retry)=>
-    existing?window.tm.updateEvent(existing.id,input):window.tm.createEvent(accountId,calendarId,input,key,retry),
+    existing?window.tm.updateEvent(existing.id,input,existing.edit_version??null):window.tm.createEvent(accountId,calendarId,input,key,retry),
   L('Событие сохранено','Event saved'));
 };
 function canDeleteCalendarEvent(event){
@@ -1049,7 +1051,7 @@ contactForm.onsubmit=async event=>{
   const accountId=Number(document.getElementById('contactAccount').value);
   const input={display_name:document.getElementById('contactDisplayName').value.trim(),first_name:document.getElementById('contactFirstName').value.trim()||null,last_name:document.getElementById('contactLastName').value.trim()||null,organization:document.getElementById('contactOrganization').value.trim()||null,emails:document.getElementById('contactEmails').value.split(/[\n,;]/).map(value=>value.trim()).filter(Boolean),phones:contactPhonesFromForm(),addresses:contactAddressesFromForm()};
   await submitAuxiliary(contactForm,document.getElementById('contactStatus'),(key,retry)=>
-    existing?window.tm.updateContact(existing.id,input):window.tm.createContact(accountId,input,key,retry),
+    existing?window.tm.updateContact(existing.id,input,existing.edit_version??null):window.tm.createContact(accountId,input,key,retry),
   L('Контакт сохранён','Contact saved'));
 };
 document.getElementById('contactDelete').onclick=async()=>{if(!editingContact||!await confirmAction(L('Удалить контакт?','Delete this contact?')))return;const status=document.getElementById('contactStatus');status.textContent=L('Удаляю…','Deleting…');try{const id=editingContact.id;await window.tm.deleteContact(id);if(editingContact?.id===id)closeAuxEditor();window.renderCoreContacts(coreContacts.filter(item=>item.id!==id));showToast(L('Контакт удалён','Contact deleted'));}catch(error){status.textContent=String(error);status.dataset.kind='error';}};

@@ -5321,7 +5321,7 @@ impl Db {
         let rows: Vec<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
             "{PAGE} SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
-                    categories, url, organizer, sequence, remote_url
+                    categories, url, organizer, sequence, remote_url, etag
              FROM event_page ORDER BY dtstart, id",
         )))
         .bind(limit)
@@ -5407,7 +5407,7 @@ impl Db {
         let Some(row): Option<EventRow> = sqlx::query_as(
             "SELECT id, calendar_id, uid, summary, description, location, dtstart, dtend,
                     all_day, rrule, recurrence_id, exdates, rdates, timezone, status, transp, class,
-                    categories, url, organizer, sequence, remote_url
+                    categories, url, organizer, sequence, remote_url, etag
              FROM events WHERE id=?",
         )
         .bind(event_id)
@@ -8034,26 +8034,33 @@ impl Db {
         account_id: i64,
         contact_id: Option<i64>,
         input: &crate::account::ContactInput,
+        expected_version: Option<&str>,
     ) -> Result<i64> {
         let mut tx = self.begin_write().await?;
+        let version = uuid::Uuid::new_v4().to_string();
         let id = if let Some(contact_id) = contact_id {
-            sqlx::query(
-                "UPDATE contacts SET display_name=?, first_name=?, last_name=?, organization=?, hidden=0
-                 WHERE id=? AND account_id=?",
+            let updated = sqlx::query(
+                "UPDATE contacts SET display_name=?, first_name=?, last_name=?, organization=?, etag=?
+                 WHERE id=? AND account_id=? AND remote_url IS NULL AND hidden=0 AND etag IS ?",
             )
             .bind(clean_contact_name(&input.display_name))
             .bind(&input.first_name)
             .bind(&input.last_name)
             .bind(&input.organization)
+            .bind(&version)
             .bind(contact_id)
             .bind(account_id)
+            .bind(expected_version)
             .execute(&mut *tx)
             .await?;
+            if updated.rows_affected() != 1 {
+                return Err(crate::Error::EditConflict);
+            }
             contact_id
         } else {
             let result = sqlx::query(
-                "INSERT INTO contacts(account_id, uid, display_name, first_name, last_name, organization)
-                 VALUES(?, ?, ?, ?, ?, ?)",
+                "INSERT INTO contacts(account_id, uid, display_name, first_name, last_name, organization, etag)
+                 VALUES(?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(account_id)
             .bind(format!("local:{}", uuid::Uuid::new_v4()))
@@ -8061,6 +8068,7 @@ impl Db {
             .bind(&input.first_name)
             .bind(&input.last_name)
             .bind(&input.organization)
+            .bind(&version)
             .execute(&mut *tx)
             .await?;
             result.last_insert_rowid()
@@ -8151,7 +8159,7 @@ impl Db {
         let mut read = self.pool.begin().await?;
         let like = format!("%{}%", query.unwrap_or(""));
         let rows = sqlx::query_as::<_, ContactRow>(AssertSqlSafe(format!(
-            "{PAGE} SELECT id, account_id, uid, display_name, first_name, last_name, organization, is_favorite, remote_url
+            "{PAGE} SELECT id, account_id, uid, display_name, first_name, last_name, organization, is_favorite, remote_url, etag
              FROM contact_page ORDER BY display_name, id",
         )))
         .bind(&like)
@@ -10330,6 +10338,7 @@ struct ContactRow {
     organization: Option<String>,
     is_favorite: i64,
     remote_url: Option<String>,
+    etag: Option<String>,
 }
 
 /// Почта контакта вместе с владельцем: адреса всей книги читаются одним
@@ -10394,6 +10403,7 @@ struct EventRow {
     organizer: Option<String>,
     sequence: i64,
     remote_url: Option<String>,
+    etag: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -10428,6 +10438,7 @@ impl From<EventRow> for Event {
             id: Some(row.id),
             calendar_id: row.calendar_id,
             uid: row.uid,
+            edit_version: row.etag,
             summary: row.summary,
             description,
             location: row.location,
@@ -10476,6 +10487,7 @@ impl From<ContactRow> for Contact {
             id: Some(r.id),
             account_id: r.account_id,
             uid: r.uid,
+            edit_version: r.etag,
             display_name: clean_contact_name(&r.display_name),
             first_name: r.first_name,
             last_name: r.last_name,

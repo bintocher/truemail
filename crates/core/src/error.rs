@@ -203,6 +203,9 @@ pub enum Error {
     #[error("письмо не найдено")]
     MessageNotFound,
 
+    #[error("Запись изменилась. Обновите список и откройте её заново.")]
+    EditConflict,
+
     #[error("{0}")]
     Other(String),
 }
@@ -234,6 +237,7 @@ impl Error {
             Self::Json(_)
             | Self::Other(_)
             | Self::MessageNotFound
+            | Self::EditConflict
             | Self::ImapMessageIdentityChanged
             | Self::SmtpRejected(_) => ErrorKind::Unknown,
             Self::Backend { message, .. } => classify_backend_message(message),

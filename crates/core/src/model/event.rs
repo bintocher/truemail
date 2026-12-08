@@ -137,6 +137,8 @@ pub struct Event {
     pub id: Option<i64>,
     pub calendar_id: i64,
     pub uid: Option<String>,
+    #[serde(default)]
+    pub edit_version: Option<String>,
 
     // Простой набор
     pub summary: String,

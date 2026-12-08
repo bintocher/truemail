@@ -3364,6 +3364,43 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
 }
 
 #[tokio::test]
+async fn two_local_contact_editors_cannot_write_against_one_version() {
+    let db = open_test_db("contact-edit-version").await;
+    let account = seed_account(&db, "owner@example.test").await;
+    let form = |name: &str| crate::account::ContactInput {
+        display_name: name.to_owned(),
+        first_name: None,
+        last_name: None,
+        organization: None,
+        emails: vec![format!("{}@example.test", name.to_ascii_lowercase())],
+        phones: vec![],
+        addresses: vec![],
+    };
+    let id = db
+        .save_local_contact(account, None, &form("Original"), None)
+        .await
+        .unwrap();
+    let original = db.list_contacts(None).await.unwrap().pop().unwrap();
+    let first = form("First");
+    let second = form("Second");
+    let version = original.edit_version.as_deref();
+    let (a, b) = tokio::join!(
+        db.save_local_contact(account, Some(id), &first, version),
+        db.save_local_contact(account, Some(id), &second, version),
+    );
+    let winner = match (a, b) {
+        (Ok(_), Err(crate::Error::EditConflict)) => first,
+        (Err(crate::Error::EditConflict), Ok(_)) => second,
+        result => panic!("Неожиданный итог правок {result:?}"),
+    };
+    let current = db.list_contacts(None).await.unwrap().pop().unwrap();
+    assert_eq!(current.display_name, winner.display_name);
+    assert_eq!(current.emails[0].email, winner.emails[0]);
+    assert_ne!(current.edit_version, original.edit_version);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn local_api_releases_the_port_and_uses_the_reopened_storage() {
     async fn archive(name: &str, subject: &str, token: &str) -> (TestDb, Arc<crate::Core>, i64) {
         let db = open_test_db(name).await;

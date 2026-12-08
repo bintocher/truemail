@@ -503,7 +503,11 @@ impl Serialize for ApiError {
 
 impl From<truemail_core::Error> for ApiError {
     fn from(e: truemail_core::Error) -> Self {
-        let kind = e.code();
+        let kind = if matches!(e, truemail_core::Error::EditConflict) {
+            "auxiliary_edit_conflict"
+        } else {
+            e.code()
+        };
         let retry_at = e.retry_at().map(|value| value.to_rfc3339());
         ApiError::from_parts(e.to_string(), kind, None, retry_at)
     }
@@ -4186,16 +4190,20 @@ pub async fn update_event(
     state: State<'_, AppState>,
     event_id: i64,
     input: EventInput,
+    expected_version: Option<String>,
 ) -> CmdResult<()> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     let row: (i64, String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT c.account_id, c.url, e.uid, e.remote_url, e.etag
          FROM events e JOIN calendars c ON c.id=e.calendar_id WHERE e.id=?",
     )
     .bind(event_id)
-    .fetch_one(&core.db.pool)
+    .fetch_optional(&core.db.pool)
     .await
-    .map_err(truemail_core::Error::from)?;
+    .map_err(truemail_core::Error::from)?
+    .ok_or(truemail_core::Error::EditConflict)?;
+    truemail_core::account::verify_edit_version(expected_version.as_deref(), row.4.as_deref())?;
     let account = account_by_id(&core, row.0).await?;
     // Через AccountManager, а не свободной функцией: для Exchange нужны
     // ews_url и username из аккаунта, которых у свободной функции нет.
@@ -4206,11 +4214,12 @@ pub async fn update_event(
             RemoteObject {
                 uid: row.2.as_deref(),
                 remote_url: row.3.as_deref(),
-                etag: row.4.as_deref(),
+                etag: expected_version.as_deref(),
             },
             &input,
         )
-        .await?;
+        .await
+        .map_err(auxiliary_update_error)?;
     refresh_auxiliary_after_write(app, &state, core, account, true);
     Ok(())
 }
@@ -4331,7 +4340,7 @@ pub async fn create_contact(
         };
         let saved = core
             .db
-            .save_local_contact(account_id, None, &input)
+            .save_local_contact(account_id, None, &input, None)
             .await
             .map(|_| ());
         record_auxiliary_creation(&core, account_id, "contact", key.as_deref(), saved).await?;
@@ -4404,22 +4413,32 @@ pub async fn update_contact(
     state: State<'_, AppState>,
     contact_id: i64,
     input: ContactInput,
+    expected_version: Option<String>,
 ) -> CmdResult<()> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
-    let row: (i64, Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT account_id, uid, remote_url, etag FROM contacts WHERE id=?")
-            .bind(contact_id)
-            .fetch_one(&core.db.pool)
-            .await
-            .map_err(truemail_core::Error::from)?;
+    let row: (i64, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT account_id, uid, remote_url, etag FROM contacts WHERE id=? AND hidden=0",
+    )
+    .bind(contact_id)
+    .fetch_optional(&core.db.pool)
+    .await
+    .map_err(truemail_core::Error::from)?
+    .ok_or(truemail_core::Error::EditConflict)?;
     let account = account_by_id(&core, row.0).await?;
     if row.2.is_none() {
         core.db
-            .save_local_contact(account.id, Some(contact_id), &input)
+            .save_local_contact(
+                account.id,
+                Some(contact_id),
+                &input,
+                expected_version.as_deref(),
+            )
             .await?;
         emit_account_data(&app, account.id, "auxiliary");
         return Ok(());
     }
+    truemail_core::account::verify_edit_version(expected_version.as_deref(), row.3.as_deref())?;
     // Через AccountManager, а не свободной функцией: для Exchange нужны
     // ews_url и username из аккаунта, которых у свободной функции нет.
     core.accounts
@@ -4429,13 +4448,22 @@ pub async fn update_contact(
             RemoteObject {
                 uid: row.1.as_deref(),
                 remote_url: row.2.as_deref(),
-                etag: row.3.as_deref(),
+                etag: expected_version.as_deref(),
             },
             &input,
         )
-        .await?;
+        .await
+        .map_err(auxiliary_update_error)?;
     refresh_auxiliary_after_write(app, &state, core, account, true);
     Ok(())
+}
+
+fn auxiliary_update_error(error: truemail_core::Error) -> ApiError {
+    if matches!(error.response_code(), Some(409 | 412)) {
+        truemail_core::Error::EditConflict.into()
+    } else {
+        error.into()
+    }
 }
 
 #[tauri::command]

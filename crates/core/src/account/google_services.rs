@@ -193,6 +193,22 @@ struct GooglePerson {
 struct PersonMetadata {
     #[serde(default)]
     deleted: bool,
+    #[serde(default)]
+    sources: Vec<GoogleContactSource>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(super) struct GoogleContactSource {
+    #[serde(rename = "type")]
+    kind: String,
+    id: String,
+    etag: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct GoogleContactRevision {
+    pub etag: Option<String>,
+    pub source: GoogleContactSource,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -770,6 +786,22 @@ async fn fetch_contacts(
                     .or_else(|| emails.first().cloned())
                     .unwrap_or_else(|| "Без имени".into());
                 let raw = serde_json::to_string(&person)?;
+                let revision = person
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| {
+                        metadata.sources.iter().find(|source| {
+                            source.kind == "CONTACT"
+                                && source.etag.as_ref().is_some_and(|etag| !etag.is_empty())
+                        })
+                    })
+                    .map(|source| {
+                        serde_json::to_string(&GoogleContactRevision {
+                            etag: person.etag.clone(),
+                            source: source.clone(),
+                        })
+                    })
+                    .transpose()?;
                 contacts.push(DavContact {
                     remote_url: Some(format!("google-contact:{}", person.resource_name)),
                     uid: person.resource_name,
@@ -784,7 +816,7 @@ async fn fetch_contacts(
                     phones,
                     addresses,
                     raw,
-                    etag: person.etag,
+                    etag: revision,
                 });
             }
             page_token = page.next_page_token;

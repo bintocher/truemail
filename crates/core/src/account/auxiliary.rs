@@ -7,7 +7,7 @@ use crate::model::{
     RsvpResponse, Transp,
 };
 use crate::{Error, ErrorKind, Result};
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -85,6 +85,14 @@ pub struct RemoteObject<'a> {
     pub etag: Option<&'a str>,
 }
 
+pub fn verify_edit_version(expected: Option<&str>, current: Option<&str>) -> Result<()> {
+    if expected.is_some_and(|version| !version.is_empty() && Some(version) == current) {
+        Ok(())
+    } else {
+        Err(Error::EditConflict)
+    }
+}
+
 fn backend_error(backend: &str, message: impl Into<String>) -> Error {
     Error::Backend {
         backend: backend.into(),
@@ -145,6 +153,7 @@ async fn google_json(
     url: Url,
     access_token: &str,
     body: Option<Value>,
+    if_match: Option<&str>,
 ) -> Result<()> {
     let client = client()?;
     let mut request = client
@@ -153,6 +162,9 @@ async fn google_json(
     if let Some(body) = body {
         request = request.json(&body);
     }
+    if let Some(version) = if_match {
+        request = request.header(reqwest::header::IF_MATCH, version);
+    }
     let response = request
         .send()
         .await
@@ -160,6 +172,18 @@ async fn google_json(
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
+        if status == StatusCode::PRECONDITION_FAILED
+            || (status == StatusCode::BAD_REQUEST
+                && serde_json::from_str::<Value>(&body).is_ok_and(|value| {
+                    value["error"]["errors"].as_array().is_some_and(|errors| {
+                        errors
+                            .iter()
+                            .any(|error| error["reason"].as_str() == Some("failedPrecondition"))
+                    })
+                }))
+        {
+            return Err(Error::EditConflict);
+        }
         return Err(http_error(
             "google-auxiliary",
             status,
@@ -298,6 +322,7 @@ async fn write_google_event(
                 "notes": input.description,
                 "due": input.dtstart,
             })),
+            remote.etag,
         )
         .await;
     }
@@ -316,7 +341,14 @@ async fn write_google_event(
     } else {
         Method::POST
     };
-    google_json(method, url, access_token, Some(google_event_body(input))).await
+    google_json(
+        method,
+        url,
+        access_token,
+        Some(google_event_body(input)),
+        remote.etag,
+    )
+    .await
 }
 
 async fn delete_google_event(
@@ -335,7 +367,7 @@ async fn delete_google_event(
             &["calendars", calendar_id, "events", event_id],
         )?
     };
-    google_json(Method::DELETE, url, access_token, None).await
+    google_json(Method::DELETE, url, access_token, None, None).await
 }
 
 fn ical_escape(value: &str) -> String {
@@ -606,11 +638,7 @@ async fn write_dav_event(
                 )
             })?
             .to_owned();
-        if remote.etag.is_some_and(|known| known != etag) {
-            return Err(Error::AccountConfig(
-                "Событие изменилось на сервере. Обновите календарь перед правкой".into(),
-            ));
-        }
+        verify_edit_version(remote.etag, Some(&etag))?;
         let original = response
             .text()
             .await
@@ -921,7 +949,7 @@ pub(crate) async fn respond_to_google_event(
             "responseStatus": attendee.partstat.as_deref().map(google_response_status),
         })).collect::<Vec<_>>(),
     });
-    google_json(Method::PATCH, url, access_token, Some(body)).await
+    google_json(Method::PATCH, url, access_token, Some(body), None).await
 }
 
 /// Собрать iMIP REPLY (RFC 5546) - вложение письма-ответа на приглашение для
@@ -966,7 +994,10 @@ pub(crate) fn imip_reply_body(
     lines.join("\r\n")
 }
 
-fn google_contact_body(input: &ContactInput, etag: Option<&str>) -> Value {
+fn google_contact_body(
+    input: &ContactInput,
+    revision: Option<super::google_services::GoogleContactRevision>,
+) -> Value {
     let mut body = json!({
         "names": [{
             "displayName": input.display_name,
@@ -985,8 +1016,11 @@ fn google_contact_body(input: &ContactInput, etag: Option<&str>) -> Value {
             "country": address.country,
         })).collect::<Vec<_>>(),
     });
-    if let Some(etag) = etag {
-        body["etag"] = json!(etag);
+    if let Some(revision) = revision {
+        if let Some(etag) = revision.etag {
+            body["etag"] = json!(etag);
+        }
+        body["metadata"] = json!({"sources":[revision.source]});
     }
     body
 }
@@ -996,6 +1030,15 @@ async fn write_google_contact(
     input: &ContactInput,
     access_token: &str,
 ) -> Result<()> {
+    let revision = remote
+        .remote_url
+        .map(|_| {
+            remote
+                .etag
+                .and_then(|version| serde_json::from_str(version).ok())
+                .ok_or(Error::EditConflict)
+        })
+        .transpose()?;
     let (method, url) = if let Some(remote_url) = remote.remote_url {
         let resource = strip_remote(remote_url, "google-contact:")?;
         let segments: Vec<&str> = resource.split('/').collect();
@@ -1025,7 +1068,8 @@ async fn write_google_contact(
         method,
         url,
         access_token,
-        Some(google_contact_body(input, remote.etag)),
+        Some(google_contact_body(input, revision)),
+        None,
     )
     .await
 }
@@ -1176,7 +1220,7 @@ pub async fn delete_contact(
             let mut url = api_url(GOOGLE_PEOPLE_BASE, &segments)?;
             let path = format!("{}:deleteContact", url.path());
             url.set_path(&path);
-            google_json(Method::DELETE, url, access_token, None).await
+            google_json(Method::DELETE, url, access_token, None, None).await
         }
         provider if is_dav_provider(provider) => {
             let auth = DavAuth::new(dav_auth_scheme(provider, auth_kind), email, access_token);
