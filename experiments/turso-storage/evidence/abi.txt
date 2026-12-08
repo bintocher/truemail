@@ -1,0 +1,9 @@
+undefined symbol: sqlite3_bind_blob64
+undefined symbol: sqlite3_bind_text64
+undefined symbol: sqlite3_column_database_name
+undefined symbol: sqlite3_column_origin_name
+undefined symbol: sqlite3_commit_hook
+undefined symbol: sqlite3_rollback_hook
+undefined symbol: sqlite3_update_hook
+Exports from tested Turso library:
+3

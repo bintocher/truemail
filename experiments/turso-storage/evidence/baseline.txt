@@ -1,0 +1,5 @@
+test storage::repository_scenarios::retention_prune_yields_to_a_policy_change_and_local_mail_on_another_account ... ok
+test storage::send_scenarios::delayed_sent_copy_keeps_its_owner_past_the_normal_retry_time ... ok
+test storage::send_scenarios::failure_before_the_handoff_retries_and_failure_after_it_stays_uncertain ... ok
+test storage::tests::sqlx_migrations_are_completed_by_the_application_contract ... ok
+test result: ok. 544 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 173.66s
