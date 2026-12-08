@@ -41,7 +41,7 @@
 
 Turso сократила время запроса списка в тестовой схеме. Столбец поиска относится к одному точному латинскому слову и выдаче до 20 совпадений, с собственным полнотекстовым индексом каждого движка. Замер не включает разбор MIME, время интерфейса, поток реальной синхронизации, холодный старт или Windows. p99 относится к коротким сериям на этом стенде.
 
-[Замеры всех серий](evidence/latency.jsonl) [Проверки](evidence/checks.jsonl) [Среда](evidence/environment.txt) [Ошибка сборки драйвера](evidence/abi.txt) [Сборка SDK на Rust 1.100.1](evidence/compiler.txt) [Проверки ядра truemail](evidence/baseline.txt)
+[Замеры всех серий](evidence/latency.jsonl) [Проверки](evidence/checks.jsonl) [Среда](evidence/environment.txt) [Ошибка сборки драйвера](evidence/abi.txt) [Сборка SDK на Rust 1.100.1](evidence/compiler.txt) [Проверки ядра truemail](evidence/baseline.txt) [Контрольная ошибка миграции](evidence/negative-migration.txt)
 
 ## Воспроизведение
 
@@ -55,7 +55,7 @@ experiments/turso-storage/target/release/truemail-turso-evaluation bench --rever
 OPENSSL_NO_VENDOR=1 cargo +1.94.0 test -p truemail-core --lib --locked
 ```
 
-Для отдельной проверки драйвера собрать `turso_sqlite3` из тега `v0.8.4` с `cargo +1.94.0 build --release --locked -p turso_sqlite3 --features sqlite3`. Затем запустить `bash experiments/turso-storage/probe-abi.sh /путь/к/libturso_sqlite3.so`. На Linux для сборки пробного драйвера нужен libclang. Системный pkg-config отключён. Скрипт выводит контрольную сумму проверяемой библиотеки и останавливается, если пробная программа связана с другой библиотекой. Программы оценки возвращают ошибку при неожиданном сбое стенда. Ожидаемые несовместимости сопоставляются с конкретными ошибками и сохраняются в результатах отдельно.
+Для отдельной проверки драйвера собрать `turso_sqlite3` из тега `v0.8.4` с `cargo +1.94.0 build --release --locked -p turso_sqlite3 --features sqlite3`. Затем запустить `bash experiments/turso-storage/probe-abi.sh /путь/к/libturso_sqlite3.so`. На Linux для сборки пробного драйвера нужен libclang. Системный pkg-config отключён. Скрипт выводит контрольную сумму проверяемой библиотеки и останавливается, если пробная программа связана с другой библиотекой. Программы оценки возвращают ошибку при неожиданном сбое стенда. Ожидаемые несовместимости сопоставляются с конкретными ошибками и сохраняются в результатах отдельно. Контрольная ошибка FTS5, внесённая в копию миграции 0001, дала код завершения 1.
 
 ## Условия повторной оценки
 

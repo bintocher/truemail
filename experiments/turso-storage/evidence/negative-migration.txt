@@ -1,0 +1,4 @@
+Synthetic negative control: FTS5 statement added at the end of 0001_accounts.sql in a disposable copy.
+Error: unexpected Turso migration error
+{"applied":0,"check":"unmodified_migrations","engine":"turso-wal","error":"Parse error: no such module: fts5","first_failure":"0001_accounts.sql"}
+exit=1

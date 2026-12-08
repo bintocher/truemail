@@ -35,6 +35,7 @@ pub async fn migration_probe(path: &Path) -> Result<()> {
         "cipher":conn.first_text("PRAGMA cipher_version").await?,
         "secure_delete":conn.first_number("PRAGMA secure_delete").await?,
         "sqlite":conn.first_text("SELECT sqlite_version()").await?}));
+    conn.close().await?;
 
     let database = Database::create(Engine::TursoWal, &dir.path().join("direct.db")).await?;
     let mut conn = database.connect().await?;
@@ -55,6 +56,7 @@ pub async fn migration_probe(path: &Path) -> Result<()> {
                 known_limitation(Engine::TursoWal, Err(error), "no such module: fts5")?;
                 break;
             }
+            conn.close().await?;
             return Err(error.context("unexpected Turso migration error"));
         }
         conn.batch("COMMIT").await?;
@@ -361,9 +363,11 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
     let fk_check = async {
         conn.batch("PRAGMA foreign_keys=OFF; INSERT INTO child VALUES(90,999);")
             .await?;
+        let violations = conn.texts("PRAGMA foreign_key_check").await?;
+        ensure!(!violations.is_empty(), "orphan was not reported");
         ensure!(
-            conn.texts("PRAGMA foreign_key_check").await? == ["child"],
-            "orphan was not reported"
+            violations == ["child"],
+            "unexpected foreign_key_check rows: {violations:?}"
         );
         Ok::<_, anyhow::Error>(())
     }
