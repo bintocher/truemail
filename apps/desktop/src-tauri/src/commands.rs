@@ -5478,9 +5478,7 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
             continue;
         }
         let key = (generation, account.id);
-        if let Some(job) = AccountJob::start(&state.send_jobs, key).await {
-            spawn_account_sending(app.clone(), core.clone(), account.clone(), job);
-        }
+        ensure_account_send_worker(&app, &state, &core, &account, generation).await;
         if let Some(job) = AccountJob::start(&state.action_jobs, key).await {
             spawn_account_actions(app.clone(), core.clone(), account.clone(), job);
         }
@@ -5725,14 +5723,31 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
     Ok(())
 }
 
-fn emit_send_settled(app: &AppHandle, account_id: i64, accepted: bool) {
+fn emit_send_settled<R: tauri::Runtime>(app: &AppHandle<R>, account_id: i64, accepted: bool) {
     let _ = app.emit(
         "truemail-send-settled",
         serde_json::json!({"account_id": account_id, "accepted": accepted}),
     );
 }
 
-fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, job: AccountJob) {
+pub(crate) async fn ensure_account_send_worker<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    core: &Arc<Core>,
+    account: &Account,
+    generation: u64,
+) {
+    if let Some(job) = AccountJob::start(&state.send_jobs, (generation, account.id)).await {
+        spawn_account_sending(app.clone(), core.clone(), account.clone(), job);
+    }
+}
+
+fn spawn_account_sending<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    core: Arc<Core>,
+    account: Account,
+    job: AccountJob,
+) {
     tokio::spawn(async move {
         let generation = job.key.0;
         let _job = job;
@@ -5874,8 +5889,8 @@ fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, job:
 /// подтверждённой записи, поэтому отказ хранилища письмо не теряет
 /// (specs/undo-send.md, S-001 - S-003).
 #[tauri::command]
-pub async fn send_message(
-    app: AppHandle,
+pub async fn send_message<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     request: SendMessageRequest,
     request_key: Option<String>,

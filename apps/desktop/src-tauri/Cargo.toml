@@ -51,6 +51,9 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 tauri = { version = "2.11.5", features = ["test"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
+
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW при открытии файла журнала по дескриптору (S-002 diagnostics-bundle.md):
 # на Windows аналог - FILE_FLAG_OPEN_REPARSE_POINT из std, доп. крейт не нужен.

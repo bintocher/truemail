@@ -781,7 +781,7 @@ async fn cancelled_message_returns_to_the_composer_with_everything_it_had() {
 /// исключена из автоматического захвата по истёкшему сроку.
 #[tokio::test]
 async fn message_caught_by_a_crash_never_leaves_twice() {
-    let db: TestDb = open_test_db("send-crash").await;
+    let mut db: TestDb = open_test_db("send-crash").await;
     let account = seed_account(&db, "me@example.test").await;
     let queued = db
         .queue_outgoing_send(
@@ -818,12 +818,7 @@ async fn message_caught_by_a_crash_never_leaves_twice() {
         "операция в состоянии передачи в автоматический захват не попадает"
     );
 
-    assert_eq!(
-        db.recover_sending_operations()
-            .await
-            .expect("восстановление при запуске"),
-        1
-    );
+    db.reopen().await;
     assert_eq!(
         status_of(&db, queued.operation_id).await,
         SEND_STATUS_UNCERTAIN
@@ -943,7 +938,7 @@ async fn http_server_error_after_send_does_not_schedule_a_second_delivery() {
 
 #[tokio::test]
 async fn external_send_reuses_its_key_before_and_after_delivery() {
-    let db = open_test_db("send-api-key").await;
+    let mut db = open_test_db("send-api-key").await;
     let email = "me@example.test";
     let account = seed_account(&db, email).await;
     let token = "tm_send_idempotency_test";
@@ -952,14 +947,9 @@ async fn external_send_reuses_its_key_before_and_after_delivery() {
         .execute(&db.write_pool)
         .await
         .unwrap();
-    let core = std::sync::Arc::new(crate::Core {
-        db: db.clone(),
-        search: std::sync::Arc::new(crate::search::Fts5Index::new(db.clone())),
-        crypto: std::sync::Arc::new(crate::crypto::StorageCrypto::from_key([7; 32])),
-        accounts: crate::account::AccountManager::new(db.clone()),
-    });
-    let server = crate::api::start_server(core, 0).await.unwrap();
-    let url = format!("http://127.0.0.1:{}/v1/tools/send", server.port);
+    let server = crate::api::start_server(db.core(), 0).await.unwrap();
+    let port = server.port;
+    let url = format!("http://127.0.0.1:{port}/v1/tools/send");
     let http = reqwest::Client::new();
     let request = |key: &str| {
         http.post(&url).bearer_auth(token).json(&serde_json::json!({
@@ -1003,6 +993,19 @@ async fn external_send_reuses_its_key_before_and_after_delivery() {
     assert_eq!(replay["status"], "sent");
     assert!(db.claim_send_operation(account).await.unwrap().is_none());
     server.stop().await;
+    db.reopen().await;
+    let resumed = crate::api::start_server(db.core(), port).await.unwrap();
+    for (key, operation) in [
+        ("letter-1", first["operation_id"].clone()),
+        ("letter-2", copy["operation_id"].clone()),
+    ] {
+        let receipt = result(request(key)).await;
+        assert_eq!(receipt["operation_id"], operation);
+        assert_eq!(receipt["status"], "sent");
+        assert_eq!(receipt["duplicate"], true);
+    }
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    resumed.stop().await;
     db.close().await;
 }
 

@@ -68,6 +68,38 @@ jobs:
         run: node scripts/check-ui-global-scope.js
       - name: Ссылки сайта
         run: python3 scripts/check-release-site.py
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
+      - name: Проверить установочные пакеты Linux и подпись обновления
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          sudo apt-get install -y rpm patchelf
+          cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
+          (cd apps/desktop/src-tauri && cargo tauri build --config tauri.unsigned.conf.json --bundles deb,rpm,appimage)
+          set -- target/release/bundle/appimage/*.AppImage
+          test "$#" -eq 1 && test -f "$1"
+          appimage="$PWD/$1"
+          dpkg-deb --fsys-tarfile target/release/bundle/deb/*.deb | tar -tf - | grep -Fx './usr/bin/truemail'
+          rpm -qlp target/release/bundle/rpm/*.rpm | grep -Fx '/usr/bin/truemail'
+          scratch=$(mktemp -d)
+          trap 'rm -f -- "$scratch/update.key" "$scratch/update.key.pub"' EXIT
+          (cd "$scratch" && "$appimage" --appimage-extract > /dev/null && test -f squashfs-root/usr/bin/truemail)
+          cargo tauri signer generate --ci --password '' --write-keys "$scratch/update.key" > /dev/null
+          cargo tauri signer sign --private-key-path "$scratch/update.key" --password '' "$appimage" > /dev/null
+          python3 - "$scratch" <<'PY'
+          import json, pathlib, sys
+          path = pathlib.Path(sys.argv[1])
+          settings = {'plugins':{'updater':{'pubkey':(path / 'update.key.pub').read_text().strip()}}}
+          (path / 'tauri.conf.json').write_text(json.dumps(settings))
+          PY
+          cargo run --locked -p truemail-core --example verify_update -- "$scratch/tauri.conf.json" "$appimage"
+          cp "$appimage" "$scratch/changed.AppImage"
+          cp "$appimage.sig" "$scratch/changed.AppImage.sig"
+          printf x >> "$scratch/changed.AppImage"
+          if cargo run --locked -p truemail-core --example verify_update -- "$scratch/tauri.conf.json" "$scratch/changed.AppImage"; then
+            echo 'Изменённый AppImage прошёл проверку подписи' >&2
+            exit 1
+          fi
 
   windows:
     # Нативная Windows: Tauri/NSIS и WebView2 нельзя проверить в Linux.
@@ -141,3 +173,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
+      - name: Проверить установочный образ macOS
+        run: |
+          cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
+          (cd apps/desktop/src-tauri && cargo tauri build --config tauri.unsigned.conf.json --bundles dmg)
+          set -- target/release/bundle/dmg/*.dmg
+          test "$#" -eq 1 && test -f "$1"
+          scratch=$(mktemp -d)
+          hdiutil attach "$1" -readonly -nobrowse -mountpoint "$scratch"
+          trap 'hdiutil detach "$scratch"' EXIT
+          test -x "$scratch/truemail.app/Contents/MacOS/truemail"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$scratch/truemail.app/Contents/Info.plist" | grep -Fx 'ru.gitverse.chernov.truemail'

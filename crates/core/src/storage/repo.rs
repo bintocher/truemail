@@ -11672,6 +11672,7 @@ pub(crate) mod test_storage {
     pub struct TestDb {
         db: Db,
         root: std::path::PathBuf,
+        database_key: DatabaseKey,
     }
 
     impl std::ops::Deref for TestDb {
@@ -11683,6 +11684,27 @@ pub(crate) mod test_storage {
     }
 
     impl TestDb {
+        pub async fn reopen(&mut self) {
+            self.db.close().await;
+            self.db =
+                Db::open_with_database_key(&self.root, self.db.crypto.clone(), &self.database_key)
+                    .await
+                    .expect("повторное открытие базы");
+            self.db
+                .migrate()
+                .await
+                .expect("проверить миграции при открытии");
+        }
+
+        pub fn core(&self) -> Arc<crate::Core> {
+            Arc::new(crate::Core {
+                db: self.db.clone(),
+                search: Arc::new(crate::search::Fts5Index::new(self.db.clone())),
+                crypto: self.db.crypto.clone(),
+                accounts: crate::account::AccountManager::new(self.db.clone()),
+            })
+        }
+
         /// Закрыть оба пула и убрать за собой временный каталог. Занятый каталог
         /// не роняет тест: результат теста определяют его утверждения.
         pub async fn close(self) {
@@ -11702,7 +11724,7 @@ pub(crate) mod test_storage {
     /// проверкам обновления: база наполняется в прежней схеме, а новые миграции
     /// применяются поверх непустых таблиц.
     pub async fn open_test_db_upto(prefix: &str, version: i64) -> TestDb {
-        let (db, root) = open_unmigrated(prefix).await;
+        let store = open_unmigrated(prefix).await;
         let mut migrator = sqlx::migrate!("./migrations");
         migrator.migrations = std::borrow::Cow::Owned(
             migrator
@@ -11713,13 +11735,13 @@ pub(crate) mod test_storage {
                 .collect::<Vec<_>>(),
         );
         migrator
-            .run(&db.write_pool)
+            .run(&store.write_pool)
             .await
             .expect("apply migrations up to version");
-        TestDb { db, root }
+        store
     }
 
-    async fn open_unmigrated(prefix: &str) -> (Db, std::path::PathBuf) {
+    async fn open_unmigrated(prefix: &str) -> TestDb {
         let root = std::env::temp_dir().join(format!("truemail-{prefix}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("create temp data dir");
         let crypto = Arc::new(StorageCrypto::from_key(random_key()));
@@ -11727,21 +11749,19 @@ pub(crate) mod test_storage {
         let db = Db::open_with_database_key(&root, crypto, &database_key)
             .await
             .expect("open database");
-        (db, root)
+        TestDb {
+            db,
+            root,
+            database_key,
+        }
     }
 
     /// Открыть тестовое хранилище с применёнными миграциями. `prefix` попадает
     /// в имя временного каталога и помогает узнать, чей это каталог.
     pub async fn open_test_db(prefix: &str) -> TestDb {
-        let root = std::env::temp_dir().join(format!("truemail-{prefix}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).expect("create temp data dir");
-        let crypto = Arc::new(StorageCrypto::from_key(random_key()));
-        let database_key = DatabaseKey::from_key(random_key());
-        let db = Db::open_with_database_key(&root, crypto, &database_key)
-            .await
-            .expect("open database");
-        db.migrate().await.expect("migrate database");
-        TestDb { db, root }
+        let store = open_unmigrated(prefix).await;
+        store.migrate().await.expect("migrate database");
+        store
     }
 }
 
