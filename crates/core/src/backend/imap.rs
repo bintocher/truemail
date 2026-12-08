@@ -238,7 +238,7 @@ pub struct SkippedFolder {
     pub kind: ErrorKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ImapDiscovery {
     pub folders: Vec<DiscoveredFolder>,
     pub messages: Vec<DiscoveredMessage>,

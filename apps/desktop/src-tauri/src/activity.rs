@@ -170,10 +170,8 @@ fn event_payload(line: &[u8]) -> Option<&str> {
 #[tauri::command]
 pub async fn activity_storage_ready(state: State<'_, AppState>) -> CmdResult<bool> {
     let active = core(&state).await?;
-    for pool in [&active.db.pool, &active.db.write_pool] {
-        if pool.acquire().await.is_err() {
-            return Ok(false);
-        }
+    if !active.db.activity_storage_ready().await {
+        return Ok(false);
     }
     Ok(std::sync::Arc::ptr_eq(&active, &core(&state).await?))
 }

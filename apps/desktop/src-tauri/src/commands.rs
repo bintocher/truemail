@@ -155,6 +155,8 @@ pub struct AppState {
     // чтобы тяжёлый почтовый sync Gmail не блокировал обновление календаря и наоборот.
     pub syncing_aux: AccountJobs,
     pub watching: AccountJobs,
+    pub send_jobs: AccountJobs,
+    pub action_jobs: AccountJobs,
     pub generation: Arc<std::sync::atomic::AtomicU64>,
     pub maintenance_generation: std::sync::atomic::AtomicU64,
     pub maintenance_jobs: AccountJobs,
@@ -2222,6 +2224,35 @@ impl Drop for StorageInstallation {
 #[cfg(test)]
 mod storage_installation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_installations_do_not_touch_each_others_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "truemail-installation-race-{:x}",
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let state = super::super::initial_app_state(directory.clone(), Vec::new());
+        let mut first = StorageInstallation::begin(&state).await.unwrap();
+        first.reserve_database(&directory).unwrap();
+        let mut second = Box::pin(StorageInstallation::begin(&state));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut second)
+                .await
+                .is_err()
+        );
+        let path = first.new_database.take().unwrap().join("truemail.db");
+        std::fs::write(&path, b"owned by the first installation").unwrap();
+        drop(first);
+        let mut second = second.await.unwrap();
+        assert!(second.reserve_database(&directory).is_err());
+        drop(second);
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            b"owned by the first installation"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     #[tokio::test]
     async fn rollback_removes_only_the_files_reserved_by_the_current_installation() {
@@ -4688,7 +4719,7 @@ pub async fn move_storage(
             "Дождитесь завершения отправки писем и повторите перенос",
         ));
     }
-    let api = prepare_api_for_storage_move(&state, &current).await?;
+    let api = prepare_api_for_storage_move(&state).await?;
     let old_core = state.core.write().await.take().ok_or_else(|| ApiError {
         message: "Хранилище ещё не создано".into(),
     })?;
@@ -4714,8 +4745,17 @@ pub async fn move_storage(
         )
         .await);
     }
-    let copy_result = copy_storage_for_move(&source, &target)
-        .map_err(|error| api_error(format!("Не удалось скопировать хранилище: {error}")));
+    let copy_source = source.clone();
+    let copy_target = target.clone();
+    let copy_result =
+        tokio::task::spawn_blocking(move || copy_storage_for_move(&copy_source, &copy_target))
+            .await
+            .map_err(|error| api_error(format!("Копирование хранилища прервано: {error}")))
+            .and_then(|result| {
+                result.map_err(|error| {
+                    api_error(format!("Не удалось скопировать хранилище: {error}"))
+                })
+            });
     if let Err(error) = copy_result {
         return Err(restore_storage_after_error(&app, &state, &source, api, error).await);
     }
@@ -4816,21 +4856,14 @@ async fn publish_moved_storage(
 
 async fn prepare_api_for_storage_move(
     state: &AppState,
-    core: &Core,
 ) -> CmdResult<Option<truemail_core::api::PreparedApiServer>> {
     let mut server = state.api_server.lock().await;
-    let Some(port) = stop_running_api(&mut server).await else {
+    let Some(running) = server.as_ref() else {
         return Ok(None);
     };
-    match truemail_core::api::prepare_server(port).await {
-        Ok(api) => Ok(Some(api)),
-        Err(error) => {
-            core.db.set_setting("external_api_enabled", "0").await?;
-            Err(api_error(format!(
-                "Не удалось сохранить порт локального API {port}: {error}"
-            )))
-        }
-    }
+    let reserved = running.reserve_for_storage_move()?;
+    stop_running_api(&mut server).await;
+    Ok(Some(reserved))
 }
 
 async fn restart_storage_tasks(app: &AppHandle, state: &AppState, path: &std::path::Path) {
@@ -5444,8 +5477,15 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         if !account.enabled {
             continue;
         }
-        let Some(watch_job) = AccountJob::start(&state.watching, (generation, account.id)).await
-        else {
+        let key = (generation, account.id);
+        if let Some(job) = AccountJob::start(&state.send_jobs, key).await {
+            spawn_account_sending(app.clone(), core.clone(), account.clone(), job);
+        }
+        if let Some(job) = AccountJob::start(&state.action_jobs, key).await {
+            spawn_account_actions(app.clone(), core.clone(), account.clone(), job);
+        }
+        schedule_body_prefetch(&app, core.clone(), account.id);
+        let Some(watch_job) = AccountJob::start(&state.watching, key).await else {
             continue;
         };
 
@@ -5681,11 +5721,6 @@ pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdRe
                 }
             });
         }
-
-        let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
-        schedule_body_prefetch(&app, core.clone(), account.id);
-        spawn_account_sending(app.clone(), core.clone(), account.clone(), generation);
-        spawn_account_actions(app.clone(), core.clone(), account, generation);
     }
     Ok(())
 }
@@ -5697,8 +5732,10 @@ fn emit_send_settled(app: &AppHandle, account_id: i64, accepted: bool) {
     );
 }
 
-fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, generation: u64) {
+fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, job: AccountJob) {
     tokio::spawn(async move {
+        let generation = job.key.0;
+        let _job = job;
         let state: State<'_, AppState> = app.state();
         loop {
             let work = state.outbox_work.read().await;
@@ -5743,8 +5780,10 @@ fn spawn_account_sending(app: AppHandle, core: Arc<Core>, account: Account, gene
     });
 }
 
-fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, generation: u64) {
+fn spawn_account_actions(app: AppHandle, core: Arc<Core>, account: Account, job: AccountJob) {
     tokio::spawn(async move {
+        let generation = job.key.0;
+        let _job = job;
         let state: State<'_, AppState> = app.state();
         let idle = std::time::Duration::from_secs(3);
         let mut retry_delay = idle;
@@ -8274,13 +8313,10 @@ pub async fn stop_external_api(state: State<'_, AppState>) -> CmdResult<External
     })
 }
 
-async fn stop_running_api(
-    server: &mut Option<truemail_core::api::RunningApiServer>,
-) -> Option<u16> {
-    let running = server.take()?;
-    let port = running.port;
-    running.stop().await;
-    Some(port)
+async fn stop_running_api(server: &mut Option<truemail_core::api::RunningApiServer>) {
+    if let Some(running) = server.take() {
+        running.stop().await;
+    }
 }
 
 #[tauri::command]

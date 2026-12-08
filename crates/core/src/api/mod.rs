@@ -736,11 +736,17 @@ async fn authorize_api_request(
 
 pub struct RunningApiServer {
     pub port: u16,
+    binding: std::net::TcpListener,
     shutdown: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningApiServer {
+    /// Зарезервировать тот же сокет до остановки обработчиков старого архива.
+    pub fn reserve_for_storage_move(&self) -> Result<PreparedApiServer> {
+        PreparedApiServer::with_binding(self.binding.try_clone()?)
+    }
+
     pub async fn stop(self) {
         let _ = self.shutdown.send(());
         if let Err(error) = self.task.await {
@@ -752,16 +758,31 @@ impl RunningApiServer {
 /// Порт уже занят приложением, а запросы начнут обрабатываться после открытия ядра.
 pub struct PreparedApiServer {
     listener: tokio::net::TcpListener,
+    binding: std::net::TcpListener,
     port: u16,
 }
 
 impl PreparedApiServer {
+    fn with_binding(binding: std::net::TcpListener) -> Result<Self> {
+        let port = binding.local_addr()?.port();
+        let listener = tokio::net::TcpListener::from_std(binding.try_clone()?)?;
+        Ok(Self {
+            listener,
+            binding,
+            port,
+        })
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
 
     pub fn start(self, core: Arc<Core>) -> RunningApiServer {
-        let Self { listener, port } = self;
+        let Self {
+            listener,
+            binding,
+            port,
+        } = self;
         let state = ApiState {
             core: core.clone(),
             rates: Arc::new(std::sync::Mutex::new(RequestRates {
@@ -796,6 +817,7 @@ impl PreparedApiServer {
         });
         RunningApiServer {
             port,
+            binding,
             shutdown,
             task,
         }
@@ -803,9 +825,10 @@ impl PreparedApiServer {
 }
 
 pub async fn prepare_server(port: u16) -> Result<PreparedApiServer> {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let port = listener.local_addr()?.port();
-    Ok(PreparedApiServer { listener, port })
+    let binding = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await?
+        .into_std()?;
+    PreparedApiServer::with_binding(binding)
 }
 
 pub async fn start_server(core: Arc<Core>, port: u16) -> Result<RunningApiServer> {

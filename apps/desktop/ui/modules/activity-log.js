@@ -15,7 +15,7 @@
     // Старые версии сохраняли эти записи без признака временного уведомления.
     if (['Синхронизация восстановлена.', 'Sync recovered.'].includes(entry.actionStatus)) return true;
     if (entry.kind === 'timeout' && /Предыдущая проверка почтового ящика ещё выполняется|транспорт \(mail-queue\):/.test(entry.details || '')) return true;
-    if (entry.kind === 'storage_error' && entry.details?.includes('pool timed out while waiting for an open connection')) return true;
+    if (entry.kind === 'storage_error' && /pool timed out while waiting for an open connection|database (?:table |schema )?is locked/i.test(entry.details || '')) return true;
     if (entry.kind === 'notice' && /^(Итог отправки неизвестен для |Sending outcome unknown for )/.test(entry.text)) return true;
     return entry.kind === 'notice' && [
       'Действие с письмом остановлено. Сервер изменил номера писем. Обновите папку и проверьте письмо перед повтором.',

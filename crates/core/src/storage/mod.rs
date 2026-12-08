@@ -184,6 +184,22 @@ impl Db {
         self.write_pool.close().await;
     }
 
+    /// Предупреждение о занятости можно убрать после реального чтения и
+    /// короткой транзакции записи. Свободное соединение само по себе этого не гарантирует.
+    pub async fn activity_storage_ready(&self) -> bool {
+        if sqlx::query("SELECT 1 FROM sqlite_schema LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        match self.begin_write().await {
+            Ok(transaction) => transaction.rollback().await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
     /// Транзакция для записи. Всегда начинать записи через неё.
     ///
     /// Идёт через `write_pool`, поэтому писатель всегда один, а остальные ждут
@@ -857,6 +873,35 @@ mod schema_version_tests {
 #[cfg(test)]
 mod tests {
     use super::repo::test_storage::{open_test_db, open_test_db_upto};
+
+    #[tokio::test]
+    async fn storage_probe_waits_for_the_database_to_be_writable() {
+        let root =
+            std::env::temp_dir().join(format!("truemail-storage-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let key = DatabaseKey::from_key(random_key());
+        let db = Db::open_with_database_key(
+            &root,
+            Arc::new(StorageCrypto::from_key(random_key())),
+            &key,
+        )
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let options = encrypted_options(&root.join("truemail.db"), &key, false);
+        let mut other = SqliteConnection::connect_with(&options).await.unwrap();
+        let hold = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert_eq!(
+            db.begin_write().await.unwrap_err().kind(),
+            crate::ErrorKind::StorageBusy
+        );
+        assert!(!db.activity_storage_ready().await);
+        hold.rollback().await.unwrap();
+        assert!(db.activity_storage_ready().await);
+        other.close().await.unwrap();
+        db.close().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
     use super::*;
     use rand::Rng;
 

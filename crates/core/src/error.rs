@@ -224,6 +224,14 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Db(sqlx::Error::PoolTimedOut) => ErrorKind::StorageBusy,
+            Self::Db(sqlx::Error::Database(error))
+                if error
+                    .code()
+                    .and_then(|code| code.parse::<u16>().ok())
+                    .is_some_and(|code| matches!(code & 0xff, 5 | 6)) =>
+            {
+                ErrorKind::StorageBusy
+            }
             Self::Db(_) => ErrorKind::StorageError,
             Self::AccountWorkBusy => ErrorKind::MailQueueBusy,
             Self::Io(error) => match error.kind() {

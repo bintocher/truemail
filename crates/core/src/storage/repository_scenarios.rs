@@ -3451,9 +3451,14 @@ async fn local_api_releases_the_port_and_uses_the_reopened_storage() {
         subject(&server, source_folder, token).await,
         "Исходное письмо"
     );
+    let binding = server.reserve_for_storage_move().unwrap();
     server.stop().await;
+    assert!(
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err()
+    );
 
-    let binding = crate::api::prepare_server(port).await.unwrap();
     target
         .record_external_api_start(binding.port())
         .await
@@ -3464,17 +3469,20 @@ async fn local_api_releases_the_port_and_uses_the_reopened_storage() {
         target.setting("external_api_port").await.unwrap(),
         Some(port.to_string())
     );
+    let rollback = server.reserve_for_storage_move().unwrap();
     server.stop().await;
 
-    let server = crate::api::prepare_server(port)
-        .await
-        .unwrap()
-        .start(original);
+    let server = rollback.start(original);
     assert_eq!(
         subject(&server, source_folder, token).await,
         "Исходное письмо"
     );
     server.stop().await;
+    assert!(
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_ok()
+    );
     target.close().await;
     source.close().await;
 }

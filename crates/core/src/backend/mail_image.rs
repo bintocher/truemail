@@ -21,17 +21,17 @@ impl MailImageSource {
             .to_owned();
         let mut urls = HashSet::new();
         if let Some(html) = mime.body_html(0) {
-            let document = scraper::Html::parse_fragment(&html);
-            let selector = scraper::Selector::parse("img").expect("постоянный селектор");
-            for image in document.select(&selector) {
-                urls.extend(image.value().attr("src").and_then(parse_source_url));
-                let srcset = image.value().attr("srcset").and_then(|value| {
+            let document = dom_query::Document::from(html.as_ref());
+            for image in document.select("img").nodes() {
+                urls.extend(image.attr("src").and_then(|value| parse_source_url(&value)));
+                let srcset = image.attr("srcset").and_then(|value| {
                     value
                         .trim()
                         .split(|ch: char| ch == ',' || ch.is_whitespace())
                         .next()
+                        .and_then(parse_source_url)
                 });
-                urls.extend(srcset.and_then(parse_source_url));
+                urls.extend(srcset);
             }
         }
         Ok(Self { raw, sender, urls })
@@ -55,27 +55,11 @@ impl MailImageSource {
         let Some((_, domain)) = self.sender.rsplit_once('@') else {
             return false;
         };
-        let mut signatures = message
-            .headers()
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(b"dkim-signature"))
-            .peekable();
         if message.from_addresses().len() != 1
             || !message
                 .first_from_address()
                 .eq_ignore_ascii_case(&self.sender)
-            || message
-                .headers()
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case(b"from"))
-                .count()
-                != 1
-            || signatures.peek().is_none()
-            || !signatures.all(|(_, value)| {
-                mail_auth::dkim::Signature::parse(value).is_ok_and(|signature| {
-                    signature.d.eq_ignore_ascii_case(domain) && signature.atps.is_none()
-                })
-            })
+            || !can_verify_dkim(message.headers(), domain)
         {
             return false;
         }
@@ -100,6 +84,24 @@ impl MailImageSource {
                 })
         })
     }
+}
+
+fn can_verify_dkim(headers: &[(&[u8], &[u8])], domain: &str) -> bool {
+    let mut from = 0;
+    let mut signed = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case(b"from") {
+            from += 1;
+        } else if name.eq_ignore_ascii_case(b"dkim-signature") {
+            if !mail_auth::dkim::Signature::parse(value).is_ok_and(|signature| {
+                signature.d.eq_ignore_ascii_case(domain) && signature.atps.is_none()
+            }) {
+                return false;
+            }
+            signed = true;
+        }
+    }
+    from == 1 && signed
 }
 
 fn parse_source_url(value: &str) -> Option<Url> {

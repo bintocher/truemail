@@ -1764,6 +1764,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn email_get_keeps_found_and_explicitly_missing_ids_across_batches() {
+        async fn api_batches(Json(request): Json<Value>) -> Json<Value> {
+            let call = &request["methodCalls"][0];
+            assert_eq!(call[0], "Email/get");
+            let ids = call[1]["ids"].as_array().unwrap();
+            let final_batch = ids[0] == "email-50";
+            assert_eq!(ids.len(), if final_batch { 3 } else { 50 });
+            let list = ids
+                .iter()
+                .filter(|id| **id != "email-50" && **id != "email-52")
+                .map(|id| json!({"id":id}))
+                .collect::<Vec<_>>();
+            let missing = if final_batch {
+                vec!["email-52"]
+            } else {
+                Vec::new()
+            };
+            Json(
+                json!({"methodResponses":[["Email/get",{"accountId":"a1","state":"e1","list":list,"notFound":missing},"emails"]]}),
+            )
+        }
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/.well-known/jmap", get(mock_session))
+            .route("/api", post(api_batches))
+            .with_state(base.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = JmapBackend {
+            session_url: format!("{base}/.well-known/jmap"),
+            username: "owner@example.test".into(),
+        };
+        let session = backend.session("sample").await.unwrap();
+        let ids = (0..53).map(|id| format!("email-{id}")).collect::<Vec<_>>();
+        let (found, state, not_found) = backend
+            .get_emails(&session, "sample", "a1", &ids)
+            .await
+            .unwrap();
+        assert_eq!(state, "e1");
+        assert_eq!(found.len(), 51);
+        assert_eq!(found.last().unwrap()["id"], "email-51");
+        assert_eq!(not_found, HashSet::from(["email-52".to_owned()]));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn incomplete_submission_response_does_not_confirm_delivery() {
         async fn api_with_missing_submission(Json(request): Json<Value>) -> Json<Value> {
             if request["methodCalls"][0][0] == "EmailSubmission/set" {

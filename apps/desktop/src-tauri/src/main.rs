@@ -73,18 +73,34 @@ fn ensure_sendto_shortcut(app: &tauri::AppHandle) {
 /// Открыть зашифрованное хранилище. Пока ключей нет (первый запуск), ядра тоже
 /// нет: его создаст мастер настройки после сбора энтропии.
 fn open_core() -> anyhow::Result<Option<Arc<Core>>> {
-    if !truemail_core::crypto::keys_initialized()? {
+    let Some(path) = startup_archive(
+        truemail_core::crypto::keys_initialized,
+        truemail_core::crypto::load_data_dir,
+        default_data_dir,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(tauri::async_runtime::block_on(
+        Core::bootstrap(path),
+    )?)))
+}
+
+fn startup_archive(
+    keys_available: impl FnOnce() -> truemail_core::Result<bool>,
+    configured_directory: impl FnOnce() -> truemail_core::Result<Option<std::path::PathBuf>>,
+    default_directory: impl FnOnce() -> std::path::PathBuf,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    if !keys_available()? {
         return Ok(None);
     }
-    let path = data_dir()?;
+    let path = configured_directory()?.unwrap_or_else(default_directory);
     if !path.join("truemail.db").try_exists()?
         && !path.join("truemail.db.plaintext.migrating").try_exists()?
     {
         anyhow::bail!("В настроенной папке хранилища нет базы truemail");
     }
-    Ok(Some(Arc::new(tauri::async_runtime::block_on(
-        Core::bootstrap(path),
-    )?)))
+    Ok(Some(path))
 }
 
 /// Показать и сфокусировать главное окно (из трея/клика).
@@ -134,10 +150,6 @@ pub(crate) fn default_data_dir() -> std::path::PathBuf {
         .join("truemail")
 }
 
-fn data_dir() -> truemail_core::Result<std::path::PathBuf> {
-    Ok(truemail_core::crypto::load_data_dir()?.unwrap_or_else(default_data_dir))
-}
-
 fn dirs_data_dir() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -171,6 +183,8 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
         manual_mail_refresh: Default::default(),
         syncing_aux: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         watching: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+        send_jobs: Default::default(),
+        action_jobs: Default::default(),
         quit_draft_receipt: tokio::sync::Mutex::new(None),
         quitting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         window_behavior: std::sync::Mutex::default(),
@@ -1065,5 +1079,43 @@ mod command_contract_tests {
             .map(|offset| builder + offset)
             .expect("plugin registration missing");
         assert_eq!(single, first_plugin);
+    }
+}
+
+#[cfg(test)]
+mod startup_archive_tests {
+    use super::*;
+
+    #[test]
+    fn a_keyring_read_failure_does_not_open_the_default_archive() {
+        let error = startup_archive(
+            || Ok(true),
+            || {
+                Err(truemail_core::Error::Keyring(
+                    "системное хранилище недоступно".into(),
+                ))
+            },
+            || panic!("выбран каталог по умолчанию"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("системное хранилище недоступно"));
+    }
+
+    #[test]
+    fn a_missing_configured_archive_is_not_recreated_elsewhere() {
+        let absent =
+            std::env::temp_dir().join(format!("truemail-missing-{:x}", rand::random::<u128>()));
+        let result = startup_archive(
+            || Ok(true),
+            || Ok(Some(absent.clone())),
+            || panic!("выбран каталог по умолчанию"),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("нет базы truemail")
+        );
+        assert!(!absent.exists());
     }
 }

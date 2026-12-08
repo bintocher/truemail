@@ -45,7 +45,6 @@ quoted_printable.workspace = true
 regex.workspace = true
 mail-parser.workspace = true
 mail-auth = { version = "=0.16.1", default-features = false, features = ["aws-lc-rs"] }
-scraper = { version = "0.27", default-features = false }
 lettre.workspace = true
 keyring.workspace = true
 chacha20poly1305.workspace = true

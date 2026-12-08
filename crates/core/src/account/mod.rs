@@ -729,6 +729,103 @@ mod sync_registry_tests {
     }
 
     #[tokio::test]
+    async fn failed_imap_flag_or_deletion_leaves_the_previous_cursor_until_retry() {
+        use crate::backend::{DiscoveredFlagUpdate, DiscoveredFolder, ImapDiscovery};
+        let db =
+            crate::storage::repo::test_storage::open_test_db("imap-delta-storage-failure").await;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO accounts(uuid,email,provider,backend_kind,auth_kind)
+            VALUES('imap-delta','archive@example.test','generic','imap','password') RETURNING id",
+        )
+        .fetch_one(&db.write_pool)
+        .await
+        .unwrap();
+        let folder_id: i64 = sqlx::query_scalar("INSERT INTO folders(account_id,remote_path,display_name,role,
+            uidvalidity,uidnext,sync_token) VALUES(?,'INBOX','INBOX','inbox',7,3,'old') RETURNING id")
+            .bind(id).fetch_one(&db.write_pool).await.unwrap();
+        for uid in 1..=2 {
+            sqlx::query(
+                "INSERT INTO messages(account_id,folder_id,uid,imap_uidvalidity) VALUES(?,?,?,7)",
+            )
+            .bind(id)
+            .bind(folder_id)
+            .bind(uid)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        }
+        let mut account = gmail_account(id);
+        account.provider = Provider::Generic;
+        let manager = AccountManager::new((*db).clone());
+        let batch = ImapDiscovery {
+            folders: vec![DiscoveredFolder {
+                remote_path: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: Some(FolderRole::Inbox),
+                role_inferred: false,
+                counts_known: false,
+                parent_remote_path: None,
+                unread_count: 0,
+                total_count: 0,
+                uidvalidity: Some(7),
+                uidnext: Some(4),
+                highestmodseq: Some(8),
+                sync_token: Some("new".into()),
+            }],
+            deleted_uids: vec![("INBOX".into(), vec![1])],
+            flag_updates: vec![DiscoveredFlagUpdate {
+                folder_path: "INBOX".into(),
+                uid: 2,
+                seen: true,
+                flagged: true,
+                answered: false,
+                draft: false,
+            }],
+            ..Default::default()
+        };
+        let cursors = db.folder_sync_cursors(id).await.unwrap();
+        for rule in [
+            "CREATE TRIGGER reject_delta BEFORE DELETE ON messages BEGIN SELECT RAISE(FAIL,'test deletion'); END",
+            "CREATE TRIGGER reject_delta BEFORE UPDATE OF flagged ON messages BEGIN SELECT RAISE(FAIL,'test flag'); END",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(rule))
+                .execute(&db.write_pool)
+                .await
+                .unwrap();
+            assert!(
+                manager
+                    .save_mail_discovery(&account, &batch, &cursors, None)
+                    .await
+                    .is_err()
+            );
+            let current = db.folder_sync_cursors(id).await.unwrap();
+            assert_eq!(current["INBOX"].sync_token.as_deref(), Some("old"));
+            assert_eq!(current["INBOX"].highestmodseq, None);
+            sqlx::query("DROP TRIGGER reject_delta")
+                .execute(&db.write_pool)
+                .await
+                .unwrap();
+        }
+        assert!(
+            manager
+                .save_mail_discovery(&account, &batch, &cursors, None)
+                .await
+                .unwrap()
+        );
+        let current = db.folder_sync_cursors(id).await.unwrap();
+        assert_eq!(current["INBOX"].sync_token.as_deref(), Some("new"));
+        assert_eq!(current["INBOX"].highestmodseq, Some(8));
+        let messages: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT uid,flagged FROM messages WHERE folder_id=? ORDER BY uid")
+                .bind(folder_id)
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(messages, vec![(2, true)]);
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn gmail_retry_after_survives_a_new_account_manager() {
         let root = std::env::temp_dir().join(format!(
             "truemail-gmail-retry-after-{}",
@@ -1759,7 +1856,55 @@ impl AccountManager {
         // действительно новых remote_id, а не тем, что уже успело устареть.
         let unknown_remote_ids = self.db.unknown_remote_ids(account.id, &remote_ids).await?;
         let new_messages = unknown_remote_ids.len();
-        let folders_before = self.db.folder_state_signature(account.id).await?;
+        let mail_changed = self
+            .save_mail_discovery(account, &discovery, &cursors, None)
+            .await?;
+        let rules_applied = match self.db.process_sync_batch_stages().await {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(%error, "правила обработки будут повторены при следующей синхронизации");
+                0
+            }
+        };
+        // S-010, S-011: список для уведомления собирается после стадий
+        // обработки и по письмам этой же синхронизационной пачки, поэтому
+        // уведённое правилом письмо в уведомление уже не попадает. Только
+        // Входящие (роль 'inbox'): другие папки уведомлению не нужны.
+        let new_message_ids = if unknown_remote_ids.is_empty() {
+            Vec::new()
+        } else {
+            let (not_before, not_after) = notification_date_borders();
+            self.db
+                .inbox_message_ids_by_remote_ids(
+                    account.id,
+                    &unknown_remote_ids,
+                    Some(&not_before),
+                    Some(&not_after),
+                )
+                .await?
+        };
+        let changed = downloaded > 0 || mail_changed || rules_applied > 0;
+        Ok(InboxSyncResult {
+            downloaded,
+            new_messages,
+            had_baseline,
+            new_message_ids,
+            changed,
+        })
+    }
+
+    async fn save_mail_discovery(
+        &self,
+        account: &Account,
+        discovery: &crate::backend::ImapDiscovery,
+        cursors: &std::collections::HashMap<String, crate::backend::FolderSyncCursor>,
+        folder_warnings: Option<&mut Vec<SyncWarning>>,
+    ) -> Result<bool> {
+        let folders_before = if folder_warnings.is_none() {
+            Some(self.db.folder_state_signature(account.id).await?)
+        } else {
+            None
+        };
         self.db
             .save_discovered_folders(account.id, &discovery.folders)
             .await?;
@@ -1771,28 +1916,48 @@ impl AccountManager {
         }
         if self
             .db
-            .reconcile_imap_folder_renames(account.id, &discovery, &cursors)
+            .reconcile_imap_folder_renames(account.id, discovery, cursors)
             .await?
         {
             self.db
                 .save_discovered_folders(account.id, &discovery.folders)
                 .await?;
         }
-        let folders_changed = self.db.folder_state_signature(account.id).await? != folders_before;
+        let folders_changed = if let Some(before) = folders_before {
+            self.db.folder_state_signature(account.id).await? != before
+        } else {
+            false
+        };
         let snapshot_removed = self
             .db
             .reconcile_imap_snapshot(account.id, &discovery.server_uids, &discovery.reset_folders)
             .await?;
         // Счётчики примененных изменений собираем по ходу: по ним решается,
         // поднимать ли перезагрузку данных в интерфейсе.
-        let folders_reconciled = self
+        let folders_reconciled = match self
             .db
             .reconcile_discovered_folders_retaining(
                 account.id,
                 &discovery.folders,
                 &discovery.retain_folder_paths,
             )
-            .await?;
+            .await
+        {
+            Ok(count) => count,
+            Err(error) => {
+                let Some(warnings) = folder_warnings else {
+                    return Err(error);
+                };
+                warnings.push(SyncWarning::from_error(
+                    "Удалённые папки не очищены",
+                    &error,
+                    None,
+                ));
+                0
+            }
+        };
+        // Позиция записывается только после удаления и флагов. При сбое
+        // следующая синхронизация запрашивает ту же пачку.
         let vanished = self
             .db
             .apply_imap_vanished(account.id, &discovery.deleted_uids)
@@ -1820,46 +1985,13 @@ impl AccountManager {
             .save_folder_sync_tokens(account.id, &discovery.folders)
             .await?;
         self.db.rebind_stale_imap_operations(account.id).await?;
-        let rules_applied = match self.db.process_sync_batch_stages().await {
-            Ok(count) => count,
-            Err(error) => {
-                tracing::warn!(%error, "правила обработки будут повторены при следующей синхронизации");
-                0
-            }
-        };
-        // S-010, S-011: список для уведомления собирается после стадий
-        // обработки и по письмам этой же синхронизационной пачки, поэтому
-        // уведённое правилом письмо в уведомление уже не попадает. Только
-        // Входящие (роль 'inbox'): другие папки уведомлению не нужны.
-        let new_message_ids = if unknown_remote_ids.is_empty() {
-            Vec::new()
-        } else {
-            let (not_before, not_after) = notification_date_borders();
-            self.db
-                .inbox_message_ids_by_remote_ids(
-                    account.id,
-                    &unknown_remote_ids,
-                    Some(&not_before),
-                    Some(&not_after),
-                )
-                .await?
-        };
-        let changed = downloaded > 0
-            || folders_changed
+        Ok(folders_changed
             || snapshot_removed > 0
             || folders_reconciled > 0
             || vanished > 0
             || flags_applied > 0
             || projections > 0
-            || rules_applied > 0
-            || !discovery.reset_folders.is_empty();
-        Ok(InboxSyncResult {
-            downloaded,
-            new_messages,
-            had_baseline,
-            new_message_ids,
-            changed,
-        })
+            || !discovery.reset_folders.is_empty())
     }
 
     /// Совместимый интерфейс для IMAP/Gmail: полный результат синхронизации
@@ -4288,34 +4420,8 @@ impl AccountManager {
                     backend_name,
                     &mut warnings,
                 )?;
-                let save_before_reconcile = account.backend_kind == BackendKind::Jmap;
                 let saved: Result<()> = async {
-                    self.db.save_discovered_folders(account.id, &imap.folders).await?;
-                    if save_before_reconcile {
-                        self.db.save_discovered_messages(account.id, &imap.messages, false).await?;
-                    }
-                    if self.db.reconcile_imap_folder_renames(account.id, &imap, &cursors).await? {
-                        self.db.save_discovered_folders(account.id, &imap.folders).await?;
-                    }
-                    self.db.reconcile_imap_snapshot(account.id, &imap.server_uids, &imap.reset_folders).await?;
-                    if let Err(error) = self.db.reconcile_discovered_folders_retaining(
-                        account.id, &imap.folders, &imap.retain_folder_paths,
-                    ).await {
-                        warnings.push(SyncWarning::from_error("Удалённые папки не очищены", &error, None));
-                    }
-                    // При отказе записи позиция не продвигается. Сервер
-                    // должен повторить ту же пачку удалений и флагов.
-                    self.db.apply_imap_vanished(account.id, &imap.deleted_uids).await?;
-                    self.db.apply_imap_flag_updates(account.id, &imap.flag_updates).await?;
-                    self.db.reconcile_exact_remote_projections(
-                        account.id, &imap.messages, &imap.changed_remote_ids,
-                        imap.remote_snapshot.as_deref(), &imap.server_remote_ids,
-                    ).await?;
-                    if !save_before_reconcile {
-                        self.db.save_discovered_messages(account.id, &imap.messages, false).await?;
-                    }
-                    self.db.save_folder_sync_tokens(account.id, &imap.folders).await?;
-                    self.db.rebind_stale_imap_operations(account.id).await?;
+                    self.save_mail_discovery(account, &imap, &cursors, Some(&mut warnings)).await?;
                     if let Err(error) = self.db.process_sync_batch_stages().await {
                         tracing::warn!(%error, "правила обработки будут повторены при следующей синхронизации");
                     }

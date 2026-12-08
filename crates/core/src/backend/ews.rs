@@ -662,7 +662,7 @@ async fn authenticated_post(
     body: &str,
     timeouts: EwsTimeouts,
 ) -> Result<EwsResponse> {
-    use winhttp::{AuthScheme, AuthTarget, RedirectPolicy, Session, SessionConfig};
+    use winhttp::{AuthScheme, AuthTarget, Session, SessionConfig};
 
     let url = ews_https_url(url)?;
     let host = url
@@ -697,9 +697,7 @@ async fn authenticated_post(
         let request = builder
             .build()
             .map_err(|error| backend_error("http", error))?;
-        request
-            .set_redirect_policy_typed(RedirectPolicy::Never)
-            .map_err(|error| backend_error("http", error))?;
+        disable_ews_redirects(&request)?;
         request
             .set_credentials_typed(AuthTarget::SERVER, scheme, username, password)
             .map_err(|error| backend_error("auth", error))?;
@@ -729,6 +727,13 @@ async fn authenticated_post(
         status: 401,
         body: String::new(),
     }))
+}
+
+#[cfg(windows)]
+fn disable_ews_redirects(request: &winhttp::Request) -> Result<()> {
+    request
+        .set_redirect_policy_typed(winhttp::RedirectPolicy::Never)
+        .map_err(|error| backend_error("http", error))
 }
 
 #[cfg(not(windows))]
@@ -3984,6 +3989,27 @@ impl EwsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ews_requests_have_automatic_redirects_disabled() {
+        // Winhttp.h, WINHTTP_OPTION_REDIRECT_POLICY. Создание запроса ещё не отправляет его.
+        const REDIRECT_POLICY: u32 = 88;
+        let session =
+            winhttp::Session::with_config_async(winhttp::SessionConfig::default()).unwrap();
+        let connection = session.connect("example.test", 443).unwrap();
+        let request = connection
+            .request("POST", "/EWS/Exchange.asmx")
+            .secure()
+            .build()
+            .unwrap();
+        disable_ews_redirects(&request).unwrap();
+        let value = request.query_option(REDIRECT_POLICY).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(value.try_into().unwrap()),
+            winhttp::RedirectPolicy::Never as u32
+        );
+    }
 
     #[tokio::test]
     async fn an_exchange_endpoint_at_a_new_origin_requires_explicit_confirmation() {
