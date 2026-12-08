@@ -1169,6 +1169,39 @@ test('отказ отложенной отправки сохраняет исх
   assert.equal(JSON.parse(saves.at(-1)[1]).subject, 'Новое письмо');
 });
 
+test('a scheduling rejection on exit does not restore a cleared draft', async () => {
+  let rejectSchedule;
+  const ui = await openMail({scheduleMessage: () => new Promise((_, reject) => { rejectSchedule = reject; })});
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо';const scheduled=document.getElementById('compSendAt');scheduled.classList.remove('hidden');scheduled.value='2030-01-01T09:00'");
+  const scheduling = ui.byId('compSendLater').onclick();
+  await settle();
+  ui.evaluate("clearRecipientField('compTo');document.getElementById('compSubj').value='';scheduleDraftSave()");
+  const quitting = ui.context.flushComposerDraft();
+  await settle();
+  rejectSchedule(new Error('Не удалось запланировать'));
+  await Promise.all([scheduling, quitting]);
+  const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
+  assert.equal(saved.args[1], '');
+});
+
+test('a cleared editor does not remain linked to the draft accepted for scheduling', async () => {
+  let acknowledge;
+  const ui = await openMail({scheduleMessage: () => new Promise(resolve => { acknowledge = resolve; })});
+  await openLetter(ui, 22);
+  ui.byId('threadSendDraft').onclick();
+  await settle();
+  ui.evaluate("setRecipients('compTo',['recipient@example.test']);const scheduled=document.getElementById('compSendAt');scheduled.classList.remove('hidden');scheduled.value='2030-01-01T09:00'");
+  const scheduling = ui.byId('compSendLater').onclick();
+  await settle();
+  assert.equal(ui.evaluate('draftBeingSent'), 22);
+  ui.evaluate("['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';compEditEl.innerHTML='';scheduleDraftSave()");
+  acknowledge({operation_id:501, account_id:2, cancel_until:null, draft_recorded:true});
+  await scheduling;
+  assert.equal(ui.evaluate('draftBeingSent'), null);
+  const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
+  assert.equal(saved.args[1], '');
+});
+
 test('позднее подтверждение старого письма допускает выход с пустым редактором', async () => {
   let acknowledge, failWrites = false;
   const ui = await openMail({

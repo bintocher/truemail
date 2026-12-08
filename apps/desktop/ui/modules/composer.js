@@ -987,14 +987,20 @@ async function saveDraftNow(){
   clearTimeout(draftSaveTimer);
   await writeDraft(draftPayload(),[...composerAttachments]);
 }
+let composerFlushes=0;
 window.flushComposerDraft=async()=>{
-  await attachChain;
-  await pendingComposerHandoff?.catch(()=>{});
-  if(window.pendingComposerDraft){await draftSaveChain;return;}
-  if(composerGeneration!==handedOverGeneration&&composerHasContent()){
-    await saveDraftNow();
-  }else{
-    await draftSaveChain;
+  composerFlushes++;
+  try{
+    await attachChain;
+    await pendingComposerHandoff?.catch(()=>{});
+    if(window.pendingComposerDraft){await draftSaveChain;return;}
+    if(composerGeneration!==handedOverGeneration&&composerHasContent()){
+      await saveDraftNow();
+    }else{
+      await draftSaveChain;
+    }
+  }finally{
+    composerFlushes--;
   }
 };
 composerFieldIds.forEach(id=>document.getElementById(id).addEventListener('input',scheduleDraftSave));compEditEl.addEventListener('input',scheduleDraftSave);
@@ -1521,9 +1527,16 @@ async function settleDraftLink(){
 }
 // Когда очередь приняла прежнюю версию, сразу сохраняем правки или новое письмо.
 function saveLetterOfEditor(acceptedGeneration){
-  if(composerGeneration===handedOverGeneration||
+  if(composerFlushes||composerGeneration===handedOverGeneration||
     (composerGeneration===handingOverGeneration&&composerGeneration!==acceptedGeneration)||!composerHasContent())return;
   return saveDraftNow().catch(error=>{window.tm?.uiLog?.(`the letter of the editor was not saved after another letter went out: ${error?.message||error}`);});
+}
+function saveScheduleResult(generation){
+  if(generation===composerGeneration&&!composerHasContent()){
+    clearTimeout(draftSaveTimer);
+    return writeDraft(null).catch(error=>showToast(error));
+  }
+  return saveLetterOfEditor(generation);
 }
 // The generation of the editor whose letter the queue has already taken, and the
 // one being handed over now. Both buttons ask them: a letter goes to the queue
@@ -1703,17 +1716,20 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
           }
         },700);
       }else{
-        if(generation===composerGeneration&&composerHasContent()){
-          composerDeliveryReview='scheduled';
-          showSubmittedEditorNotice();
+        if(generation===composerGeneration){
+          draftBeingSent=null;
+          if(composerHasContent()){
+            composerDeliveryReview='scheduled';
+            showSubmittedEditorNotice();
+          }
         }
-        await saveLetterOfEditor(generation);
+        await saveScheduleResult(generation);
       }
     }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation);if(!composerDeliveryReview){status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}}
   }finally{
     if(composerSchedulingGeneration===generation){
       composerSchedulingGeneration=null;
-      if(generation===composerGeneration)await saveLetterOfEditor(generation);
+      if(generation===composerGeneration)await saveScheduleResult(generation);
     }
     finishComposerHandoff(generation);
   }
