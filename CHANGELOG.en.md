@@ -16,10 +16,17 @@ versions use Semantic Versioning.
 - Gmail downloads history within the selected retention period. Scroll to the bottom of a folder to load older mail. Automatic cleanup runs in small batches and keeps protected local data.
 - Account settings let you choose the retention period and the folders to download ahead of time. The account card shows recorded download coverage, estimated message storage, and the number of large messages still waiting to download.
 - The app distinguishes messages queued in Outbox from those accepted by the server. It saves the open draft on exit and lets an active send finish.
+- The activity log groups repeated warnings and clears them after recovery. If delivery is uncertain, the app leaves retrying to you and asks you to check Sent first.
+- Loading older mail includes messages with the same date. An incomplete server response cannot confirm deletions.
 
 ### Calendars and contacts
 
 - The editor confirms success as soon as the server accepts the change. The lists refresh in the background.
+- If an event or contact changed on the server while you were editing, the app reports the conflict and keeps your edits.
+
+### Storage
+
+- Backup keys are checked against the selected archive before installation. Windows uninstallation keeps the archive by default. Selecting the data removal option removes the archive and its keys.
 
 ## [0.3.12] - 2026-12-07
 

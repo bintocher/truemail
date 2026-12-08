@@ -483,10 +483,10 @@ FunctionEnd
   !include "{{this}}"
 {{/each}}
 LangString TruemailWebViewSignatureError ${LANG_ENGLISH} "Unable to verify the WebView2 installer signature."
-LangString TruemailRemoveDataError ${LANG_ENGLISH} "Unable to remove the mail archive or its keys. Check access to storage and retry."
+LangString TruemailRemoveDataError ${LANG_ENGLISH} "Unable to complete removal of truemail data. Close the app and any open archive or log files, then retry."
 !ifdef LANG_RUSSIAN
 LangString TruemailWebViewSignatureError ${LANG_RUSSIAN} "Не удалось проверить подпись установщика WebView2."
-LangString TruemailRemoveDataError ${LANG_RUSSIAN} "Не удалось удалить почтовый архив или его ключи. Проверьте доступ к хранилищу и повторите удаление."
+LangString TruemailRemoveDataError ${LANG_RUSSIAN} "Не удалось завершить удаление данных truemail. Закройте приложение, открытые файлы архива и журналов, затем повторите удаление."
 !endif
 
 Function .onInit

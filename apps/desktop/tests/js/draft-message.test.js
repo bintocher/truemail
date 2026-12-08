@@ -695,7 +695,9 @@ test('a failed draft save does not count as a submission to the send queue', asy
   let firstSave = true;
   let rejectSave;
   let acknowledge;
+  let releaseReply;
   const ui = await openMail({
+    getMessage: id => new Promise(resolve => { releaseReply = () => resolve(fullOf(id)); }),
     setSetting: key => {
       if (key === 'composer_draft' && firstSave) {
         firstSave = false;
@@ -709,6 +711,13 @@ test('a failed draft save does not count as a submission to the send queue', asy
   await settle();
   await ui.byId('composeBtn').onclick();
   assert.equal(ui.byId('compSubj').value, 'Первое письмо');
+  ui.evaluate("activeMessage=messages.find(message=>message.id===11);activeFullMessage=null");
+  const replying = ui.evaluate("openComposerForMessage('reply')");
+  await settle();
+  const forwarding = ui.evaluate("openComposerForMessage('forward')");
+  await settle();
+  assert.equal(releaseReply, undefined);
+  await Promise.all([replying, forwarding]);
   rejectSave(new Error('Не удалось сохранить черновик'));
   await firstSend;
   assert.equal(ui.callsOf('sendMessage').length, 0);
