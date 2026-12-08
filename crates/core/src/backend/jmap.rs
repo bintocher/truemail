@@ -1237,18 +1237,11 @@ impl MailBackend for JmapBackend {
         let mut patch = serde_json::Map::new();
         match operation {
             "flag" => {
-                if payload["sets_seen"].as_bool() != Some(false) {
-                    patch.insert(
-                        "keywords/$seen".into(),
-                        payload["seen"]
-                            .as_bool()
-                            .map(Value::Bool)
-                            .unwrap_or(Value::Null),
-                    );
+                let changes = super::FlagChanges::from_payload(&payload);
+                if let Some(seen) = changes.seen {
+                    patch.insert("keywords/$seen".into(), Value::Bool(seen));
                 }
-                if payload["sets_flagged"].as_bool() != Some(false)
-                    && let Some(flagged) = payload["flagged"].as_bool()
-                {
+                if let Some(flagged) = changes.flagged {
                     patch.insert("keywords/$flagged".into(), Value::Bool(flagged));
                 }
             }
@@ -1275,6 +1268,9 @@ impl MailBackend for JmapBackend {
                     "JMAP outbox: неизвестная операция {other}"
                 )));
             }
+        }
+        if patch.is_empty() {
+            return Ok(());
         }
         self.email_set(credential, json!({id: Value::Object(patch)}), Vec::new())
             .await

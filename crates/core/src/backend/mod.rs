@@ -49,6 +49,28 @@ pub struct SendFailure {
 /// Итог попытки передачи письма серверному модулю.
 pub type SendResult = std::result::Result<SendOutcome, SendFailure>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct FlagChanges {
+    pub seen: Option<bool>,
+    pub flagged: Option<bool>,
+}
+
+impl FlagChanges {
+    pub(crate) fn from_payload(payload: &serde_json::Value) -> Self {
+        let wanted = |field, marker| {
+            if payload[marker].as_bool() == Some(false) {
+                None
+            } else {
+                payload[field].as_bool()
+            }
+        };
+        Self {
+            seen: wanted("seen", "sets_seen"),
+            flagged: wanted("flagged", "sets_flagged"),
+        }
+    }
+}
+
 impl SendFailure {
     /// Отказ до передачи письма серверу: письмо не собрано, соединение не
     /// установлено, учётные данные не приняты.

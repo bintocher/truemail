@@ -358,21 +358,23 @@ fn escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// XML-фрагмент t:Updates для UpdateItem операции 'flag': message:IsRead
-/// шлём всегда, message:Flag (комплексное свойство с FlagStatus
-/// Flagged/NotFlagged) - только если "flagged" явно есть в payload. Flag
-/// доступен в EWS начиная с Exchange 2010 - тот же минимум, что и
-/// RequestServerVersion=Exchange2010_SP2 в конверте envelope() выше, поэтому
-/// используем его напрямую вместо обходных путей вроде Importance. Вынесено
-/// в чистую функцию, чтобы протестировать маппинг без реального EWS-запроса.
-fn flag_update_fields(seen: bool, flagged: Option<bool>) -> String {
-    let mut updates = format!(
-        r#"<t:SetItemField><t:FieldURI FieldURI="message:IsRead"/><t:Message><t:IsRead>{seen}</t:IsRead></t:Message></t:SetItemField>"#
-    );
-    if let Some(flagged) = flagged {
-        let flag_status = if flagged { "Flagged" } else { "NotFlagged" };
+// Flag появился в Exchange 2013, а запросы используют схему Exchange 2010 SP2.
+// В ней состояние флажка доступно через PidTagFlagStatus.
+const FLAG_STATUS_FIELD: &str =
+    r#"<t:ExtendedFieldURI PropertyTag="0x1090" PropertyType="Integer"/>"#;
+
+/// UpdateItem меняет выбранные признаки, сохраняя поля другого клиента.
+fn flag_update_fields(seen: Option<bool>, flagged: Option<bool>) -> String {
+    let mut updates = String::new();
+    if let Some(seen) = seen {
         updates.push_str(&format!(
-            r#"<t:SetItemField><t:FieldURI FieldURI="item:Flag"/><t:Message><t:Flag><t:FlagStatus>{flag_status}</t:FlagStatus></t:Flag></t:Message></t:SetItemField>"#
+            r#"<t:SetItemField><t:FieldURI FieldURI="message:IsRead"/><t:Message><t:IsRead>{seen}</t:IsRead></t:Message></t:SetItemField>"#
+        ));
+    }
+    if let Some(flagged) = flagged {
+        let flag_status = if flagged { 2 } else { 0 };
+        updates.push_str(&format!(
+            r#"<t:SetItemField>{FLAG_STATUS_FIELD}<t:Message><t:ExtendedProperty>{FLAG_STATUS_FIELD}<t:Value>{flag_status}</t:Value></t:ExtendedProperty></t:Message></t:SetItemField>"#
         ));
     }
     updates
@@ -1006,7 +1008,7 @@ impl EwsBackend {
             // нужно: запрашиваем свойства и текст письма, а полное письмо
             // скачиваем при открытии (ews-lightweight-message-fetch.md, S-001).
             let body = format!(
-                r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType><t:AdditionalProperties>{LIGHT_MESSAGE_PROPERTIES}</t:AdditionalProperties></m:ItemShape><m:ItemIds>{item_ids}</m:ItemIds></m:GetItem>"#
+                r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType><t:AdditionalProperties>{LIGHT_MESSAGE_PROPERTIES}{FLAG_STATUS_FIELD}</t:AdditionalProperties></m:ItemShape><m:ItemIds>{item_ids}</m:ItemIds></m:GetItem>"#
             );
             let response = self.soap(password, "GetItem", &body).await?;
             let mut batch = MessageBatch::parse(&response, folder_path, chunk)?;
@@ -2022,7 +2024,17 @@ fn parse_messages(xml: &str, folder_path: &str) -> Result<Vec<DiscoveredMessage>
             remote_id: Some(id.to_owned()),
             size,
             seen: node_text(message, "IsRead") == Some("true"),
-            flagged: false,
+            flagged: message
+                .children()
+                .filter(|child| child.has_tag_name("ExtendedProperty"))
+                .any(|property| {
+                    property.children().any(|field| {
+                        field.has_tag_name("ExtendedFieldURI")
+                            && field.attribute("PropertyTag").is_some_and(|tag| {
+                                tag.eq_ignore_ascii_case("0x1090") || tag == "4240"
+                            })
+                    }) && node_text(property, "Value") == Some("2")
+                }),
             answered: false,
             draft: node_text(message, "IsDraft") == Some("true"),
             raw,
@@ -3598,30 +3610,24 @@ impl MailBackend for EwsBackend {
         let item_id = payload["remote_id"]
             .as_str()
             .ok_or_else(|| Error::AccountConfig("EWS outbox: нет remote_id".into()))?;
-        let change_key = if operation == "flag" {
-            Some(self.item_change_key(credential, item_id).await?)
-        } else {
-            None
-        };
         let (action, body) = match operation {
-            // message:IsRead всегда шлём. message:Flag (FlagStatus Flagged/NotFlagged)
-            // - комплексное свойство, доступное EWS начиная с Exchange 2010 (тот же
-            // минимум, что и RequestServerVersion=Exchange2010_SP2 в конверте soap()
-            // ниже), поэтому используем его напрямую вместо обходных путей вроде
-            // Importance. Ключ "flagged" опционален - его нет в операциях, вставленных
-            // в outbox до появления звёздочки, тогда update по Flag не шлём вовсе.
-            "flag" => (
-                "UpdateItem",
-                format!(
-                    r#"<m:UpdateItem ConflictResolution="AutoResolve" MessageDisposition="SaveOnly"><m:ItemChanges><t:ItemChange><t:ItemId Id="{}" ChangeKey="{}"/><t:Updates>{}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#,
-                    escape(item_id),
-                    escape(change_key.as_deref().unwrap_or_default()),
-                    flag_update_fields(
-                        payload["seen"].as_bool().unwrap_or(false),
-                        payload["flagged"].as_bool()
-                    )
-                ),
-            ),
+            "flag" => {
+                let changes = super::FlagChanges::from_payload(&payload);
+                let fields = flag_update_fields(changes.seen, changes.flagged);
+                if fields.is_empty() {
+                    return Ok(());
+                }
+                let change_key = self.item_change_key(credential, item_id).await?;
+                (
+                    "UpdateItem",
+                    format!(
+                        r#"<m:UpdateItem ConflictResolution="AutoResolve" MessageDisposition="SaveOnly"><m:ItemChanges><t:ItemChange><t:ItemId Id="{}" ChangeKey="{}"/><t:Updates>{}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#,
+                        escape(item_id),
+                        escape(&change_key),
+                        fields,
+                    ),
+                )
+            }
             "move" => (
                 "MoveItem",
                 format!(
@@ -5054,6 +5060,19 @@ mod light_fetch_tests {
         assert!(messages[0].draft);
         let plain = parse_messages(&light_response(""), "INBOX").expect("разбор ответа");
         assert!(!plain[0].draft);
+    }
+
+    #[test]
+    fn exchange_reads_the_actual_flag_and_updates_only_selected_properties() {
+        let xml = "<Items><Message><ItemId Id='flagged'/><ExtendedProperty><ExtendedFieldURI PropertyTag='0x1090' PropertyType='Integer'/><Value>2</Value></ExtendedProperty></Message></Items>";
+        let messages = parse_messages(xml, "INBOX").unwrap();
+        assert!(messages[0].flagged);
+        let read = super::flag_update_fields(Some(true), None);
+        assert!(read.contains("message:IsRead"));
+        assert!(!read.contains("0x1090"));
+        let flag = super::flag_update_fields(None, Some(false));
+        assert!(!flag.contains("message:IsRead"));
+        assert!(flag.contains("<t:Value>0</t:Value>"));
     }
 
     /// S-007: если сервер признак вложений не прислал, письмо не утверждает,

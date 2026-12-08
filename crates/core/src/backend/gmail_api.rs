@@ -1328,23 +1328,10 @@ pub async fn apply_operation(access_token: &str, op_kind: &str, payload: &str) -
     let client = client()?;
     match op_kind {
         "flag" => {
-            let seen = payload["seen"].as_bool().unwrap_or(true);
-            let mut add_label_ids: Vec<&str> = Vec::new();
-            let mut remove_label_ids: Vec<&str> = Vec::new();
-            if seen {
-                remove_label_ids.push("UNREAD");
-            } else {
-                add_label_ids.push("UNREAD");
-            }
-            // Отсутствие "flagged" в payload (старые операции из outbox, вставленные
-            // до появления звёздочки) не должно сбрасывать метку STARRED - трогаем
-            // её только когда поле явно есть.
-            if let Some(flagged) = payload["flagged"].as_bool() {
-                if flagged {
-                    add_label_ids.push("STARRED");
-                } else {
-                    remove_label_ids.push("STARRED");
-                }
+            let (add_label_ids, remove_label_ids) =
+                flag_label_changes(super::FlagChanges::from_payload(&payload));
+            if add_label_ids.is_empty() && remove_label_ids.is_empty() {
+                return Ok(());
             }
             let body = json!({"addLabelIds": add_label_ids, "removeLabelIds": remove_label_ids});
             request(
@@ -1478,9 +1465,34 @@ pub async fn delete_label(access_token: &str, label_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn flag_label_changes(changes: super::FlagChanges) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    match changes.seen {
+        Some(true) => remove.push("UNREAD"),
+        Some(false) => add.push("UNREAD"),
+        None => {}
+    }
+    match changes.flagged {
+        Some(true) => add.push("STARRED"),
+        Some(false) => remove.push("STARRED"),
+        None => {}
+    }
+    (add, remove)
+}
+
 #[cfg(test)]
 mod tests {
     use super::move_label_changes;
+
+    #[test]
+    fn changing_read_status_does_not_change_the_star() {
+        let payload = serde_json::json!({"seen": true, "flagged": false, "sets_seen": true, "sets_flagged": false});
+        let (add, remove) =
+            super::flag_label_changes(super::super::FlagChanges::from_payload(&payload));
+        assert!(add.is_empty());
+        assert_eq!(remove, ["UNREAD"]);
+    }
 
     #[test]
     fn profile_must_confirm_the_requested_address() {

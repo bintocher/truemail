@@ -1037,17 +1037,16 @@ pub async fn apply_password_operation(
     apply_operation(session, op_kind, payload).await
 }
 
-/// STORE-команды для операции 'flag': \Seen - всегда, \Flagged - только если
-/// поле явно есть в payload (старые операции, вставленные в outbox до
-/// появления звёздочки, не должны трактоваться как сброс \Flagged). Вынесено
-/// в чистую функцию, чтобы маппинг seen/flagged в IMAP-команды можно было
-/// протестировать без реального IMAP-сеанса.
-fn imap_store_commands(seen: bool, flagged: Option<bool>) -> Vec<&'static str> {
-    let mut commands = vec![if seen {
-        "+FLAGS.SILENT (\\Seen)"
-    } else {
-        "-FLAGS.SILENT (\\Seen)"
-    }];
+/// STORE меняет только те признаки, которые выбраны в операции очереди.
+fn imap_store_commands(seen: Option<bool>, flagged: Option<bool>) -> Vec<&'static str> {
+    let mut commands = Vec::new();
+    if let Some(seen) = seen {
+        commands.push(if seen {
+            "+FLAGS.SILENT (\\Seen)"
+        } else {
+            "-FLAGS.SILENT (\\Seen)"
+        });
+    }
     if let Some(flagged) = flagged {
         commands.push(if flagged {
             "+FLAGS.SILENT (\\Flagged)"
@@ -1097,11 +1096,8 @@ async fn apply_operation(mut session: OAuthSession, op_kind: &str, payload: &str
     }
     match op_kind {
         "flag" => {
-            let seen = payload["seen"]
-                .as_bool()
-                .ok_or_else(|| Error::AccountConfig("outbox: нет seen".into()))?;
-            let flagged = payload["flagged"].as_bool();
-            for command in imap_store_commands(seen, flagged) {
+            let changes = super::FlagChanges::from_payload(&payload);
+            for command in imap_store_commands(changes.seen, changes.flagged) {
                 session
                     .uid_store(uid.to_string(), command)
                     .await
@@ -3348,28 +3344,32 @@ mod utf7_tests {
     #[test]
     fn flag_commands_set_seen_and_flagged_independently() {
         assert_eq!(
-            imap_store_commands(true, None),
+            imap_store_commands(Some(true), None),
             vec!["+FLAGS.SILENT (\\Seen)"]
         );
         assert_eq!(
-            imap_store_commands(false, None),
+            imap_store_commands(Some(false), None),
             vec!["-FLAGS.SILENT (\\Seen)"]
         );
         assert_eq!(
-            imap_store_commands(true, Some(true)),
+            imap_store_commands(Some(true), Some(true)),
             vec!["+FLAGS.SILENT (\\Seen)", "+FLAGS.SILENT (\\Flagged)"]
         );
         assert_eq!(
-            imap_store_commands(false, Some(true)),
+            imap_store_commands(Some(false), Some(true)),
             vec!["-FLAGS.SILENT (\\Seen)", "+FLAGS.SILENT (\\Flagged)"]
         );
         assert_eq!(
-            imap_store_commands(true, Some(false)),
+            imap_store_commands(Some(true), Some(false)),
             vec!["+FLAGS.SILENT (\\Seen)", "-FLAGS.SILENT (\\Flagged)"]
         );
         // Отсутствие "flagged" в payload (старые операции из outbox) не должно
         // порождать команду по \Flagged вовсе.
-        assert_eq!(imap_store_commands(true, None).len(), 1);
+        assert_eq!(imap_store_commands(Some(true), None).len(), 1);
+        assert_eq!(
+            imap_store_commands(None, Some(true)),
+            vec!["+FLAGS.SILENT (\\Flagged)"]
+        );
     }
 
     #[test]
