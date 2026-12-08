@@ -10,6 +10,80 @@ use super::repo::test_storage::{TestDb, open_test_db_upto};
 use crate::model::*;
 use crate::storage::recipient_history::{RecipientTouch, TouchOrigin};
 
+#[tokio::test]
+async fn opening_interrupted_migration_retires_plaintext_and_retries_draft_attachments() {
+    use super::{Db, migration_path};
+    use crate::crypto::{DatabaseKey, StorageCrypto};
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!(
+        "truemail-startup-migration-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("truemail.db");
+    let backup = migration_path(&path, ".plaintext.migrating");
+    let partial = migration_path(&path, ".sqlcipher.tmp");
+    let mut plain = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&mut plain)
+        .await
+        .unwrap();
+    let draft = serde_json::json!({"subject":"Старый черновик","attachments":[
+        {"id":"preserved","filename":"draft.txt","data":[100,97,116,97]},
+    ]});
+    sqlx::query("INSERT INTO settings (key,value) VALUES ('composer_draft',?)")
+        .bind(draft.to_string())
+        .execute(&mut plain)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER defer_attachment BEFORE INSERT ON composer_draft_files
+                 BEGIN SELECT RAISE(FAIL, 'test intermediate failure'); END",
+    )
+    .execute(&mut plain)
+    .await
+    .unwrap();
+    plain.close().await.unwrap();
+
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::write(&partial, b"partial SQLCipher file").unwrap();
+    let crypto = Arc::new(StorageCrypto::from_key([3; 32]));
+    let key = DatabaseKey::from_key([4; 32]);
+    let open = || Db::open_with_database_key(&root, crypto.clone(), &key);
+    let db = open().await.unwrap();
+    db.migrate().await.unwrap();
+    assert!(!backup.exists() && !partial.exists());
+    let deferred = db.setting("composer_draft").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&deferred).unwrap(),
+        draft
+    );
+    assert!(db.blobs.references().unwrap().is_empty());
+    sqlx::query("DROP TRIGGER defer_attachment")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+    db.close().await;
+
+    let db = open().await.unwrap();
+    db.migrate().await.unwrap();
+    let setting = db.setting("composer_draft").await.unwrap().unwrap();
+    let migrated: serde_json::Value = serde_json::from_str(&setting).unwrap();
+    assert_eq!(migrated["subject"], "Старый черновик");
+    assert!(migrated["attachments"][0].get("data").is_none());
+    assert_eq!(db.composer_draft_file("preserved").await.unwrap(), b"data");
+    db.close().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Последняя миграция первой волны: после неё в базе ещё нет ни срока отмены,
 /// ни автоответа, ни истории получателей.
 const BEFORE_SECOND_WAVE: i64 = 45;
