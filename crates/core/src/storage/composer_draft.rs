@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const COMPOSER_DRAFT_KEY: &str = "composer_draft";
 const MAX_DRAFT_FILES_BYTES: usize = 25 * 1024 * 1024;
+const STAGED_FILE_LIFETIME: &str = "+20 minutes";
 
 #[derive(Deserialize)]
 struct DraftFile {
@@ -77,6 +78,19 @@ impl Db {
             .await?;
 
         let _draft_write = self.composer_files_lock.lock().await;
+        if let (Some(account_id), Some(key)) = (
+            draft.get("account_id").and_then(Value::as_i64),
+            draft.get("request_key").and_then(Value::as_str),
+        ) && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM send_request_keys WHERE request_key=? AND account_id=?)",
+        )
+        .bind(key)
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?
+        {
+            return Ok(());
+        }
         let mut created = Vec::new();
         let saved: Result<Vec<String>> = async {
             let existing: Vec<(String, String, i64, bool)> = sqlx::query_as(
@@ -181,6 +195,39 @@ impl Db {
         Ok(())
     }
 
+    /// Очередь и автосохранение удерживают общую блокировку редактора.
+    pub(super) async fn retire_composer_version(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        account_id: i64,
+        request_key: &str,
+    ) -> Result<()> {
+        let value: Option<Vec<u8>> = sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
+            .bind(COMPOSER_DRAFT_KEY)
+            .fetch_optional(&mut **tx)
+            .await?;
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let Ok(draft) = serde_json::from_str::<Value>(&self.decrypt_setting(&value)?) else {
+            return Ok(());
+        };
+        if draft["account_id"].as_i64() != Some(account_id)
+            || draft["request_key"].as_str() != Some(request_key)
+        {
+            return Ok(());
+        }
+        sqlx::query("DELETE FROM settings WHERE key=?")
+            .bind(COMPOSER_DRAFT_KEY)
+            .execute(&mut **tx)
+            .await?;
+        // Редактор мог получить правки за время передачи. Вложение можно
+        // повторно привязать к новой версии, пока не закончился срок хранения.
+        sqlx::query("UPDATE composer_draft_files SET staged_until=datetime('now', ?) WHERE staged_until IS NULL")
+            .bind(STAGED_FILE_LIFETIME).execute(&mut **tx).await?;
+        Ok(())
+    }
+
     pub async fn composer_draft_file(&self, id: &str) -> Result<Vec<u8>> {
         let reference: String =
             sqlx::query_scalar("SELECT blob_ref FROM composer_draft_files WHERE id=?")
@@ -201,8 +248,8 @@ impl Db {
         let blobs = self.blobs.clone();
         let reference = self.message_file_task(move || blobs.put(&bytes)).await?;
         let _draft_write = self.composer_files_lock.lock().await;
-        let stored = sqlx::query("INSERT INTO composer_draft_files(id,blob_ref,size,staged_until) VALUES(?,?,?,datetime('now','+20 minutes'))")
-            .bind(&id).bind(&reference).bind(size as i64).execute(&self.write_pool).await;
+        let stored = sqlx::query("INSERT INTO composer_draft_files(id,blob_ref,size,staged_until) VALUES(?,?,?,datetime('now',?))")
+            .bind(&id).bind(&reference).bind(size as i64).bind(STAGED_FILE_LIFETIME).execute(&self.write_pool).await;
         if let Err(error) = stored {
             self.release_mail_blobs(vec![reference]).await;
             return Err(error.into());

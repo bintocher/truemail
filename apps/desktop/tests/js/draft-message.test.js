@@ -838,12 +838,10 @@ test('S-019: a letter taken by the queue is not sent again by either button', as
   assert.equal(ui.callsOf('sendMessage').length, 1, 'the next letter could not be sent');
 });
 
-test('выход ждёт запись отложенной отправки и очистку её черновика', async () => {
-  let releaseSchedule, releaseClear;
+test('выход ждёт подтверждение отложенной отправки', async () => {
+  let releaseSchedule;
   const ui = await openMail({
     scheduleMessage: () => new Promise(resolve => { releaseSchedule = resolve; }),
-    setSetting: (key, value) => (key === 'composer_draft' && value === ''
-      ? new Promise(resolve => { releaseClear = resolve; }) : null),
   });
   await openLetter(ui, 22);
   ui.byId('threadSendDraft').onclick();
@@ -855,37 +853,35 @@ test('выход ждёт запись отложенной отправки и 
   const quitting = ui.context.flushComposerDraft().then(() => { canQuit = true; });
   await settle();
   assert.equal(canQuit, false);
+  const savesBefore = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft');
+  assert.equal(JSON.parse(savesBefore.at(-1).args[1]).request_key, ui.callsOf('scheduleMessage')[0].args[3]);
   releaseSchedule(77);
-  await settle();
-  assert.ok(releaseClear);
-  assert.equal(canQuit, false);
-  releaseClear();
   await Promise.all([scheduling, quitting]);
   assert.equal(canQuit, true);
-  const saves = ui.callsOf('setSetting').map(call => call.args).filter(([key]) => key === 'composer_draft');
-  assert.equal(saves.at(-1)[1], '', 'поставленный в очередь черновик не должен сохраниться заново');
+  assert.equal(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').length, savesBefore.length);
 });
 
-test('выход откладывается при ошибке очистки принятого черновика и сохраняет следующий редактор', async () => {
+test('отказ отложенной отправки сохраняет исходную версию редактора', async () => {
   const ui = await openMail({
-    scheduleMessage: () => 77,
-    setSetting: (key, value) => (key === 'composer_draft' && value === ''
-      ? Promise.reject(new Error('не удалось записать черновик')) : null),
+    scheduleMessage: () => Promise.reject(new Error('не удалось записать очередь')),
   });
   await openLetter(ui, 22);
   ui.byId('threadSendDraft').onclick();
   await settle();
   ui.evaluate("setRecipients('compTo',['mate@example.test']);const at=document.getElementById('compSendAt');at.classList.remove('hidden');at.value='2030-01-01T09:00';");
   await ui.byId('compSendLater').onclick();
-  await assert.rejects(ui.context.flushComposerDraft(), /не удалось записать черновик/);
+  assert.equal(ui.byId('composeStatus').dataset.kind, 'error');
+  await ui.context.flushComposerDraft();
   assert.equal(ui.callsOf('scheduleMessage').length, 1);
+  const rejected = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
+  assert.equal(JSON.parse(rejected.args[1]).request_key, ui.callsOf('scheduleMessage')[0].args[3]);
   ui.evaluate("resetComposer();document.getElementById('compSubj').value='Новое письмо'");
   await ui.context.flushComposerDraft();
   const saves = ui.callsOf('setSetting').map(call => call.args).filter(([key]) => key === 'composer_draft');
   assert.equal(JSON.parse(saves.at(-1)[1]).subject, 'Новое письмо');
 });
 
-test('позднее подтверждение старого письма учитывает неудачную очистку после сброса редактора', async () => {
+test('позднее подтверждение старого письма допускает выход с пустым редактором', async () => {
   let acknowledge, failWrites = false;
   const ui = await openMail({
     sendMessage: () => new Promise(resolve => { acknowledge = resolve; }),
@@ -901,7 +897,7 @@ test('позднее подтверждение старого письма уч
   await ui.byId('compDeleteDraft').onclick();
   acknowledge({operation_id: 501, account_id: 1, cancel_until: null});
   await submitting;
-  await assert.rejects(ui.context.flushComposerDraft(), /черновик не сохранён/);
+  await ui.context.flushComposerDraft();
   failWrites = false;
   ui.evaluate("document.getElementById('compSubj').value='Следующее письмо'");
   await ui.context.flushComposerDraft();
@@ -910,11 +906,8 @@ test('позднее подтверждение старого письма уч
   assert.equal(ui.callsOf('sendMessage').length, 1);
 });
 
-test('S-014: a failure to clear the saved copy does not undo the scheduling of a draft', async () => {
-  const ui = await openMail({
-    scheduleMessage: () => 77,
-    setSetting: (key, value) => (key === 'composer_draft' && value === '' ? Promise.reject(new Error('хранилище недоступно')) : null),
-  });
+test('принятая отложенная отправка не требует отдельной очистки автосохранения', async () => {
+  const ui = await openMail({scheduleMessage: () => 77});
   await openLetter(ui, 22);
   ui.byId('threadSendDraft').onclick();
   await settle();
@@ -924,7 +917,7 @@ test('S-014: a failure to clear the saved copy does not undo the scheduling of a
   assert.equal(ui.callsOf('scheduleMessage').length, 1);
   assert.deepEqual(trashed(ui), [[[22], 'trash']], 'the draft stayed in the folder because the saved copy was not cleared');
   assert.equal(ui.byId('composeStatus').dataset.kind, 'success', 'the scheduling is reported as a failure');
-  assert.ok(ui.callsOf('uiLog').some(call => /was not cleared/.test(call.args[0])), 'the failure to clear the saved copy is not written to the log');
+  assert.ok(!ui.callsOf('setSetting').some(call => call.args[0] === 'composer_draft' && call.args[1] === ''));
   ui.byId('compSendLater').onclick();
   await settle();
   assert.equal(ui.callsOf('scheduleMessage').length, 1, 'the scheduled letter was scheduled again');
@@ -1053,6 +1046,7 @@ test('S-019: a late answer for another letter does not open the scheduled letter
   ui.evaluate("setRecipients('compTo',['other@example.test']);document.getElementById('compSubj').value='Другое';const at=document.getElementById('compSendAt');at.classList.remove('hidden');at.value='2030-01-01T09:00';");
   ui.byId('compSendLater').onclick();
   await settle();
+  const savesBefore = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').length;
   releaseSend({account_id: 1, operation_id: 501, cancel_until: null});
   await settle();
   ui.byId('compSend').onclick();
@@ -1061,8 +1055,7 @@ test('S-019: a late answer for another letter does not open the scheduled letter
   assert.equal(ui.callsOf('sendMessage').length, 1, 'the scheduled letter went to the queue a second time');
   assert.equal(ui.callsOf('scheduleMessage').length, 1, 'the scheduled letter was scheduled a second time');
   assert.equal(ui.byId('compSubj').value, 'Другое', 'the answer for the old letter wiped the new one');
-  const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
-  assert.equal(saved?.args[1], '', 'the answer for the old letter saved the scheduled letter again');
+  assert.equal(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').length, savesBefore);
 });
 
 test('S-019: the answer for an old letter does not cancel the saving of a new one', async () => {
@@ -1188,17 +1181,23 @@ test('S-036: the list menu of a row acts on the letter of that row and on nothin
   assert.equal(ui.callsOf('messageAction').length, before, 'a command went to another letter from the menu of a letter that is gone');
 });
 
-test('S-014: a failure to clear the saved copy after the ordinary sending is written to the log', async () => {
-  const ui = await openMail({setSetting: (key, value) => (key === 'composer_draft' && value === '' ? Promise.reject(new Error('хранилище недоступно')) : null)});
+test('подтверждение отправки прежней версии сохраняет правки в том же редакторе', async () => {
+  let acknowledge;
+  const ui = await openMail({sendMessage: () => new Promise(resolve => { acknowledge = resolve; })});
   await openLetter(ui, 22);
   ui.byId('threadSendDraft').onclick();
   await settle();
   ui.evaluate("setRecipients('compTo',['mate@example.test'])");
-  await ui.byId('compSend').onclick();
+  const sending = ui.byId('compSend').onclick();
   await settle();
-  assert.equal(sent(ui).length, 1);
-  assert.deepEqual(trashed(ui), [[[22], 'trash']], 'the draft stayed in its folder');
-  assert.ok(ui.callsOf('uiLog').some(call => /was not cleared/.test(call.args[0])), 'the failure to clear the saved copy is not written to the log');
+  ui.evaluate("document.getElementById('compSubj').value='Правки';scheduleDraftSave()");
+  acknowledge({operation_id:501, account_id:1, cancel_until:null, draft_recorded:true});
+  await sending;
+  assert.equal(ui.byId('compSubj').value, 'Правки');
+  const saved = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1);
+  const newer = JSON.parse(saved.args[1]);
+  assert.equal(newer.subject, 'Правки');
+  assert.notEqual(newer.request_key, ui.callsOf('sendMessage')[0].args[1]);
 });
 
 test('S-036: unsubscribing by email from the list menu preserves the unsent letter', async () => {

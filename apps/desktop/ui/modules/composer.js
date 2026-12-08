@@ -893,12 +893,14 @@ document.getElementById('linkApply').onclick=applyLinkDialog;
 document.getElementById('linkOverlay').addEventListener('click',e=>{if(e.target.id==='linkOverlay')closeLinkDialog();});
 document.getElementById('linkHref').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();applyLinkDialog();}});
 let draftSaveTimer=null,draftSaveChain=Promise.resolve();
-let submittedDraftCleanupVersion=0,submittedDraftNeedsClearing=false;
 function typedAddresses(id){return [...recipientModel[id],...splitAddresses(document.getElementById(id).value).map(email=>({name:'',email}))];}
-function draftPayload(){return {account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
+function editorRequestKey(){
+  if(!composerRequestKey)composerRequestKey=`send-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return composerRequestKey;
+}
+window.restoreComposerRequestKey=key=>{composerRequestKey=typeof key==='string'&&key.startsWith('send-')?key:'';};
+function draftPayload(){return {request_key:editorRequestKey(),account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
 function writeDraft(draft,attachments=[]){
-  // A delayed write cannot restore a draft that was deleted or sent while it ran.
-  const submittedVersion=submittedDraftCleanupVersion;
   const saved=draftSaveChain.then(async()=>{
     if(!window.tm?.setSetting)return;
     if(!draft){
@@ -911,7 +913,6 @@ function writeDraft(draft,attachments=[]){
       await window.tm.setSetting('composer_draft',JSON.stringify(draft));
       for(const item of attachments){item.persisted=true;item.bytes=null;}
     }
-    if(submittedVersion===submittedDraftCleanupVersion)submittedDraftNeedsClearing=false;
   });
   draftSaveChain=saved.catch(()=>{});
   return saved;
@@ -936,8 +937,6 @@ window.flushComposerDraft=async()=>{
   if(window.pendingComposerDraft){await draftSaveChain;return;}
   if(composerGeneration!==handedOverGeneration&&composerHasContent()){
     await saveDraftNow();
-  }else if(submittedDraftNeedsClearing){
-    await writeDraft(null);
   }else{
     await draftSaveChain;
   }
@@ -1465,20 +1464,9 @@ window.restoreDraftLink=messageId=>{
 async function settleDraftLink(){
   if(draftLinkCheck&&draftLinkCheck.generation===composerGeneration)await draftLinkCheck.check;
 }
-// The saved copy of the letter that went out is cleared. A failure to clear it is
-// written to the log: it does not undo the sending.
-function noteSubmittedDraft(){
-  submittedDraftCleanupVersion++;
-  submittedDraftNeedsClearing=true;
-}
-function clearSavedLetter(){
-  return writeDraft(null).catch(error=>{window.tm?.uiLog?.(`the saved copy of a sent letter was not cleared: ${error?.message||error}`);});
-}
-// Another letter is in the editor while the queue answers for the old one: the
-// new one is saved at once, so that the copy of the sent one does not come back
-// after a restart.
+// Когда очередь приняла прежнюю версию, сразу сохраняем правки или новое письмо.
 function saveLetterOfEditor(){
-  if(letterHandedOver(composerGeneration))return;
+  if(letterHandedOver(composerGeneration)||!composerHasContent())return;
   return saveDraftNow().catch(error=>{window.tm?.uiLog?.(`the letter of the editor was not saved after another letter went out: ${error?.message||error}`);});
 }
 // The generation of the editor whose letter the queue has already taken, and the
@@ -1494,6 +1482,7 @@ function trackComposerHandoff(work){
   return operation;
 }
 function letterHandedOver(generation){return generation===handedOverGeneration||generation===handingOverGeneration;}
+function ownsEditorVersion(generation,key){return generation===composerGeneration&&composerRequestKey===key;}
 function showSubmittedEditorNotice(){
   const status=document.getElementById('composeStatus');
   status.textContent=L('Этот черновик уже поставлен в очередь. Чтобы отправить правки отдельным письмом, сохраните их как новое письмо.','This draft is already queued. Save your edits as a new message to send them separately.');
@@ -1523,7 +1512,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   let request;
   // S-005: адресаты проверяются до записи операции.
   try{request=composerRequest();}catch(error){showToast(error);return;}
-  if(!composerRequestKey)composerRequestKey=`send-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const key=editorRequestKey();
   // The draft of this letter is captured before the wait: another letter may
   // take the editor while the queue is answering.
   const sentDraft=draftBeingSent;
@@ -1531,7 +1520,9 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   handingOverGeneration=generation;
   status.textContent=L('Сохраняю в исходящие…','Saving to Outbox…');
   try{
-    queued=await window.tm.sendMessage(request,composerRequestKey,sentDraft);
+    await saveDraftNow();
+    if(!ownsEditorVersion(generation,key))return;
+    queued=await window.tm.sendMessage(request,key,sentDraft);
   }
   catch(error){
     // S-003: письмо не принято - композер и черновик остаются нетронутыми.
@@ -1540,12 +1531,11 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   // S-002: композер очищается только после подтверждённой записи в очередь;
   // очистка снимает и ключ запроса - следующее письмо получит свой. Другое
   // письмо, начатое за время ожидания, остаётся.
-  noteSubmittedDraft();
   let finalized;
-  if(generation===composerGeneration){
+  if(ownsEditorVersion(generation,key)){
     handedOverGeneration=generation;
     clearTimeout(draftSaveTimer);
-    resetComposer();showView('mailView');finalized=clearSavedLetter();
+    resetComposer();showView('mailView');
   }else finalized=saveLetterOfEditor();
   showUndoSendCard(queued,request);
   if(sentDraft!==null)draftQueued(sentDraft,queued?.draft_recorded,queued?.draft_cleanup_failed);
@@ -1567,23 +1557,20 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
     try{
       const date=new Date(input.value);if(Number.isNaN(date.getTime()))throw new Error(L('Выберите дату и время','Choose a date and time'));
       // The draft of this letter is captured before the wait: another letter may take the editor.
-      const sentDraft=draftBeingSent;
-      const queued=await window.tm.scheduleMessage(composerRequest(),date.toISOString(),sentDraft);
-      noteSubmittedDraft();
+      const sentDraft=draftBeingSent,request=composerRequest(),key=editorRequestKey();
+      await saveDraftNow();
+      if(!ownsEditorVersion(generation,key))return;
+      const queued=await window.tm.scheduleMessage(request,date.toISOString(),sentDraft,key);
       const id=queued?.operation_id??queued;
       // Taken by the queue: its draft leaves the folder at once.
       if(sentDraft!==null)draftQueued(sentDraft,queued?.draft_recorded,queued?.draft_cleanup_failed);
-      if(generation===composerGeneration){
+      if(ownsEditorVersion(generation,key)){
         // No other sending of this letter, by either button.
         handedOverGeneration=generation;
         clearTimeout(draftSaveTimer);
         draftBeingSent=null;
-        // The saved copy is cleared after the queue has the letter. A failure to
-        // clear it is written to the log: it does not undo the scheduling.
-        const finalized=clearSavedLetter();
         status.textContent=L(`Запланировано (задача ${id})`,`Scheduled (task ${id})`);status.dataset.kind='success';
-        setTimeout(()=>{if(generation===composerGeneration){resetComposer();showView('mailView');}},700);
-        await finalized;
+        setTimeout(()=>{if(ownsEditorVersion(generation,key)){resetComposer();showView('mailView');}},700);
       }else await saveLetterOfEditor();
     }catch(error){if(generation!==composerGeneration)return;status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}
   }finally{if(handingOverGeneration===generation)handingOverGeneration=null;}

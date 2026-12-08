@@ -32,6 +32,104 @@ async fn seed_account(db: &Db, email: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn accepted_editor_revision_stays_closed_after_reopening_storage() {
+    use crate::crypto::{DatabaseKey, StorageCrypto};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let path = std::env::temp_dir().join(format!("truemail-editor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&path).unwrap();
+    let crypto = Arc::new(StorageCrypto::from_key([8; 32]));
+    let key = DatabaseKey::from_key([9; 32]);
+    let open = || Db::open_with_database_key(&path, crypto.clone(), &key);
+    let db = open().await.unwrap();
+    db.migrate().await.unwrap();
+    let email = "editor@example.test";
+    let account = seed_account(&db, email).await;
+    let original =
+        json!({"account_id":account,"request_key":"send-original","subject":"Первое письмо",
+        "attachments":[{"id":"attachment","filename":"example.txt","data":[1,2,3]}]})
+        .to_string();
+    db.set_setting("composer_draft", &original).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER keep_draft BEFORE DELETE ON settings WHEN old.key='composer_draft'
+                 BEGIN SELECT RAISE(FAIL, 'test cleanup failure'); END",
+    )
+    .execute(&db.write_pool)
+    .await
+    .unwrap();
+    let rejected = db
+        .queue_outgoing_send(
+            account,
+            letter(email),
+            SEND_ORIGIN_ORDINARY,
+            Some("send-original".into()),
+            0,
+        )
+        .await;
+    assert!(rejected.is_err());
+    assert!(db.setting("composer_draft").await.unwrap().is_some());
+    assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    sqlx::query("DROP TRIGGER keep_draft")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+
+    let submitted = db
+        .queue_outgoing_send(
+            account,
+            letter(email),
+            SEND_ORIGIN_ORDINARY,
+            Some("send-original".into()),
+            0,
+        )
+        .await
+        .unwrap();
+    db.close().await;
+    let db = open().await.unwrap();
+    db.migrate().await.unwrap();
+    assert!(db.setting("composer_draft").await.unwrap().is_none());
+    let repeated = db
+        .queue_outgoing_send(
+            account,
+            letter(email),
+            SEND_ORIGIN_ORDINARY,
+            Some("send-original".into()),
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(repeated.duplicate);
+    assert_eq!(repeated.operation_id, submitted.operation_id);
+
+    let next = json!({"account_id":account,"request_key":"send-edited","subject":"Правки",
+        "attachments":[{"id":"attachment","filename":"example.txt"}]})
+    .to_string();
+    db.set_setting("composer_draft", &next).await.unwrap();
+    db.set_setting("composer_draft", &original).await.unwrap();
+    let restored = db.setting("composer_draft").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&restored).unwrap()["subject"],
+        "Правки"
+    );
+    assert_eq!(
+        db.composer_draft_file("attachment").await.unwrap(),
+        &[1, 2, 3]
+    );
+    db.queue_scheduled_composer_send(
+        account,
+        letter(email),
+        "2099-01-01 00:00:00",
+        Some("send-edited".into()),
+    )
+    .await
+    .unwrap();
+    assert!(db.setting("composer_draft").await.unwrap().is_none());
+    db.close().await;
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn a_submitted_draft_keeps_its_send_and_cleanup_in_the_same_transaction() {
     let db = open_test_db("draft-submission").await;
     let account = seed_account(&db, "draft@example.test").await;

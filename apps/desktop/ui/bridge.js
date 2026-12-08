@@ -168,7 +168,7 @@ window.corePageSize = null;
     // Ключ запроса отправки: повторное нажатие "Отправить" узнаётся по нему и
     // второй операции не создаёт (specs/undo-send.md, S-053).
     sendMessage: (request, requestKey, draftId) => invoke("send_message", { request, requestKey, draftId }),
-    scheduleMessage: (request, sendAt, draftId) => invoke("schedule_message", { request, sendAt, draftId }),
+    scheduleMessage: (request, sendAt, draftId, requestKey) => invoke("schedule_message", { request, sendAt, draftId, requestKey }),
     draftAlreadySubmitted: draftId => invoke("draft_already_submitted", { draftId }),
     markSeen: (messageId, seen) => invoke("mark_seen", { messageId, seen }),
     markFlagged: (messageIds, flagged, reason = "user") => invoke("mark_flagged", { messageIds: Array.isArray(messageIds) ? messageIds : [messageIds], flagged, reason }),

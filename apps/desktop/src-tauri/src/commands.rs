@@ -6189,6 +6189,7 @@ pub async fn schedule_message(
     request: SendMessageRequest,
     send_at: String,
     draft_id: Option<i64>,
+    request_key: Option<String>,
 ) -> CmdResult<truemail_core::model::SendQueued> {
     if state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(api_error(
@@ -6232,11 +6233,17 @@ pub async fn schedule_message(
         .to_string();
     let queued = if let Some(draft_id) = draft_id {
         core.db
-            .queue_draft_send(account.id, outgoing, None, draft_id, Some(&scheduled))
+            .queue_draft_send(
+                account.id,
+                outgoing,
+                request_key,
+                draft_id,
+                Some(&scheduled),
+            )
             .await?
     } else {
         core.db
-            .queue_scheduled_send(account.id, outgoing, &scheduled)
+            .queue_scheduled_composer_send(account.id, outgoing, &scheduled, request_key)
             .await?
     };
     state.send_wakeup.notify_waiters();

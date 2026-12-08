@@ -88,11 +88,22 @@ impl Db {
         message: OutgoingMessage,
         send_at: &str,
     ) -> Result<SendQueued> {
+        self.queue_scheduled_composer_send(account_id, message, send_at, None)
+            .await
+    }
+
+    pub async fn queue_scheduled_composer_send(
+        &self,
+        account_id: i64,
+        message: OutgoingMessage,
+        send_at: &str,
+        request_key: Option<String>,
+    ) -> Result<SendQueued> {
         self.queue_send(
             account_id,
             message,
             SEND_ORIGIN_SCHEDULED,
-            None,
+            request_key,
             (0, Some(send_at)),
             None,
         )
@@ -215,6 +226,8 @@ impl Db {
                 headers: message.headers.clone(),
                 raw_ref: None,
             };
+            let editor_key = request_key.as_deref().filter(|_| matches!(origin, SEND_ORIGIN_ORDINARY | SEND_ORIGIN_SCHEDULED));
+            let _editor = if editor_key.is_some() { Some(self.composer_files_lock.lock().await) } else { None };
             let mut tx = self.begin_write().await?;
             let draft = if let Some(id)=draft_id {
                 let source: DraftSource=sqlx::query_as(
@@ -245,6 +258,9 @@ impl Db {
                 send_at,
             )
             .await?;
+            if let Some(key) = editor_key {
+                self.retire_composer_version(&mut tx, account_id, key).await?;
+            }
             let mut draft_cleanup_failed=false;
             if let Some((id,source,version))=draft {
                 sqlx::query("INSERT INTO draft_submissions(draft_id,account_id,version,operation_id) VALUES(?,?,?,?)")
