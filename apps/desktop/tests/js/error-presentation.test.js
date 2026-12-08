@@ -532,6 +532,17 @@ test('предупреждение о неподтверждённой отпр�
   assert.equal(app.calls.some(call=>call.command==='recordUiActivity'&&call.args[0]?.kind==='send_uncertain'),false);
 });
 
+test('после истечения окна отмены переноса предупреждение об исходящих возвращается', async () => {
+  const app=await errorApp({bridge:{uncertainSendCounts:()=>({send:1,sent_copy:0})},
+    limits:{limit_activity_log_entries:1}});
+  app.run('Date.now=()=>performance.now()');
+  await app.sandbox.window.refreshUncertainSendActivity();
+  app.sandbox.window.showToast('Письмо перемещено','Отменить',()=>{},app.clock.now()+1000);
+  assert.equal(statusText(app),'Письмо перемещено');
+  await app.advanceTimers(1050);
+  assert.match(statusText(app),/Итог отправки неизвестен/);
+});
+
 test('одно предупреждение о занятых соединениях удаляется после проверки обоих пулов', async () => {
   let ready=false;
   const app=await errorApp({bridge:{activityStorageReady:()=>ready}});

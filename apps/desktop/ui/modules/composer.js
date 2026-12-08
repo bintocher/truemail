@@ -304,9 +304,15 @@ function renderActivityPanel(){
   list.scrollTop=scroll;
 }
 function renderActivity(){
+  const now=Date.now();
+  const expired=activityLog.entries.filter(entry=>entry.actionUntil!=null&&entry.actionUntil<=now);
+  for(const entry of expired){
+    activityLog=activityModel.updateEntry(activityLog,entry.id,{actionUntil:null,hasAction:false});
+  }
   const capacity=activityLimit(window.limitsModel?.KEYS.activityLogEntries);
   activityLog={...activityLog,entries:activityModel.limitEntries(activityLog.entries,capacity)};
   renderActivityStatus();renderActivityPanel();scheduleActivityRefresh();
+  if(expired.length)void window.refreshUncertainSendActivity?.();
 }
 function setActivityPanel(open){activityPanelOpen=open;if(open){activityLog=activityModel.markSeen(activityLog);void loadActivityHistory();void window.refreshUncertainSendActivity?.();}document.getElementById('statusbarText')?.setAttribute('aria-expanded',String(open));renderActivity();}
 window.renderActivityStatus=renderActivityStatus;
@@ -972,7 +978,6 @@ function showUndoSendCard(queued,request){
       clearInterval(timer);
       activityLog=activityModel.updateEntry(activityLog,entryId,{text:L('Письмо передано на отправку','The message was handed over for sending'),hasAction:false});
       renderActivity();
-      void window.refreshUncertainSendActivity?.();
       return;
     }
     activityLog=activityModel.updateEntry(activityLog,entryId,{text:window.outboxModel.undoCardText(request,left,composerLang())});
