@@ -11,7 +11,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {
   SUPPORTED_IMAGE_TYPES, MAX_MESSAGE_BYTES, isSupportedImageType, isFileTransfer,
-  clipboardImageItems, parseDataUrl, buildImageTag, htmlHasImageTag, totalMessageBytes,
+  clipboardImageItems, parseDataUrl, buildImageTag, totalMessageBytes,
 } = require('../../ui/modules/composer-body.js');
 const {startApp} = require('./ui-window.js');
 const {FakeFile} = require('./fake-dom.js');
@@ -90,12 +90,6 @@ test('S-001, S-003: тег картинки собирается строкой 
 });
 
 // S-012: тело из одних картинок без текста считается непустым.
-test('S-012: тег img в теле находится независимо от регистра и атрибутов', () => {
-  [['<p><br></p>', false], ['', false], ['<img src="data:image/png;base64,QUJD">', true],
-    ["<IMG SRC='data:image/png;base64,QUJD'>", true], ['<div><img/></div>', true]]
-    .forEach(([html, expected]) => assert.equal(htmlHasImageTag(html), expected, html));
-});
-
 // S-008, S-032: размер письма - вложения плюс байты картинок тела. Одинаковые
 // картинки считаются один раз: ядро выносит их одной частью письма, и подсчёт
 // с повторами давал бы отказ там, где письмо помещается.

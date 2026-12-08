@@ -65,12 +65,6 @@ function buildImageTag(mimeType,base64Data){
   return `<img src="data:${mimeType};base64,${base64Data}">`;
 }
 
-// Признак наличия тега img в разметке тела письма (S-012): не зависит от
-// регистра и атрибутов тега, ищет только сам факт открывающего тега.
-function htmlHasImageTag(html){
-  return /<img[\s/>]/i.test(String(html||''));
-}
-
 // Суммарный размер письма (S-008): сумма байтов вложений и байтов картинок
 // поддерживаемых типов с разбираемыми данными, найденных в перечне ссылок
 // img.src тела письма в этот момент. Строка data: неподдерживаемого типа или
@@ -97,5 +91,5 @@ function fitsMessageLimit(currentTotalBytes,additionalBytes,maxBytes=MAX_MESSAGE
   return (Number(currentTotalBytes)||0)+(Number(additionalBytes)||0)<=maxBytes;
 }
 
-const composerBody={SUPPORTED_IMAGE_TYPES,MAX_MESSAGE_BYTES,isSupportedImageType,isFileTransfer,clipboardImageItems,parseDataUrl,buildImageTag,htmlHasImageTag,totalMessageBytes,fitsMessageLimit};
+const composerBody={SUPPORTED_IMAGE_TYPES,MAX_MESSAGE_BYTES,isSupportedImageType,isFileTransfer,clipboardImageItems,parseDataUrl,buildImageTag,totalMessageBytes,fitsMessageLimit};
 if(typeof module!=='undefined'&&module.exports)module.exports=composerBody;

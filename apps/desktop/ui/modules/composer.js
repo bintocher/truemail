@@ -663,11 +663,21 @@ async function addCompFilePath(path,generation=composerGeneration){
 /* Есть ли в композере что терять: открытое письмо или восстановленный при
    запуске черновик, который лежит в полях ещё до открытия composeView.
    Тело из одних картинок без текста тоже считается непустым (S-012). */
-const emptyComposerWrapperTags=new Set(['BR','DIV','P','SPAN','B','STRONG','I','EM','U','S','STRIKE','FONT','SUB','SUP']);
+const composerVisibleElements=new Set(['IMG','HR','TABLE','LI']);
+function composerHasDecoration(style){
+  return styleDeclarations(style).some(declaration=>{
+    const split=declaration.indexOf(':');
+    if(split<0)return false;
+    const property=declaration.slice(0,split).trim().toLowerCase();
+    const value=declaration.slice(split+1).trim().toLowerCase();
+    if(!value||/^(none|hidden|transparent|0(?:px|pt|em|rem)?)$/.test(value))return false;
+    return property==='background-color'||/^border(?:-(?:top|right|bottom|left))?(?:-style)?$/.test(property);
+  });
+}
 function composerHasStructuredBody(node){
   return Array.from(node.children).some(child=>
-    !emptyComposerWrapperTags.has(child.tagName.toUpperCase())
-    || Array.from(child.attributes).length>0
+    composerVisibleElements.has(child.tagName.toUpperCase())
+    || composerHasDecoration(child.getAttribute('style'))
     || composerHasStructuredBody(child));
 }
 function composerHasContent(){
