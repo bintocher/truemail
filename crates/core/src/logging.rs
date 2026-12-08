@@ -34,17 +34,7 @@ pub fn mask_email(email: &str) -> String {
 /// маскируемого (mail-rules-conditions-and-actions.md, S-084). Остальной текст
 /// сохраняется: без кода и слов сервера ошибка перестала бы что-либо объяснять.
 pub fn mask_error_text(text: &str) -> String {
-    static ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let address = ADDRESS.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r#"(?P<local>\\?"(?:\\.|[^"\\\r\n])*?\\?"|[\p{L}\p{N}\p{M}.!#$%&'*+/=?^_`{|}~\-]+)@"#,
-            r"(?P<domain>[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}\-]*[\p{L}\p{N}\p{M}])?",
-            r"(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}\-]*[\p{L}\p{N}\p{M}])?)*",
-            r"|\[(?:(?i:IPv6):)?[0-9a-fA-F:.]+\])",
-        ))
-        .expect("статический шаблон адреса")
-    });
-    address
+    email_address_pattern()
         .replace_all(text, |found: &regex::Captures<'_>| {
             let local = found.name("local").expect("локальная часть").as_str();
             let domain = found.name("domain").expect("домен").as_str();
@@ -55,6 +45,19 @@ pub fn mask_error_text(text: &str) -> String {
             }
         })
         .into_owned()
+}
+
+pub(crate) fn email_address_pattern() -> &'static regex::Regex {
+    static ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    ADDRESS.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r#"(?P<local>\\?"(?:\\.|[^"\\\r\n])*?\\?"|[\p{L}\p{N}\p{M}.!#$%&'*+/=?^_`{|}~\-]+)@"#,
+            r"(?P<domain>[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}\-]*[\p{L}\p{N}\p{M}])?",
+            r"(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}\-]*[\p{L}\p{N}\p{M}])?)*",
+            r"|\[(?:(?i:IPv6):)?[0-9a-fA-F:.]+\])",
+        ))
+        .expect("статический шаблон адреса")
+    })
 }
 
 #[cfg(test)]

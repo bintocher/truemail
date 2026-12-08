@@ -102,6 +102,7 @@ const FIELD_CATEGORIES: &[(&str, Category)] = &[
     ("to_addrs", Category::Content),
     ("recipient", Category::Content),
     ("sender", Category::Content),
+    ("error", Category::Content),
     ("last_error", Category::Content),
     ("policy_value", Category::Content),
     ("address", Category::Content),
@@ -191,7 +192,7 @@ static_regex!(
 );
 static_regex!(
     field_folder_re,
-    r#"(?i)\b(collection|folder|mailbox|remote_path)\s*=\s*("[^"]*"|[^\s,;}]+)"#
+    r#"(?i)\b(collection|folder|mailbox|remote_path)\s*=\s*("(?:\\.|[^"\\\r\n])*"|[^\r\n]+)"#
 );
 // Поля с содержимым письма и значениями условий правил: subject="...",
 // value="...", last_error="..." (S-084). Идут раньше шаблонов адреса, узла и
@@ -199,7 +200,7 @@ static_regex!(
 // сервера, и всё оно целиком заменяется одним псевдонимом.
 static_regex!(
     field_content_re,
-    r#"(?i)\b(subject|preview|body|value|rule_value|condition_value|from|from_addr|to|to_addrs|recipient|sender|last_error|policy_value|address|domain|participants|conversation_subject)\s*=\s*("[^"]*"|[^,;}]+)"#
+    r#"(?i)\b(subject|preview|body|value|rule_value|condition_value|from|from_addr|to|to_addrs|recipient|sender|error|last_error|policy_value|address|domain|participants|conversation_subject)\s*=\s*("(?:\\.|[^"\\\r\n])*"|[^\r\n]+)"#
 );
 // Поля, несущие секрет: пароль, токен, ключ, заголовок авторизации
 // (issue #111). Разбираются раньше прочих полей и раньше адреса с узлом:
@@ -252,10 +253,6 @@ static_regex!(
 static_regex!(
     macos_home_re,
     r#"(?:^|[\s"'=(<])(/Users/[^/"'<>]+(?:/[^\s"'<>]*)?)"#
-);
-static_regex!(
-    email_re,
-    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 );
 // Адрес внутри URL часто записан с кодированным знаком @. Такой адрес надо
 // забрать целиком раньше шаблона узла, иначе домен заменится отдельно, а
@@ -407,7 +404,15 @@ fn replace_named_field(
         // текстом перед ним и продолжаем поиск сразу за ним. Брать конец
         // всего совпадения нельзя - оно тянется до разделителя записи, и
         // следующее поле с секретом осталось бы непросмотренным.
-        if alias_re().is_match(inner) {
+        let masked = inner.trim();
+        if alias_re().find(masked).is_some_and(|found| {
+            let prefix = masked[..found.start()].trim();
+            found.end() == masked.len()
+                && (prefix.is_empty()
+                    || ["bearer", "basic", "digest", "ntlm", "negotiate"]
+                        .iter()
+                        .any(|scheme| prefix.eq_ignore_ascii_case(scheme)))
+        }) {
             out.push_str(&rest[..value_end]);
             rest = &rest[value_end..];
             continue;
@@ -464,7 +469,13 @@ pub fn anonymize_line(line: &str, salt: &[u8; 16], counts: &mut ReplacementCount
     text = replace_anchored_value(unc_path_re(), Category::Path, salt, &text, counts);
     text = replace_anchored_value(unix_path_re(), Category::Path, salt, &text, counts);
     text = replace_encoded_email(salt, &text, counts);
-    text = replace_whole_match(email_re(), Category::Email, salt, &text, counts);
+    text = replace_whole_match(
+        crate::logging::email_address_pattern(),
+        Category::Email,
+        salt,
+        &text,
+        counts,
+    );
     text = replace_whole_match(host_re(), Category::Host, salt, &text, counts);
     text = replace_whole_match(ipv4_re(), Category::Host, salt, &text, counts);
     text = replace_bounded_value(ipv6_re(), Category::Host, salt, &text, counts);
@@ -650,6 +661,31 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(alias_in(&first), alias_in(&second));
+    }
+
+    #[test]
+    fn removes_full_folder_and_error_values_and_international_addresses() {
+        let salt = salt(20);
+        let mut counts = ReplacementCounts::default();
+        let line = r#"folder=Архив клиентов, Запад error="Ошибка обработки \"Закрытого договора\" <item@example.test>" status=failed"#;
+        let out = anonymize_line(line, &salt, &mut counts);
+        assert!(out.contains("folder=[folder-"), "{out}");
+        assert!(out.contains("error=\"[content-"), "{out}");
+        assert!(out.contains("status=failed"), "{out}");
+        for value in [
+            "Архив клиентов",
+            "Запад",
+            "Закрытого договора",
+            "Ошибка обработки",
+        ] {
+            assert!(!out.contains(value), "{out}");
+        }
+
+        let line = "не удалось доставить письмо получателю сотрудник@пример.рф";
+        let out = anonymize_line(line, &salt, &mut counts);
+        assert!(!out.contains("сотрудник"), "{out}");
+        assert!(!out.contains("пример.рф"), "{out}");
+        assert!(out.contains("[email-"), "{out}");
     }
 
     #[test]
