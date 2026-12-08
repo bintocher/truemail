@@ -3394,3 +3394,18 @@ async fn a_mailbox_decides_whether_its_certificate_is_checked() {
         "снятое решение осталось в настройках сервера"
     );
 }
+#[tokio::test]
+async fn uses_the_vendored_sqlcipher_versions() {
+    let db = open_test_db("bundled-sqlcipher-versions").await;
+    let sqlite: String = sqlx::query_scalar("SELECT sqlite_version()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let sqlcipher: String = sqlx::query_scalar("PRAGMA cipher_version")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(sqlite, "3.53.3");
+    assert_eq!(sqlcipher.split_whitespace().next(), Some("4.17.0"));
+    db.close().await;
+}

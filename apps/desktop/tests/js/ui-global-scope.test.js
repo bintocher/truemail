@@ -4,7 +4,7 @@
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {topLevelNames, findCollisions} = require('../../../../scripts/ui-global-scope.js');
+const {topLevelNames, findCollisions, scriptsFromHtml} = require('../../../../scripts/ui-global-scope.js');
 
 // S-001, S-002, S-007: столкновение имён - это отказ половины программы без
 // единого сообщения, поэтому проверка обязана назвать имя, владельца и файл,
@@ -61,6 +61,8 @@ test('S-004, S-010: распознаются все виды объявлени�
     {source: 'let b=2;\n', expect: ['b'], why: 'let делит область так же, как const'},
     {source: 'var c=3;\n', expect: ['c'], why: 'var в старых файлах интерфейса ещё встречается'},
     {source: 'function d(){}\n', expect: ['d'], why: 'имя функции тоже занимает общую область'},
+    {source: 'async function later(){}\n', expect: ['later'], why: 'асинхронная функция объявляет глобальное имя'},
+    {source: 'async function* walkAsync(){}\n', expect: ['walkAsync'], why: 'асинхронный генератор тоже объявляет имя'},
     {source: 'function* walk(){}\n', expect: ['walk'], why: 'генератор объявляет имя через звёздочку'},
     {source: 'function *walk2(){}\n', expect: ['walk2'], why: 'звёздочка бывает записана у имени'},
     {source: 'class E{}\n', expect: ['E'], why: 'class повторно объявить нельзя так же, как const'},
@@ -71,6 +73,16 @@ test('S-004, S-010: распознаются все виды объявлени�
   for (const item of cases) {
     assert.deepEqual([...topLevelNames(item.source)], item.expect, `${item.source.trim()}: ${item.why}`);
   }
+});
+
+test('файлы каждого окна берутся в порядке подключения вместе с асинхронными объявлениями', () => {
+  const scripts = scriptsFromHtml(`<script defer src='a.js?v=3'></script>
+    <script src="b.js#tag"></script><script data-src="skipped.js"></script>`);
+  assert.deepEqual(scripts, ['a.js', 'b.js']);
+  assert.deepEqual(findCollisions([
+    {path: scripts[0], text: 'async function wait(){}'},
+    {path: scripts[1], text: 'const wait=1;'},
+  ]), [{name: 'wait', first: 'a.js', second: 'b.js'}]);
 });
 
 // S-005, S-006: ключевое слово внутри примечания или строки объявлением не

@@ -10,7 +10,7 @@
 // После const, let, var и class обязателен пробел, иначе слово вроде constant
 // разобралось бы как объявление. После function допустима ещё и звёздочка
 // генератора, но не сразу буква: имя functionName объявлением не является.
-const DECLARATION = /^(?:(?:const|let|var|class)\s+|function(?:\s+|\s*\*\s*))([A-Za-z_$][\w$]*)/;
+const DECLARATION = /^(?:(?:const|let|var|class)\s+|(?:async\s+)?function(?:\s+|\s*\*\s*))([A-Za-z_$][\w$]*)/;
 // Строка объявления должна начинаться с первой колонки: всё, что с отступом,
 // лежит внутри функции или блока и в общую область не попадает.
 const TOP_LEVEL = /^[A-Za-z]/;
@@ -55,4 +55,11 @@ function findCollisions(files) {
   return collisions;
 }
 
-module.exports = {topLevelNames, findCollisions, stripNoise};
+function scriptsFromHtml(html) {
+  const pattern = /<script\b[^>]*?\s+src\s*=\s*(["'])([^"']+)\1/gi;
+  return [...html.matchAll(pattern)]
+    .map(match => match[2].split(/[?#]/, 1)[0])
+    .filter(src => src.endsWith('.js'));
+}
+
+module.exports = {topLevelNames, findCollisions, stripNoise, scriptsFromHtml};

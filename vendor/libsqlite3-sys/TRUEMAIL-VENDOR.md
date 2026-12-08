@@ -17,18 +17,13 @@ Source commit:
 (`Bump bundled SQLCipher to version 4.17.0`). The amalgamation in that commit
 was generated from the official SQLCipher `v4.17.0` release.
 
-SHA-256 checksums:
-
-```text
-8ADAFF6B464052A74E7ADAA3CFA2725400F48ECA68F47856FA806EAF30BDF2C9  sqlcipher/sqlite3.c
-E564D0492E7556A8AD2F30C8EC645B5A6ABB89F32F7B40465A3032D937596401  sqlcipher/sqlite3.h
-AC9645E5C9FF0CF176EFDD6E75CB5E98F46295D38E02DB5C4D208826A39AB4BE  sqlcipher/sqlite3ext.h
-88C81786FC0D3A258407641F8713311FB9D165191FF0507DB9CF18ACA49AFBDC  sqlcipher/bindgen_bundled_version.rs
-```
-
-The build script fails before compilation if the vendored SQLite or SQLCipher
-version marker differs from the required versions. The linked runtime can be
-verified with:
+The Linux CI job verifies `TRUEMAIL-SHA256SUMS` with `python3 scripts/check-sqlcipher-vendor.py`.
+It converts CRLF to LF before hashing, so the checks match the upstream files on each platform.
+The build script fails
+before compilation if the vendored SQLite or SQLCipher version marker differs
+from the required versions. The application test `uses_the_vendored_sqlcipher_versions`
+checks the linked runtime in each platform's core test run. The vendor can also
+be tested separately with:
 
 ```powershell
 cargo test --manifest-path vendor/libsqlite3-sys/Cargo.toml `
