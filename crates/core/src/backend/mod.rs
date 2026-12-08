@@ -492,8 +492,7 @@ impl MailBackend for GmailBackend {
     }
 
     async fn validate(&self, email: &str, credential: &str) -> Result<()> {
-        let _ = email;
-        gmail_api::validate(credential).await
+        gmail_api::validate(email, credential).await
     }
 
     async fn discover(

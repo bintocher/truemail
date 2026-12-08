@@ -968,10 +968,7 @@ impl SyncRegistry {
     }
 }
 
-/// Абстракция системного хранилища секретов (OS keychain) для смены пароля
-/// (accounts-accordion-password.md). Отдельно от прямых вызовов `keyring::Entry`
-/// в остальном файле - только эта операция допускает подмену хранилища в
-/// тестах (S-014): CI-раннер не всегда имеет системный keychain.
+/// Системное хранилище для проверки замены пароля и учётных данных OAuth.
 pub trait SecretStore: Send + Sync {
     /// `None` - записи нет или чтение не удалось; смене пароля это не мешает (S-041).
     /// Прочитанный секрет возвращается в обнуляемом буфере: он живёт до конца
@@ -981,6 +978,12 @@ pub trait SecretStore: Send + Sync {
     /// Итог смены пароля определяется контрольным чтением (S-014), а не этим
     /// значением - оно только для журнала.
     fn write(&self, secret_ref: &str, value: &str) -> bool;
+
+    fn remove(&self, _secret_ref: &str) -> Result<()> {
+        Err(crate::Error::Keyring(
+            "хранилище не поддерживает удаление записи".into(),
+        ))
+    }
 }
 
 /// Боевая реализация - системный keychain через уже используемый в файле `keyring`.
@@ -1000,6 +1003,99 @@ impl SecretStore for SystemSecretStore {
             Ok(entry) => entry.set_password(value).is_ok(),
             Err(_) => false,
         }
+    }
+
+    fn remove(&self, secret_ref: &str) -> Result<()> {
+        keyring::Entry::new("truemail", secret_ref)
+            .and_then(|entry| entry.delete_credential())
+            .map_err(|error| crate::Error::Keyring(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod gmail_secret_replacement_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemorySecrets(std::sync::Mutex<HashMap<String, Zeroizing<String>>>);
+
+    impl SecretStore for MemorySecrets {
+        fn read(&self, reference: &str) -> Option<Zeroizing<String>> {
+            self.0.lock().unwrap().get(reference).cloned()
+        }
+
+        fn write(&self, reference: &str, value: &str) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(reference.into(), Zeroizing::new(value.into()));
+            true
+        }
+
+        fn remove(&self, reference: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(reference);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_gmail_replacement_preserves_the_previous_secret() {
+        let db = crate::storage::repo::test_storage::open_test_db("gmail-secret-replacement").await;
+        let manager = AccountManager::new(db.clone());
+        let store = MemorySecrets::default();
+        let token = |access: &str, refresh: Option<&str>| OAuthToken {
+            access_token: access.into(),
+            token_type: "Bearer".into(),
+            expires_in: Some(3600),
+            refresh_token: refresh.map(str::to_owned),
+            scope: None,
+        };
+        let email = "owner@example.test";
+        let original = manager
+            .store_verified_gmail_account(email, "Gmail", token("old", Some("refresh")), &store)
+            .await
+            .unwrap()
+            .account;
+        let old_reference = original.secret_ref.as_deref().unwrap();
+        sqlx::query("CREATE TRIGGER reject_gmail_replacement BEFORE UPDATE OF secret_ref ON accounts BEGIN SELECT RAISE(ABORT, 'test write failure'); END")
+            .execute(&db.write_pool).await.unwrap();
+
+        assert!(
+            manager
+                .store_verified_gmail_account(email, "Gmail", token("new", None), &store)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.list_accounts().await.unwrap()[0].secret_ref.as_deref(),
+            Some(old_reference)
+        );
+        let old =
+            serde_json::from_str::<StoredOAuthCredential>(&store.read(old_reference).unwrap())
+                .unwrap();
+        assert_eq!(old.access_token, "old");
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+
+        sqlx::query("DROP TRIGGER reject_gmail_replacement")
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let replacement = manager
+            .store_verified_gmail_account(email, "Gmail", token("new", None), &store)
+            .await
+            .unwrap()
+            .account;
+        assert!(store.read(old_reference).is_none());
+        let new = serde_json::from_str::<StoredOAuthCredential>(
+            &store
+                .read(replacement.secret_ref.as_deref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(new.access_token, "new");
+        assert_eq!(new.refresh_token.as_deref(), Some("refresh"));
+        db.close().await;
     }
 }
 
@@ -1277,30 +1373,22 @@ impl AccountManager {
     /// аккаунт уже успешно сохранены: сбой этой очистки не должен ронять
     /// само подключение, а порядок исключает риск остаться совсем без
     /// секрета при сбое на середине.
-    fn cleanup_stale_secret(previous: Option<String>, new_secret_ref: &str) {
+    fn cleanup_stale_secret(
+        store: &dyn SecretStore,
+        previous: Option<String>,
+        new_secret_ref: &str,
+    ) {
         let Some(previous) = previous else {
             return;
         };
         if previous == new_secret_ref {
             return;
         }
-        match keyring::Entry::new("truemail", &previous) {
-            Ok(entry) => {
-                if let Err(error) = entry.delete_credential() {
-                    tracing::warn!(
-                        secret_ref = %previous,
-                        %error,
-                        "не удалось удалить осиротевшую запись keychain (возможно, уже отсутствует)"
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    secret_ref = %previous,
-                    %error,
-                    "не удалось открыть осиротевшую запись keychain для удаления"
-                );
-            }
+        if let Err(error) = store.remove(&previous) {
+            tracing::warn!(
+                error_kind = error.code(),
+                "не удалось удалить прежние учётные данные ящика"
+            );
         }
     }
 
@@ -3366,7 +3454,7 @@ impl AccountManager {
                 return Err(error);
             }
         };
-        Self::cleanup_stale_secret(previous_secret_ref, &secret_ref);
+        Self::cleanup_stale_secret(&SystemSecretStore, previous_secret_ref, &secret_ref);
         Ok(ConnectedAccountSync {
             account,
             mail_folders: 0,
@@ -3461,7 +3549,7 @@ impl AccountManager {
                 return Err(error);
             }
         };
-        Self::cleanup_stale_secret(previous_secret_ref, &secret_ref);
+        Self::cleanup_stale_secret(&SystemSecretStore, previous_secret_ref, &secret_ref);
         Ok(ConnectedAccountSync {
             account,
             mail_folders: 0,
@@ -3522,7 +3610,7 @@ impl AccountManager {
                 return Err(error);
             }
         };
-        Self::cleanup_stale_secret(previous_secret_ref, &secret_ref);
+        Self::cleanup_stale_secret(&SystemSecretStore, previous_secret_ref, &secret_ref);
         Ok(ConnectedAccountSync {
             account,
             mail_folders: 0,
@@ -3587,7 +3675,7 @@ impl AccountManager {
                 return Err(error);
             }
         };
-        Self::cleanup_stale_secret(previous_secret_ref, &secret_ref);
+        Self::cleanup_stale_secret(&SystemSecretStore, previous_secret_ref, &secret_ref);
 
         // Код уже обменян и одноразовый, поэтому токен сначала надёжно
         // сохраняется. Проверки доступа быстрые; их временный сбой становится
@@ -3651,16 +3739,43 @@ impl AccountManager {
                 "Gmail OAuth: провайдер не вернул поле scope, проверку разрешений пропускаем"
             );
         }
-        let access_token = Zeroizing::new(token.access_token.clone());
-        let secret_ref = format!("google-oauth:{}", email.to_lowercase());
-        let previous_secret_ref = self.existing_secret_ref(email).await;
-        let entry = keyring::Entry::new("truemail", &secret_ref)
-            .map_err(|e| crate::Error::Keyring(e.to_string()))?;
-        let credential = StoredOAuthCredential::from(token);
+        GmailBackend.validate(email, &token.access_token).await?;
+        self.store_verified_gmail_account(email, display_name, token, &SystemSecretStore)
+            .await
+    }
+
+    async fn store_verified_gmail_account(
+        &self,
+        email: &str,
+        display_name: &str,
+        token: OAuthToken,
+        store: &dyn SecretStore,
+    ) -> Result<ConnectedAccountSync> {
+        let previous = self
+            .db
+            .list_accounts()
+            .await?
+            .into_iter()
+            .find(|account| account.email.eq_ignore_ascii_case(email));
+        let mut credential = StoredOAuthCredential::from(token);
+        if credential.refresh_token.is_none()
+            && let Some(previous) = previous
+                .as_ref()
+                .filter(|account| account.provider == Provider::Gmail)
+            && let Some(reference) = previous.secret_ref.as_deref()
+            && let Some(saved) = store.read(reference)
+            && let Ok(mut old) = serde_json::from_str::<StoredOAuthCredential>(&saved)
+        {
+            credential.refresh_token = old.refresh_token.take();
+        }
+        let secret_ref = format!("google-oauth:{}", uuid::Uuid::new_v4());
         let serialized = Zeroizing::new(serde_json::to_string(&credential)?);
-        entry
-            .set_password(&serialized)
-            .map_err(|e| crate::Error::Keyring(e.to_string()))?;
+        if !store.write(&secret_ref, &serialized) {
+            let _ = store.remove(&secret_ref);
+            return Err(crate::Error::Keyring(
+                "не удалось записать новые учётные данные Gmail".into(),
+            ));
+        }
 
         let account = match self
             .db
@@ -3694,27 +3809,22 @@ impl AccountManager {
         {
             Ok(account) => account,
             Err(error) => {
-                let _ = entry.delete_credential();
+                let _ = store.remove(&secret_ref);
                 return Err(error);
             }
         };
-        Self::cleanup_stale_secret(previous_secret_ref, &secret_ref);
-
-        let mut warnings = Vec::new();
-        if let Err(error) = GmailBackend.validate(email, &access_token).await {
-            warnings.push(SyncWarning::from_error(
-                "Проверка доступа к Gmail",
-                &error,
-                None,
-            ));
-        }
+        Self::cleanup_stale_secret(
+            store,
+            previous.and_then(|account| account.secret_ref),
+            &secret_ref,
+        );
         Ok(ConnectedAccountSync {
             account,
             mail_folders: 0,
             calendars: 0,
             events: 0,
             contacts: 0,
-            warnings,
+            warnings: Vec::new(),
         })
     }
 
@@ -3785,7 +3895,7 @@ impl AccountManager {
                 return Err(error);
             }
         };
-        Self::cleanup_stale_secret(previous_secret_ref, &secret_ref);
+        Self::cleanup_stale_secret(&SystemSecretStore, previous_secret_ref, &secret_ref);
 
         let mut warnings = Vec::new();
         if let Err(error) = OutlookBackend.validate(email, &access_token).await {

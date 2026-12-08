@@ -185,6 +185,7 @@ struct MessageRef {
 #[serde(rename_all = "camelCase")]
 struct Profile {
     history_id: String,
+    email_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -648,15 +649,21 @@ pub async fn fetch_message_raw(access_token: &str, remote_id: &str) -> Result<Ve
         })
 }
 
-pub async fn validate(access_token: &str) -> Result<()> {
-    request(
-        &client()?,
-        Method::GET,
-        url(&["profile"])?,
-        access_token,
-        None,
-    )
-    .await?;
+pub async fn validate(email: &str, access_token: &str) -> Result<()> {
+    let profile = fetch_profile(&client()?, access_token).await?;
+    validate_profile_address(email, &profile)
+}
+
+fn validate_profile_address(email: &str, profile: &Profile) -> Result<()> {
+    if !profile
+        .email_address
+        .as_deref()
+        .is_some_and(|address| !address.is_empty() && address.eq_ignore_ascii_case(email.trim()))
+    {
+        return Err(Error::AccountConfig(
+            "В Google выбран другой почтовый ящик или профиль не подтвердил его адрес".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -712,15 +719,18 @@ pub async fn discover_folders(access_token: &str) -> Result<Vec<DiscoveredFolder
 }
 
 async fn profile_history_id(client: &Client, access_token: &str) -> Result<String> {
-    let profile: Profile = request(client, Method::GET, url(&["profile"])?, access_token, None)
+    Ok(fetch_profile(client, access_token).await?.history_id)
+}
+
+async fn fetch_profile(client: &Client, access_token: &str) -> Result<Profile> {
+    request(client, Method::GET, url(&["profile"])?, access_token, None)
         .await?
         .json()
         .await
         .map_err(|error| Error::Backend {
             backend: "gmail-profile".into(),
             message: error.to_string(),
-        })?;
-    Ok(profile.history_id)
+        })
 }
 
 struct GmailListScope<'a> {
@@ -1442,6 +1452,19 @@ pub async fn delete_label(access_token: &str, label_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::move_label_changes;
+
+    #[test]
+    fn profile_must_confirm_the_requested_address() {
+        use super::{Profile, validate_profile_address};
+
+        let profile: Profile =
+            serde_json::from_str(r#"{"emailAddress":"owner@example.test","historyId":"11"}"#)
+                .unwrap();
+        assert!(validate_profile_address("OWNER@example.test", &profile).is_ok());
+        assert!(validate_profile_address("other@example.test", &profile).is_err());
+        let missing: Profile = serde_json::from_str(r#"{"historyId":"11"}"#).unwrap();
+        assert!(validate_profile_address("owner@example.test", &missing).is_err());
+    }
 
     /// Перенос из "Всей почты" во "Входящие" не должен просить Gmail снять и
     /// поставить одну метку: такой запрос он отвергает с 400, а операция висит
