@@ -38,7 +38,7 @@
     }, 190);
   }
 
-  function cardAction(card, actions, perform, {refresh = false, keepOpen = false} = {}) {
+  function cardAction(card, actions, perform, {keepOpen = false} = {}) {
     return async () => {
       if (card._actionPending || card.dataset.leaving) return;
       card._actionPending = true;
@@ -47,10 +47,6 @@
       card.querySelector(".rsvp-error")?.remove();
       try {
         await perform();
-        if (refresh) {
-          // Команда уже выполнена. Ошибка доставки события не должна предлагать выполнить её повторно.
-          await tauri.event.emit("truemail-data-changed", null).catch(console.error);
-        }
         if (keepOpen) card._timer = setTimeout(() => dismiss(card), AUTO_CLOSE_MS);
         else dismiss(card);
       } catch (error) {
@@ -105,6 +101,7 @@
 
     const actions = card.querySelector(".actions");
     const run = (command, args, options) => cardAction(card, actions, () => invoke(command, args), options);
+    const act = (kind, args) => run("notify_action", {action: {kind, ...args}});
     const openCard = (messageId, eventId = null) => run("notify_open", {messageId, eventId});
     if (isEvent) {
       const urls = Array.isArray(data.urls) ? data.urls : [];
@@ -123,7 +120,7 @@
       // стороне Rust (тот же каталог, что и title/subject этой карточки).
       if (data.needs_response && data.change !== "cancelled") {
         const labels = data.rsvp_labels || {};
-        const respond = response => run("respond_to_event", {eventId: data.event_id, response}, {refresh: true});
+        const respond = response => act("respond", {eventId: data.event_id, response});
         actions.appendChild(mkBtn(labels.accepted || "Пойду", true, respond("accepted")));
         actions.appendChild(mkBtn(labels.tentative || "Возможно", false, respond("tentative")));
         actions.appendChild(mkBtn(labels.declined || "Не пойду", false, respond("declined")));
@@ -135,17 +132,16 @@
     } else if (isTask) {
       const handlers = {
         open: openCard(data.message_id),
-        snooze: run("snooze_task_reminder", {messageId: data.message_id}, {refresh: true}),
-        done: run("complete_message_task", {messageId: data.message_id}, {refresh: true}),
+        snooze: act("snooze_task", {messageId: data.message_id}),
+        done: act("complete_task", {messageId: data.message_id}),
       };
       taskCard.actions.forEach((action, index) => actions.appendChild(mkBtn(action.title, index === 0, handlers[action.id])));
     } else if (isTaskBundle) {
-      actions.appendChild(mkBtn(bundleCard.action, true,
-        cardAction(card, actions, () => tauri.event.emit("truemail-open-tasks", null))));
+      actions.appendChild(mkBtn(bundleCard.action, true, act("open_tasks")));
     } else {
       actions.appendChild(mkBtn("Открыть", true, openCard(data.message_id ?? null)));
       if (data.message_id != null) actions.appendChild(mkBtn("Прочитано", false,
-        run("mark_seen", {messageId: data.message_id, seen: true}, {refresh: true})));
+        act("mark_seen", {messageId: data.message_id})));
     }
     const close = mkBtn(lang === "en" ? "Close" : "Закрыть", false, () => dismiss(card));
     actions.appendChild(close);

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "notify",
+  "description": "Окно уведомлений принимает события от приложения",
+  "windows": ["notify"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

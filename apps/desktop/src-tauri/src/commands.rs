@@ -287,6 +287,25 @@ mod shortcut_tests {
     }
 }
 
+#[cfg(test)]
+mod external_link_tests {
+    use super::parse_external_web_url;
+
+    #[test]
+    fn browser_opening_accepts_web_urls_without_credentials() {
+        assert!(parse_external_web_url(" HTTPS://example.test/a?x=3#part ").is_some());
+        for invalid in [
+            "https://",
+            "file:///tmp/message",
+            "mailto:a@example.test",
+            "https://user:pass@example.test",
+            "//example.test",
+        ] {
+            assert!(parse_external_web_url(invalid).is_none(), "{invalid}");
+        }
+    }
+}
+
 /// Угол экрана для окна уведомлений.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NotifyAnchor {
@@ -1753,20 +1772,28 @@ fn extract_meeting_urls(location: &str, description: &str) -> Vec<String> {
 /// его блокирует, и клик молча ничего не делает. Наружу - только через опенер.
 #[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
-    // Наружу отдаём только веб-ссылки: file:// и прочие схемы из письма
-    // запускали бы произвольные обработчики в системе.
-    let allowed = url.starts_with("https://") || url.starts_with("http://");
-    if !allowed {
-        return Err(ApiError {
-            message: "ссылку такого вида открывать нельзя".into(),
-        });
-    }
+    let url = parse_external_web_url(&url).ok_or_else(|| ApiError {
+        message: "ссылку такого вида открывать нельзя".into(),
+    })?;
     use tauri_plugin_opener::OpenerExt;
     app.opener()
-        .open_url(url, None::<&str>)
+        .open_url(url.as_str(), None::<&str>)
         .map_err(|error| ApiError {
             message: format!("не удалось открыть ссылку: {error}"),
         })
+}
+
+fn parse_external_web_url(value: &str) -> Option<url::Url> {
+    let value = value.trim();
+    if value.chars().any(|ch| ch.is_control() || ch == '\\') {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
 }
 
 /// Разобрать время начала события (ISO 8601, с таймзоной или без).
@@ -2777,6 +2804,47 @@ pub fn notify_close(app: AppHandle, has_more: bool) -> CmdResult<()> {
         // Скрытое прозрачное окно поверх всех не должно ловить курсор.
         let _ = window.set_ignore_cursor_events(true);
     }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum NotificationAction {
+    Respond { event_id: i64, response: String },
+    MarkSeen { message_id: i64 },
+    SnoozeTask { message_id: i64 },
+    CompleteTask { message_id: i64 },
+    OpenTasks,
+}
+
+#[tauri::command]
+pub async fn notify_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: NotificationAction,
+) -> CmdResult<()> {
+    match action {
+        NotificationAction::Respond { event_id, response } => {
+            return respond_to_event(app, state, event_id, response).await;
+        }
+        NotificationAction::MarkSeen { message_id } => mark_seen(state, message_id, true).await?,
+        NotificationAction::SnoozeTask { message_id } => {
+            snooze_task_reminder(state, message_id).await?;
+        }
+        NotificationAction::CompleteTask { message_id } => {
+            complete_message_task(state, message_id).await?;
+        }
+        NotificationAction::OpenTasks => {
+            crate::show_main_window(&app);
+            let _ = app.emit_to("main", "truemail-open-tasks", ());
+            return Ok(());
+        }
+    }
+    let _ = app.emit_to("main", "truemail-data-changed", ());
     Ok(())
 }
 

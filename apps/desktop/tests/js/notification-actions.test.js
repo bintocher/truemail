@@ -5,18 +5,20 @@ const {createUiWindow, readUiFile} = require('./ui-window.js');
 
 test('уведомление ждёт результат, показывает отказ и закрывается после успеха', async () => {
   const listeners = new Map();
-  const emitted = [];
+  const actions = [];
   let markSeen;
   const ui = createUiWindow({
     html: readUiFile('notify.html'),
     modules: ['./modules/flag-due-dates.js', './notify.js'],
     globals: {__TAURI__: {
-      core: {invoke: async command => {
-        if (command === 'mark_seen') return new Promise((resolve, reject) => { markSeen = {resolve, reject}; });
+      core: {invoke: async (command, args) => {
+        if (command === 'notify_action') {
+          actions.push(args.action);
+          return new Promise((resolve, reject) => { markSeen = {resolve, reject}; });
+        }
       }},
       event: {
         listen: async (name, handler) => { listeners.set(name, handler); },
-        emit: async name => { emitted.push(name); },
       },
     }},
   });
@@ -32,12 +34,14 @@ test('уведомление ждёт результат, показывает �
   await attempt;
   assert.equal(read.disabled, false);
   assert.equal(ui.query('.rsvp-error').textContent, 'Запись временно недоступна');
-  assert.deepEqual(emitted, []);
+  assert.equal(actions.length, 1);
 
   const retry = read.onclick();
   markSeen.resolve();
   await retry;
   await ui.clock.advance(190);
   assert.equal(ui.queryAll('.card').length, 0);
-  assert.deepEqual(emitted, ['truemail-data-changed']);
+  assert.equal(actions.length, 2);
+  assert.equal(actions[1].kind, 'mark_seen');
+  assert.equal(actions[1].messageId, 12);
 });

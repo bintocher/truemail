@@ -201,7 +201,7 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
 // registration runs against the desktop runtime and Tauri's test runtime.
 macro_rules! desktop_invoke_handler {
     ($($extra:path),* $(,)?) => {
-        tauri::generate_handler![
+        restrict_desktop_commands(tauri::generate_handler![
             commands::get_message,
             commands::get_local_message,
             commands::message_action,
@@ -211,8 +211,35 @@ macro_rules! desktop_invoke_handler {
             commands::set_setting,
             commands::all_settings,
             $($extra),*
-        ]
+        ])
     };
+}
+
+fn restrict_desktop_commands<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let allowed = match invoke.message.webview_ref().label() {
+            "main" => true,
+            "notify" => matches!(
+                invoke.message.command(),
+                "notify_open"
+                    | "notify_close"
+                    | "notify_resize"
+                    | "notify_action"
+                    | "open_external_url"
+            ),
+            _ => false,
+        };
+        if allowed {
+            handler(invoke)
+        } else {
+            invoke
+                .resolver
+                .reject(serde_json::json!({"message":"Команда недоступна в этом окне"}));
+            true
+        }
+    }
 }
 
 fn main() {
@@ -757,6 +784,7 @@ fn run() -> anyhow::Result<()> {
             commands::stage_local_file,
             commands::notify_open,
             commands::notify_close,
+            commands::notify_action,
             commands::open_external_url,
             commands::notify_resize,
             commands::set_notify_position,
@@ -767,11 +795,36 @@ fn run() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod command_contract_tests {
-    use super::{commands, initial_app_state};
+    use super::{commands, initial_app_state, restrict_desktop_commands};
     use serde_json::json;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
     use tauri::webview::InvokeRequest;
+
+    fn call(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+        body: serde_json::Value,
+    ) -> Result<tauri::ipc::InvokeResponseBody, serde_json::Value> {
+        get_ipc_response(
+            webview,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body: InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+    }
 
     #[test]
     fn mail_handlers_deserialize_requests_and_return_command_errors() {
@@ -811,27 +864,28 @@ mod command_contract_tests {
                 "Хранилище ещё не создано. Завершите первоначальную настройку.",
             ),
         ] {
-            let error = get_ipc_response(
-                &webview,
-                InvokeRequest {
-                    cmd: cmd.into(),
-                    callback: CallbackFn(0),
-                    error: CallbackFn(1),
-                    url: if cfg!(windows) {
-                        "http://tauri.localhost"
-                    } else {
-                        "tauri://localhost"
-                    }
-                    .parse()
-                    .unwrap(),
-                    body: InvokeBody::Json(body),
-                    headers: Default::default(),
-                    invoke_key: INVOKE_KEY.into(),
-                },
-            )
-            .expect_err("команда должна вернуть ошибку");
+            let error = call(&webview, cmd, body).expect_err("команда должна вернуть ошибку");
             assert_eq!(error["message"], expected, "{cmd}");
         }
+    }
+
+    #[test]
+    fn notification_window_can_only_invoke_notification_commands() {
+        #[tauri::command]
+        fn notify_close(has_more: bool) -> bool {
+            has_more
+        }
+        let app = mock_builder()
+            .manage(initial_app_state(Default::default(), Vec::new()))
+            .invoke_handler(desktop_invoke_handler![notify_close])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "notify", Default::default())
+            .build()
+            .unwrap();
+        let error = call(&webview, "get_message", json!({"messageId":7})).unwrap_err();
+        assert_eq!(error["message"], "Команда недоступна в этом окне");
+        assert!(call(&webview, "notify_close", json!({"hasMore":true})).is_ok());
     }
 
     // Coverage for the wider catalog complements the executable IPC cases above.

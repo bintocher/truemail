@@ -376,6 +376,8 @@ function mailWebUrl(value){
   }catch(_){return null;}
 }
 
+function safeMailto(value){return /^mailto:[^\x00-\x20]+$/i.test(value)?value:null;}
+
 async function renderHtmlMessage(container,html,sender,stillCurrent){
   const normalizedSender=String(sender||'').trim().toLocaleLowerCase();
   if(stillCurrent&&!stillCurrent())return;
@@ -421,8 +423,9 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
           node.setAttribute('href',link.toString());
           node.setAttribute('target','_blank');
           node.setAttribute('rel','noopener noreferrer');
-        }else if(/^mailto:[^\x00-\x20]+$/i.test(href)){
-          node.setAttribute('href',href);
+        }else{
+          const mailto=safeMailto(href);
+          if(mailto)node.setAttribute('href',mailto);
         }
       }
       if(tag==='img'){

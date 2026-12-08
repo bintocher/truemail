@@ -871,9 +871,11 @@ function openLinkDialog(){
 function closeLinkDialog(){document.getElementById('linkOverlay').classList.remove('open');}
 function applyLinkDialog(){
   const textEl=document.getElementById('linkText'),hrefEl=document.getElementById('linkHref');
-  let href=hrefEl.value.trim();if(!href){hrefEl.focus();return;}
-  if(!/^[a-z][a-z0-9+.-]*:/i.test(href))href='https://'+href;
-  const text=(textEl.value.trim()||href);
+  const address=hrefEl.value.trim();if(!address){hrefEl.focus();return;}
+  const absolute=/^[a-z][a-z0-9+.-]*:/i.test(address)||address.startsWith('//')?address:`https://${address}`;
+  const href=mailWebUrl(absolute)?.href||safeMailto(absolute);
+  if(!href){showToast(L('Введите корректную веб-ссылку или почтовый адрес с mailto.','Enter a valid web URL or mailto address.'));hrefEl.focus();return;}
+  const text=(textEl.value.trim()||address);
   compEditEl.focus();
   const sel=window.getSelection();sel.removeAllRanges();
   if(savedLinkRange)sel.addRange(savedLinkRange);

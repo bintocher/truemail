@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Права по умолчанию для главного окна truemail",
-  "windows": ["main", "notify"],
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-toggle-maximize",
@@ -14,7 +14,6 @@
     "notification:default",
     "autostart:allow-enable",
     "autostart:allow-disable",
-    "autostart:allow-is-enabled",
-    "opener:allow-open-url"
+    "autostart:allow-is-enabled"
   ]
 }
