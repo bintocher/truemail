@@ -7,7 +7,9 @@ folder=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 ln -s -- "$library" "$scratch/libsqlite3.so"
+sha256sum -- "$library"
 
+export SQLITE3_NO_PKG_CONFIG=1
 export SQLITE3_LIB_DIR="$scratch"
 export SQLITE3_INCLUDE_DIR="$folder/../../vendor/libsqlite3-sys/sqlite3"
 export LD_LIBRARY_PATH="$scratch${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

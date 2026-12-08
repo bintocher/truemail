@@ -1,0 +1,7 @@
+2026-12-08T08:22:37Z
+12.12
+Linux x86_64
+6
+max
+rustc 1.94.0 (4a4ef493e 2026-03-02)
+eth0 carrier during tests: 0

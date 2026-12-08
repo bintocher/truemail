@@ -33,6 +33,7 @@ pub async fn migration_probe(path: &Path) -> Result<()> {
     event(json!({"check":"sqlx_migrations","engine":"sqlcipher",
         "applied":conn.first_number("SELECT count(*) FROM _sqlx_migrations WHERE success=1").await?,
         "cipher":conn.first_text("PRAGMA cipher_version").await?,
+        "secure_delete":conn.first_number("PRAGMA secure_delete").await?,
         "sqlite":conn.first_text("SELECT sqlite_version()").await?}));
 
     let database = Database::create(Engine::TursoWal, &dir.path().join("direct.db")).await?;
@@ -56,10 +57,12 @@ pub async fn migration_probe(path: &Path) -> Result<()> {
         applied += 1;
     }
     let cipher_version = conn.first_text("PRAGMA cipher_version").await;
+    let secure_delete = conn.numbers("PRAGMA secure_delete").await;
     event(json!({"check":"opening_contract","engine":"turso-wal",
         "cipher_version":cipher_version.ok(),
         "sqlite":conn.first_text("SELECT sqlite_version()").await?,
-        "secure_delete":conn.first_number("PRAGMA secure_delete").await.ok()}));
+        "secure_delete_values":secure_delete.as_ref().ok(),
+        "secure_delete_error":secure_delete.err().map(|error|format!("{error:#}"))}));
 
     // Try the same key on a copy of the real baseline format, which contains no mail.
     conn.batch("PRAGMA wal_checkpoint(TRUNCATE)").await.ok();
@@ -110,15 +113,15 @@ pub async fn build_search(conn: &mut Connection, engine: Engine) -> Result<()> {
     Ok(())
 }
 
-pub fn search_query(engine: Engine, search_term: &str) -> String {
+pub fn search_query(engine: Engine, search_term: &str, limit: i64) -> String {
     // All terms are fixed fixture strings, never data provided by the caller.
     match engine {
         Engine::SqlCipher => format!(
-            "SELECT rowid FROM search WHERE search MATCH '{search_term}' ORDER BY rank LIMIT 20"
+            "SELECT rowid FROM search WHERE search MATCH '{search_term}' ORDER BY rank LIMIT {limit}"
         ),
         _ => format!(
             "SELECT id FROM message WHERE fts_match(subject,body,'{search_term}')
-             ORDER BY fts_score(subject,body,'{search_term}') DESC LIMIT 20"
+             ORDER BY fts_score(subject,body,'{search_term}') DESC LIMIT {limit}"
         ),
     }
 }
@@ -138,14 +141,15 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
     let fts = build_search(&mut primary, engine).await;
     event(json!({"check":"create_fts","engine":engine.name(),
         "pass":fts.is_ok(),"error":fts.as_ref().err().map(|e|format!("{e:#}"))}));
+    fts?;
     primary
         .insert_archive_row(1, 1, "Отчёт команды".into(), format!("{CANARY} письмо"))
         .await?;
     let mut observer = store.connect().await?;
-    if fts.is_ok() {
+    {
         let checks = async {
             ensure!(
-                observer.numbers(&search_query(engine, CANARY)).await? == [1],
+                observer.numbers(&search_query(engine, CANARY, 20)).await? == [1],
                 "insert"
             );
             for (name, term) in [
@@ -154,7 +158,7 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
                 ("truemail_cyrillic_prefix", "\"письм\"*"),
                 ("bare_latin_prefix", "tursoevalbody*"),
             ] {
-                let found = observer.numbers(&search_query(engine, term)).await;
+                let found = observer.numbers(&search_query(engine, term, 20)).await;
                 event(
                     json!({"check":"search_query_compatibility","engine":engine.name(),
                     "case":name,"matches":found.as_ref().is_ok_and(|rows|rows == &[1]),
@@ -168,13 +172,13 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
                 ))
                 .await?;
             ensure!(
-                observer.numbers(&search_query(engine, CANARY)).await? == [1],
+                observer.numbers(&search_query(engine, CANARY, 20)).await? == [1],
                 "uncommitted value escaped"
             );
             primary.batch("ROLLBACK").await?;
             ensure!(
                 observer
-                    .numbers(&search_query(engine, NEW_CANARY))
+                    .numbers(&search_query(engine, NEW_CANARY, 20))
                     .await?
                     .is_empty(),
                 "rollback"
@@ -185,12 +189,15 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
                 ))
                 .await?;
             ensure!(
-                observer.numbers(&search_query(engine, NEW_CANARY)).await? == [1],
+                observer
+                    .numbers(&search_query(engine, NEW_CANARY, 20))
+                    .await?
+                    == [1],
                 "commit"
             );
             ensure!(
                 observer
-                    .numbers(&search_query(engine, CANARY))
+                    .numbers(&search_query(engine, CANARY, 20))
                     .await?
                     .is_empty(),
                 "stale after update"
@@ -198,7 +205,7 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
             primary.batch("DELETE FROM message WHERE id=1").await?;
             ensure!(
                 observer
-                    .numbers(&search_query(engine, NEW_CANARY))
+                    .numbers(&search_query(engine, NEW_CANARY, 20))
                     .await?
                     .is_empty(),
                 "stale after delete"
@@ -211,23 +218,29 @@ pub async fn capabilities(engine: Engine) -> Result<()> {
         .await;
         event(
             json!({"check":"fts_lifecycle","engine":engine.name(),"pass":checks.is_ok(),
-            "error":checks.err().map(|e|format!("{e:#}"))}),
+            "error":checks.as_ref().err().map(|e|format!("{e:#}"))}),
         );
+        checks?;
         let files = scan_files(dir.path(), CANARY)?;
+        ensure!(
+            files.iter().all(|file| file["marker_visible"] == false),
+            "plaintext test marker in encrypted storage"
+        );
         event(json!({"check":"encryption_canary","engine":engine.name(),"while_open":files}));
     }
     observer.close().await?;
     primary.close().await?;
     drop(store);
-    if fts.is_ok() {
+    {
         let fresh = Database::open(engine, &path, Some(FIXTURE_KEY), false).await?;
         let mut reader = fresh.connect().await?;
-        let ids = reader.numbers(&search_query(engine, CANARY)).await;
+        let ids = reader.numbers(&search_query(engine, CANARY, 20)).await;
         reader.close().await?;
         event(
             json!({"check":"fts_reopen","engine":engine.name(),"pass":ids.as_ref().is_ok_and(|v|v == &[2]),
-            "error":ids.err().map(|e|format!("{e:#}"))}),
+            "error":ids.as_ref().err().map(|e|format!("{e:#}"))}),
         );
+        ensure!(ids? == [2], "reopened index differs");
         drop(fresh);
     }
     event(
@@ -293,7 +306,7 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    shape(engine, "foreign_key_cascade", cascade);
+    shape(engine, "foreign_key_cascade", cascade)?;
     let work = async {
         let ids = conn.numbers("UPDATE parent SET score=score+1 WHERE id IN (SELECT id FROM parent WHERE score=20) RETURNING id").await?;
         ensure!(ids == [2], "queue-style UPDATE RETURNING");
@@ -301,7 +314,7 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
         ensure!(sum == 6, "json_each");
         Ok::<_,anyhow::Error>(())
     }.await;
-    shape(engine, "queue_update_returning_and_json_each", work);
+    shape(engine, "queue_update_returning_and_json_each", work)?;
 
     let rollback = async {
         let before = conn.first_number("SELECT score FROM parent WHERE id=2").await?;
@@ -312,7 +325,7 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
     if rollback.is_err() {
         let _ = conn.batch("ROLLBACK").await;
     }
-    shape(engine, "savepoint_rollback", rollback);
+    shape(engine, "savepoint_rollback", rollback)?;
 
     let no_rowid = conn
         .batch(
@@ -320,14 +333,20 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
         message_id INTEGER NOT NULL,PRIMARY KEY(kind,job_id,message_id)) WITHOUT ROWID",
         )
         .await;
-    shape(engine, "without_rowid_composite_key", no_rowid);
+    let compatibility = shape(engine, "without_rowid_composite_key", no_rowid);
+    if engine == Engine::SqlCipher {
+        compatibility?;
+    }
     let no_rowid_unique = conn
         .batch(
             "CREATE TABLE fixture_unique(id INTEGER PRIMARY KEY,
         item_id INTEGER UNIQUE) WITHOUT ROWID",
         )
         .await;
-    shape(engine, "without_rowid_secondary_unique", no_rowid_unique);
+    let compatibility = shape(engine, "without_rowid_secondary_unique", no_rowid_unique);
+    if engine == Engine::SqlCipher {
+        compatibility?;
+    }
     let fk_check = async {
         conn.batch("PRAGMA foreign_keys=OFF; INSERT INTO child VALUES(90,999);")
             .await?;
@@ -338,15 +357,19 @@ pub async fn sql_shapes(engine: Engine) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    shape(engine, "foreign_key_check", fk_check);
+    let compatibility = shape(engine, "foreign_key_check", fk_check);
+    if engine == Engine::SqlCipher {
+        compatibility?;
+    }
     Ok(())
 }
 
-fn shape(engine: Engine, check: &str, result: Result<()>) {
+fn shape(engine: Engine, check: &str, result: Result<()>) -> Result<()> {
     event(
         json!({"check":"sql_shape","engine":engine.name(),"case":check,
-        "pass":result.is_ok(),"error":result.err().map(|error|format!("{error:#}"))}),
+        "pass":result.is_ok(),"error":result.as_ref().err().map(|error|format!("{error:#}"))}),
     );
+    result
 }
 
 pub async fn concurrent(engine: Engine) -> Result<()> {
@@ -520,6 +543,9 @@ pub async fn crash(engine: Engine) -> Result<()> {
             ensure!(response.status.success(), "key probe child failed");
             Ok(serde_json::from_slice(&response.stdout)?)
         };
+        let correct_key = key_report("correct-key")?;
+        let wrong_key = key_report("wrong-key")?;
+        let no_key = key_report("no-key")?;
         let store = Database::open(engine, &path, Some(FIXTURE_KEY), false).await?;
         let mut recovered = store.connect().await?;
         let state = recovered.inspect_fixture().await?;
@@ -543,7 +569,7 @@ pub async fn crash(engine: Engine) -> Result<()> {
         let index_correct = if indexed {
             Some(
                 recovered
-                    .numbers(&search_query(engine, expected_term))
+                    .numbers(&search_query(engine, expected_term, 20))
                     .await?
                     == [1],
             )
@@ -553,12 +579,21 @@ pub async fn crash(engine: Engine) -> Result<()> {
         event(
             json!({"check":"crash_recovery","case":mode,"engine":engine.name(),
             "committed_state_correct":state == expected,"index_correct":index_correct,
-            "correct_key":key_report("correct-key")?, "wrong_key":key_report("wrong-key")?, "no_key":key_report("no-key")?,
+            "correct_key":correct_key, "wrong_key":wrong_key, "no_key":no_key,
             "before_kill":snapshot?}),
         );
         ensure!(
-            state == expected && index_correct != Some(false),
-            "recovery state differs"
+            state == expected
+                && index_correct != Some(false)
+                && correct_key["readable"] == true
+                && wrong_key["readable"] == false
+                && no_key["readable"] == false
+                && [&wrong_key, &no_key].iter().all(|probe| {
+                    probe["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.to_ascii_lowercase().contains("lock"))
+                }),
+            "recovery or key handling differs"
         );
     }
     Ok(())

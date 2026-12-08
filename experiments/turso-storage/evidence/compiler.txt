@@ -1,0 +1,17 @@
+Rust 1.100.1, turso_core 0.8.4, FTS enabled:
+error[E0308]: mismatched types
+   --> /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/turso_core-0.8.4/index_method/fts/directory.rs:345:36
+    |
+345 |             buffer: DynVec::new_in(self.allocator.clone()),
+    |                     -------------- ^^^^^^^^^^^^^^^^^^^^^^ expected `Global`, found `DynAllocator`
+    |                     |
+    |                     arguments to this function are incorrect
+    |
+note: associated function defined here
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:1028:17
+
+   Compiling libmimalloc-sys v0.1.49
+   Compiling parking v2.2.1
+   Compiling genawaiter-macro v0.99.1
+   Compiling hashbrown v0.17.2
+   Compiling crc-catalog v2.5.0

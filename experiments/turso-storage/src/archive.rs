@@ -107,12 +107,14 @@ async fn rebuild_and_check_index(connection: &mut Connection, engine: Engine) ->
             .batch("INSERT INTO search(rowid,subject,body) SELECT id,subject,body FROM message")
             .await?;
     }
-    let ids = connection
-        .numbers(&search_query(engine, SEARCH_TERM))
+    let mut ids = connection
+        .numbers(&search_query(engine, SEARCH_TERM, ROWS))
         .await?;
-    ensure!(
-        ids.len() == 20 && ids.iter().all(|id| id % 39 == 0),
-        "rebuilt index mismatch"
+    ids.sort_unstable();
+    let expected = (39..=ROWS).step_by(39).collect::<Vec<_>>();
+    ensure!(ids == expected, "rebuilt index mismatch");
+    event(
+        json!({"check":"rebuilt_index_full_set","engine":engine.name(),"matching_messages":ids.len()}),
     );
     Ok(())
 }
@@ -179,7 +181,7 @@ pub async fn benchmark(engine: Engine, dir: &Path) -> Result<()> {
     let mut writer = store.connect().await?;
     seed(&mut writer).await?;
     rebuild_and_check_index(&mut writer, engine).await?;
-    let search = search_query(engine, SEARCH_TERM);
+    let search = search_query(engine, SEARCH_TERM, 20);
     let mut reader = store.connect().await?;
     ensure!(
         reader.numbers(&search).await?.len() == 20,

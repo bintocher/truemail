@@ -58,6 +58,7 @@ impl Database {
                     .filename(path)
                     .create_if_missing(create)
                     .foreign_keys(true)
+                    .pragma("secure_delete", "ON")
                     .busy_timeout(Duration::ZERO);
                 if let Some(key) = key {
                     options = options.pragma("key", format!("\"x'{key}'\""));

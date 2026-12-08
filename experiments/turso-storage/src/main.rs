@@ -2,7 +2,7 @@ mod archive;
 mod checks;
 mod engine;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::path::Path;
 
@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
                 .context("missing truemail migrations directory")?;
             migration_probe(Path::new(&path)).await?;
             checks::plaintext_control().await?;
+            let mut failed = 0;
             for engine in [Engine::SqlCipher, Engine::TursoWal, Engine::TursoMvcc] {
                 for (name, result) in [
                     ("capabilities", capabilities(engine).await),
@@ -33,6 +34,7 @@ async fn main() -> Result<()> {
                     ("crash", crash(engine).await),
                 ] {
                     if let Err(error) = result {
+                        failed += 1;
                         event(
                             json!({"check":name,"engine":engine.name(),"pass":false,"error":format!("{error:#}")}),
                         );
@@ -40,25 +42,36 @@ async fn main() -> Result<()> {
                 }
             }
             if let Err(error) = archive::roundtrip().await {
+                failed += 1;
                 event(
                     json!({"check":"logical_roundtrip","pass":false,"error":format!("{error:#}")}),
                 );
             }
+            ensure!(failed == 0, "{failed} unexpected evaluation failures");
             Ok(())
         }
         Some("bench") => {
             let dir = tempfile::tempdir()?;
-            for engine in [Engine::SqlCipher, Engine::TursoWal, Engine::TursoMvcc] {
+            let mut failed = 0;
+            let mut engines = [Engine::SqlCipher, Engine::TursoWal, Engine::TursoMvcc];
+            match args.next().as_deref() {
+                Some("--reverse") => engines.reverse(),
+                None => {}
+                _ => anyhow::bail!("usage: bench [--reverse]"),
+            }
+            for engine in engines {
                 if let Err(error) = archive::benchmark(engine, dir.path()).await {
+                    failed += 1;
                     event(
                         json!({"check":"latency_ms","engine":engine.name(),"pass":false,"error":format!("{error:#}")}),
                     );
                 }
             }
+            ensure!(failed == 0, "{failed} benchmark modes failed");
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: truemail-turso-evaluation evaluate <truemail-migrations-path> | bench"
+            "usage: truemail-turso-evaluation evaluate <truemail-migrations-path> | bench [--reverse]"
         ),
     }
 }
