@@ -507,10 +507,14 @@ test('предупреждение о неподтверждённой отпр�
   const app = await errorApp({bridge:{uncertainSendCounts:()=>({send:count,sent_copy:copies})}});
   await app.sandbox.window.reloadQueueSections();
   assert.match(statusText(app), /2.*Отправленные/);
+  count=3;
+  await app.sandbox.window.reloadQueueSections();
+  assert.equal(entries(app).length,1);
+  assert.match(statusText(app), /3.*Отправленные/);
   app.applyLimits({limit_activity_log_entries:1});
   app.sandbox.window.showToast('Письмо перемещено в корзину');
   assert.equal(entries(app).length,1);
-  assert.match(statusText(app), /2.*Отправленные/);
+  assert.match(statusText(app), /3.*Отправленные/);
   app.document.querySelector('#statusbarText .statusbar-entry-action').click();
   await app.settle(3);
   assert.ok(app.document.getElementById('set-outbox').classList.contains('active'));
@@ -578,6 +582,14 @@ test('ручная проверка очищает предупреждение 
   assert.equal(entries(app).length,0);
   sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:200});
   report('1:7',[failure],undefined,100);
+  assert.equal(entries(app).length,0);
+  report('1:7',[{kind:'certificate_error',account_id:1}],undefined,250);
+  report('1:7',[failure],undefined,300);
+  assert.equal(entries(app).length,2);
+  sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:400});
+  assert.equal(entries(app).length,1);
+  assert.match(statusText(app),/сертификат/);
+  report('1:7',[],undefined,500);
   assert.equal(entries(app).length,0);
 });
 

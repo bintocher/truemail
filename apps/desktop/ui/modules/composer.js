@@ -379,8 +379,10 @@ window.reportManualRefreshActivity=function(key,failures,retry,finishedAt=Date.n
   const items=failures.filter(failure=>failure.kind!=='mail_queue_busy'||
     finishedAt>=(syncOutcomes.get(`mail:${failure.account_id}`)??-Infinity))
     .map(failure=>errorToastItem(failure,{key,retry}));
-  const kinds=new Set(items.map(item=>item.kind));
-  activityLog=activityModel.removeEntries(activityLog,entry=>entry.key===key&&!kinds.has(entry.kind));
+  if(!failures.some(failure=>failure.kind==='mail_queue_busy'||failure.kind==='storage_busy')){
+    const kinds=new Set(items.map(item=>item.kind));
+    activityLog=activityModel.removeEntries(activityLog,entry=>entry.key===key&&!kinds.has(entry.kind));
+  }
   for(const item of items)logActivity(item,finishedAt);
   if(!items.length)renderActivity();
 };
