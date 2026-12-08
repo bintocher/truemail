@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "truemail-turso-abi-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-unbundled"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[patch.crates-io]
+libsqlite3-sys = { path = "../../../vendor/libsqlite3-sys" }
