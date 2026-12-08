@@ -52,7 +52,7 @@
       } catch (error) {
         const status = document.createElement("div");
         status.className = "rsvp-error";
-        const english = document.documentElement.lang === "en";
+        const english = card.lang === "en";
         status.textContent = error?.kind === "storage_error"
           ? (english ? "The action could not be completed. Retry or close the notification." : "Действие не выполнено. Повторите или закройте уведомление.")
           : error?.message || String(error);
@@ -85,6 +85,7 @@
     const bundleCard = isTaskBundle ? flagDueDatesModel.missedSummary(data.count, lang) : null;
     const shown = taskCard ? {...data, ...taskCard} : bundleCard ? {...data, ...bundleCard} : data;
     const card = document.createElement("div");
+    card.lang = lang;
     // Отмену встречи выделяем тревожным акцентом - в отличие от переноса
     // или смены места, её лучше явно отличить визуально от прочих карточек.
     card.className = "card" + (isChange && data.change === "cancelled" ? " cancel" : "");

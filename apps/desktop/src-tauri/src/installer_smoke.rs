@@ -1,3 +1,4 @@
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -124,6 +125,20 @@ fn windows_installer_maintains_archive_until_explicit_removal() {
     uninstall(&installed, false);
     preserved();
     install(&installer, &installed, false);
+    preserved();
+    let locked_blob = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&blob)
+        .unwrap();
+    tauri::async_runtime::block_on(async {
+        assert!(
+            truemail_core::storage::remove_installation_data(&data)
+                .await
+                .is_err()
+        );
+    });
+    drop(locked_blob);
     preserved();
     uninstall(&installed, true);
     assert!(!data.join("truemail.db").exists());

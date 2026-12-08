@@ -1485,6 +1485,11 @@ function trackComposerHandoff(work){
 }
 function letterHandedOver(generation){return generation===handedOverGeneration||generation===handingOverGeneration;}
 function ownsEditorVersion(generation,key){return generation===composerGeneration&&composerRequestKey===key;}
+function keepEditorAfterRemovedOperation(error,generation,key){
+  if(error?.kind!=='send_operation_removed'||!ownsEditorVersion(generation,key))return;
+  draftBeingSent=null;
+  scheduleDraftSave();
+}
 function showSubmittedEditorNotice(){
   const status=document.getElementById('composeStatus');
   status.textContent=L('Этот черновик уже поставлен в очередь. Чтобы отправить правки отдельным письмом, сохраните их как новое письмо.','This draft is already queued. Save your edits as a new message to send them separately.');
@@ -1528,6 +1533,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   }
   catch(error){
     // S-003: письмо не принято - композер и черновик остаются нетронутыми.
+    keepEditorAfterRemovedOperation(error,generation,key);
     showToast(error);return;
   }finally{if(handingOverGeneration===generation){handingOverGeneration=null;if(generation===composerGeneration)status.textContent='';}}
   // S-002: композер очищается только после подтверждённой записи в очередь;
@@ -1556,10 +1562,12 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
     if(sentDrafts.has(draftBeingSent)){showSubmittedEditorNotice();return;}
     const input=document.getElementById('compSendAt'),status=document.getElementById('composeStatus');
     if(input.classList.contains('hidden')){const date=new Date(Date.now()+15*60*1000);date.setSeconds(0,0);input.value=new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);input.min=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16);input.classList.remove('hidden');input.focus();return;}
+    let key;
     try{
       const date=new Date(input.value);if(Number.isNaN(date.getTime()))throw new Error(L('Выберите дату и время','Choose a date and time'));
       // The draft of this letter is captured before the wait: another letter may take the editor.
-      const sentDraft=draftBeingSent,request=composerRequest(),key=editorRequestKey();
+      const sentDraft=draftBeingSent,request=composerRequest();
+      key=editorRequestKey();
       await saveDraftNow();
       if(!ownsEditorVersion(generation,key))return;
       const queued=await window.tm.scheduleMessage(request,date.toISOString(),sentDraft,key);
@@ -1574,7 +1582,7 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
         status.textContent=L(`Запланировано (задача ${id})`,`Scheduled (task ${id})`);status.dataset.kind='success';
         setTimeout(()=>{if(ownsEditorVersion(generation,key)){resetComposer();showView('mailView');}},700);
       }else await saveLetterOfEditor(generation);
-    }catch(error){if(generation!==composerGeneration)return;status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}
+    }catch(error){if(generation!==composerGeneration)return;keepEditorAfterRemovedOperation(error,generation,key);status.textContent=window.errorPresentation.errorText(error,{locale:wizardLocale,translations:wizardText});status.dataset.kind='error';}
   }finally{if(handingOverGeneration===generation)handingOverGeneration=null;}
 });
 document.getElementById('compDeleteDraft').onclick=async()=>{resetComposer();showView('mailView');await writeDraft(null).catch(error=>showToast(error));};

@@ -1048,13 +1048,22 @@ pub(crate) async fn insert_send_operation(
                 .0
         }
     };
-    let (operation_id,): (i64,) = sqlx::query_as(
-        "INSERT INTO outbox_ops(account_id, op_kind, payload, status, attempts,
+    // Номер старой отправки может остаться на карточке отмены после удаления.
+    // Следующей отправке нельзя снова выдать этот номер.
+    let operation_id: i64 = sqlx::query_scalar(
+        "UPDATE send_operation_sequence
+            SET last_id = max(last_id, coalesce((SELECT max(id) FROM outbox_ops), 0)) + 1
+          WHERE singleton=1 RETURNING last_id",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO outbox_ops(id, account_id, op_kind, payload, status, attempts,
                                 next_attempt_at, request_key, fixed_message_id,
                                 send_origin, cancel_until)
-         VALUES(?, 'send', ?, 'pending', 0, ?, ?, ?, ?, ?)
-         RETURNING id",
+         VALUES(?, ?, 'send', ?, 'pending', 0, ?, ?, ?, ?, ?)",
     )
+    .bind(operation_id)
     .bind(account_id)
     .bind(&serialized)
     .bind(&cancel_until)
@@ -1062,7 +1071,7 @@ pub(crate) async fn insert_send_operation(
     .bind(&payload.message_id)
     .bind(origin)
     .bind(&cancel_until)
-    .fetch_one(&mut **tx)
+    .execute(&mut **tx)
     .await?;
     if let Some(key) = request_key {
         sqlx::query(

@@ -45,8 +45,8 @@ impl MailImageSource {
         parse_source_url(value).is_some_and(|url| self.urls.contains(&url))
     }
 
-    /// При постоянном разрешении домен From должен подписать сам заголовок From
-    /// и всё тело. Заголовки Authentication-Results этого не доказывают.
+    /// При постоянном разрешении домен From должен подписать заголовки,
+    /// определяющие отправителя и формат письма, а также всё тело.
     pub async fn sender_verified(&self) -> bool {
         use mail_auth::{AuthenticatedMessage, DkimResult, MessageAuthenticator};
         let Some(mut message) = AuthenticatedMessage::parse(&self.raw) else {
@@ -68,8 +68,31 @@ impl MailImageSource {
         {
             return false;
         }
+        let mime_headers = [
+            "mime-version",
+            "content-type",
+            "content-transfer-encoding",
+            "content-disposition",
+        ];
+        let mut present_headers = HashSet::new();
+        for (name, _) in message.headers() {
+            if let Some(header) = mime_headers
+                .iter()
+                .find(|header| name.eq_ignore_ascii_case(header.as_bytes()))
+                && !present_headers.insert(*header)
+            {
+                return false;
+            }
+        }
         message.retain_dkim_signatures(|signature| {
-            if signature_covers_sender(signature, &self.sender, domain) {
+            if signature_covers_sender(signature, &self.sender, domain)
+                && present_headers.iter().all(|header| {
+                    signature
+                        .h
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(header))
+                })
+            {
                 Ok(())
             } else {
                 Err(mail_auth::dkim::DkimError::AuidMismatch)

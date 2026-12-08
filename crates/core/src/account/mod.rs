@@ -3398,6 +3398,11 @@ impl AccountManager {
                 deferred_messages.extend(operation.message_id);
             }
             let recorded = match applied {
+                Ok(()) if operation.op_kind == "append_sent" => {
+                    retry_confirmed_send_write(|| self.db.complete_send_operation(operation.id))
+                        .await
+                        .map(|()| completed += 1)
+                }
                 Ok(()) => self
                     .db
                     .complete_outbox_operation(&operation)

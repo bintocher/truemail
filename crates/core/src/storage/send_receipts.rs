@@ -38,6 +38,49 @@ fn receipt_aad(id: i64) -> String {
     format!("truemail:send-confirmation:{id}")
 }
 
+#[cfg(unix)]
+fn publish_receipt_file(temporary: &Path, target: &Path, directory: &Path) -> std::io::Result<()> {
+    fs::rename(temporary, target)?;
+    fs::File::open(directory)?.sync_all()?;
+    // При первой отправке записать также появление каталога подтверждений.
+    if let Some(parent) = directory.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_receipt_file(temporary: &Path, target: &Path, directory: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let directory = directory.canonicalize()?;
+    let wide = |path: &Path| {
+        directory
+            .join(path.file_name().unwrap_or_default())
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let old_name = wide(temporary);
+    let new_name = wide(target);
+    // Обе строки завершены нулём и действительны до завершения системного вызова.
+    if unsafe {
+        MoveFileExW(
+            old_name.as_ptr(),
+            new_name.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Db {
     /// Зарегистрировать ответ сервера до записи SQLCipher. Файл остаётся в том
     /// же архиве, пока очередь не сможет сохранить подтверждение доставки.
@@ -68,7 +111,7 @@ impl Db {
                 file.write_all(&encrypted)?;
                 file.sync_all()?;
                 drop(file);
-                fs::rename(&temporary, target)
+                publish_receipt_file(&temporary, &target, &directory)
             })();
             if result.is_err() {
                 let _ = fs::remove_file(&temporary);
@@ -78,7 +121,7 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn remove_send_receipt(&self, operation_id: i64) {
+    pub(crate) async fn remove_send_receipt(&self, operation_id: i64) -> bool {
         let path = self.blobs.receipt_dir().join(receipt_name(operation_id));
         if let Err(error) = self
             .message_file_task(move || match fs::remove_file(path) {
@@ -93,7 +136,9 @@ impl Db {
                 code = error.code(),
                 "подтверждение доставки будет очищено позже"
             );
+            return false;
         }
+        true
     }
 
     pub(crate) async fn recover_send_receipts(
@@ -101,9 +146,19 @@ impl Db {
         account_id: Option<i64>,
     ) -> Result<(Vec<i64>, usize)> {
         let directory = self.blobs.receipt_dir();
-        let files = self
+        let files = match self
             .message_file_task(move || receipt_files(&directory))
-            .await?;
+            .await
+        {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "не удалось прочитать каталог подтверждений отправки"
+                );
+                return Ok((Vec::new(), 0));
+            }
+        };
         let mut protected = Vec::new();
         let mut restored = 0;
         for operation_id in files {
@@ -128,7 +183,18 @@ impl Db {
                         code = error.code(),
                         "не удалось прочитать подтверждение доставки"
                     );
-                    protected.push(operation_id);
+                    if matches!(error, Error::Crypto(_) | Error::Other(_)) {
+                        if status == "processing" {
+                            self.mark_send_uncertain(
+                                operation_id,
+                                "Подтверждение доставки повреждено. Проверьте раздел Отправленные.",
+                            )
+                            .await?;
+                            restored += 1;
+                        }
+                    } else {
+                        protected.push(operation_id);
+                    }
                     continue;
                 }
             };
@@ -141,8 +207,9 @@ impl Db {
                 {
                     Ok(()) => {
                         crate::account::record_send_history(self, owner, &payload).await;
-                        self.remove_send_receipt(operation_id).await;
-                        restored += 1;
+                        if self.remove_send_receipt(operation_id).await || kind == "send" {
+                            restored += 1;
+                        }
                     }
                     Err(error) => {
                         tracing::warn!(

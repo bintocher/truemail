@@ -920,6 +920,7 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
 
     SetShellVarContext current
+    Delete "$LOCALAPPDATA\${BUNDLEID}\.window-state.json"
     RmDir "$APPDATA\${BUNDLEID}"
     RmDir "$LOCALAPPDATA\${BUNDLEID}"
   ${EndIf}

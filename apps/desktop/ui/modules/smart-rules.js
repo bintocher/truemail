@@ -685,7 +685,8 @@ document.getElementById('ruleRunOpen').onclick=()=>{renderRuleRunFolders();ruleR
 document.getElementById('ruleRunClose').onclick=()=>ruleRunPanel.classList.add('hidden');
 function showRuleRunReport(report){
   lastRuleRun=report;
-  const heading=report?.state==='running'?L('Обработка продолжается','The run is in progress'):L('Обработка завершена','The run has finished');
+  const heading=report?.state==='pending'?L('Остались письма для обработки','Messages remain to be processed'):
+    report?.state==='running'?L('Обработка продолжается','The run is in progress'):L('Обработка завершена','The run has finished');
   ruleRunReport.textContent=`${heading}. ${mailRulesModel.runReportText(report,ruleLang())}`;
   // Остаток писем означает, что прогон упёрся в предел запуска и продолжается
   // с сохранённого курсора задания (S-069, S-070).

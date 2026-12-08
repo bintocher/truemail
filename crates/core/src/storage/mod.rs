@@ -115,6 +115,20 @@ const MIN_APP_VERSION_KEY: &str = "min_app_version";
 const MIN_COMPATIBLE_APP_VERSION: &str = "0.2.19";
 
 impl Db {
+    pub(crate) async fn validate_backup_database(path: &Path, key: &DatabaseKey) -> Result<()> {
+        let options = if has_plaintext_sqlite_header(path)? {
+            SqliteConnectOptions::new().filename(path)
+        } else {
+            encrypted_database_key_options(path, key)
+        };
+        let mut connection = SqliteConnection::connect_with(&options.read_only(true)).await?;
+        sqlx::query("SELECT name FROM sqlite_master LIMIT 1")
+            .fetch_optional(&mut connection)
+            .await?;
+        connection.close().await?;
+        Ok(())
+    }
+
     /// Открыть/создать базу в data_dir/truemail.db и blob-store в data_dir/blobs.
     pub async fn open(data_dir: &Path, crypto: Arc<StorageCrypto>) -> Result<Self> {
         let database_key = DatabaseKey::open()?;
@@ -594,12 +608,8 @@ fn encrypted_options(
     database_key: &DatabaseKey,
     create: bool,
 ) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
+    encrypted_database_key_options(path, database_key)
         .create_if_missing(create)
-        // Sqlx гарантирует, что специальный SQLCipher PRAGMA key выполняется
-        // первым для каждого соединения пула.
-        .pragma("key", database_key.pragma_value())
         .foreign_keys(true)
         .pragma("secure_delete", "ON")
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
@@ -609,6 +619,13 @@ fn encrypted_options(
         // громко, а не прятаться за таймаутом. Ноль обязателен явно: у sqlx
         // значение по умолчанию - 5 секунд.
         .busy_timeout(std::time::Duration::ZERO)
+}
+
+fn encrypted_database_key_options(path: &Path, database_key: &DatabaseKey) -> SqliteConnectOptions {
+    // Sqlx выполняет SQLCipher PRAGMA key первым для каждого соединения.
+    SqliteConnectOptions::new()
+        .filename(path)
+        .pragma("key", database_key.pragma_value())
         .disable_statement_logging()
 }
 
@@ -1470,6 +1487,17 @@ mod tests {
         db.close().await;
 
         let wrong_key = DatabaseKey::from_key(random_key());
+        let database = root.join("truemail.db");
+        let stored = std::fs::read(&database).unwrap();
+        assert!(
+            Db::validate_backup_database(&database, &wrong_key)
+                .await
+                .is_err()
+        );
+        Db::validate_backup_database(&database, &first_key)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(database).unwrap(), stored);
         assert!(
             Db::open_with_database_key(&root, crypto, &wrong_key)
                 .await

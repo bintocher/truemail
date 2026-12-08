@@ -1894,7 +1894,8 @@ impl Db {
             )
             .collect::<std::collections::HashMap<_, _>>();
         let identities: Vec<(String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT f.remote_path, m.uid, CASE WHEN a.backend_kind='jmap' THEN m.remote_id END
+            "SELECT f.remote_path, m.uid,
+                    CASE WHEN a.backend_kind='jmap' OR a.provider='gmail' THEN m.remote_id END
              FROM messages m JOIN folders f ON f.id=m.folder_id JOIN accounts a ON a.id=f.account_id
              WHERE f.account_id=? AND f.pending_uidvalidity IS NULL
                AND (m.imap_uidvalidity IS NULL OR f.uidvalidity IS NULL OR m.imap_uidvalidity=f.uidvalidity)

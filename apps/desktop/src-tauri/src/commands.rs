@@ -2219,24 +2219,24 @@ impl StorageInstallation {
 
 impl Drop for StorageInstallation {
     fn drop(&mut self) {
-        let mut files_removed = true;
+        let mut database_retained = false;
         if let Some(path) = self.new_database.take() {
             for name in INSTALLATION_DATABASE_FILES {
                 if let Err(error) = std::fs::remove_file(path.join(name))
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
-                    files_removed = false;
+                    database_retained |=
+                        matches!(*name, "truemail.db" | "truemail.db.plaintext.migrating");
                     tracing::warn!(%error, "не удалось удалить файл незавершённой установки");
                 }
             }
             if let Err(error) = std::fs::remove_dir(path.join("blobs"))
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                files_removed = false;
                 tracing::warn!(%error, "не удалось очистить каталог незавершённой установки");
             }
         }
-        if self.new_keys && !files_removed {
+        if self.new_keys && database_retained {
             return;
         }
         if self.new_keys
@@ -2427,17 +2427,11 @@ pub async fn restore_key_backup(
         });
     }
     installation.remember_target(&data_dir)?;
-    let installation = tokio::task::spawn_blocking(move || {
-        let serialized = std::fs::read_to_string(&backup_path)
-            .map_err(|error| api_error(format!("Не удалось прочитать резервную копию: {error}")))?;
-        truemail_core::crypto::restore_key_backup(&serialized, &password)?;
-        installation.new_keys = true;
-        Ok::<_, ApiError>(installation)
-    })
-    .await
-    .map_err(|error| ApiError {
-        message: format!("Восстановление ключей прервано: {error}"),
-    })??;
+    let serialized = tokio::fs::read_to_string(&backup_path)
+        .await
+        .map_err(|error| api_error(format!("Не удалось прочитать резервную копию: {error}")))?;
+    truemail_core::crypto::restore_archive_key_backup(&data_dir, serialized, password).await?;
+    installation.new_keys = true;
 
     let opened = Core::bootstrap(data_dir.clone())
         .await
@@ -4778,6 +4772,11 @@ pub async fn move_storage(
     std::fs::create_dir_all(&target).map_err(|e| ApiError {
         message: format!("Не удалось создать папку: {e}"),
     })?;
+    let resolved_source = source.canonicalize().map_err(truemail_core::Error::from)?;
+    let resolved_target = target.canonicalize().map_err(truemail_core::Error::from)?;
+    if resolved_target.starts_with(&resolved_source) {
+        return Err(api_error("Выберите папку вне исходного хранилища"));
+    }
     ensure_archive_destination_empty(&target).map_err(|error| api_error(error.to_string()))?;
     let current = core(&state).await?;
     let sending: bool = sqlx::query_scalar(
@@ -4825,12 +4824,16 @@ pub async fn move_storage(
                     api_error(format!("Не удалось скопировать хранилище: {error}"))
                 })
             });
-    if let Err(error) = copy_result {
-        return Err(restore_storage_after_error(&app, &state, &source, api, error).await);
-    }
+    let copy = match copy_result {
+        Ok(copy) => copy,
+        Err(error) => {
+            return Err(restore_storage_after_error(&app, &state, &source, api, error).await);
+        }
+    };
     let replacement = match Core::bootstrap(target.clone()).await {
         Ok(core) => Arc::new(core),
         Err(error) => {
+            let _ = tokio::task::spawn_blocking(move || drop(copy)).await;
             // Источник не удалялся: восстанавливаем рабочее ядро на прежнем
             // пути и возвращаем понятную ошибку вместо полурабочего состояния.
             return Err(restore_storage_after_error(
@@ -4845,17 +4848,48 @@ pub async fn move_storage(
     };
     if let Err(error) = truemail_core::crypto::store_data_dir(&target) {
         replacement.db.close().await;
+        let _ = tokio::task::spawn_blocking(move || drop(copy)).await;
         return Err(restore_storage_after_error(&app, &state, &source, api, error.into()).await);
     }
+    copy.keep();
     publish_moved_storage(&state, replacement, api).await;
     restart_storage_tasks(&app, &state, &target).await;
     Ok(())
 }
 
+struct StorageMoveCopy(Option<PathBuf>);
+
+impl StorageMoveCopy {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StorageMoveCopy {
+    fn drop(&mut self) {
+        let Some(target) = self.0.take() else {
+            return;
+        };
+        for result in INSTALLATION_DATABASE_FILES
+            .iter()
+            .map(|name| std::fs::remove_file(target.join(name)))
+            .chain(std::iter::once_with(|| {
+                std::fs::remove_dir_all(target.join("blobs"))
+            }))
+        {
+            if let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "не удалось удалить копию после неудачного переноса");
+            }
+        }
+    }
+}
+
 fn copy_storage_for_move(
     source: &std::path::Path,
     target: &std::path::Path,
-) -> std::io::Result<()> {
+) -> std::io::Result<StorageMoveCopy> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -4884,7 +4918,7 @@ fn copy_storage_for_move(
     // Здесь находится только каталог, созданный этой попыткой. Источник и
     // существующие файлы, выбранные пользователем, эта очистка не трогает.
     let _ = std::fs::remove_dir_all(&staging);
-    result
+    result.map(|()| StorageMoveCopy(Some(target.to_path_buf())))
 }
 
 async fn restore_storage_after_error(
@@ -6036,8 +6070,11 @@ pub async fn draft_already_submitted(state: State<'_, AppState>, draft_id: i64) 
 
 fn require_current_composer_operation(queued: &truemail_core::model::SendQueued) -> CmdResult<()> {
     if queued.operation_removed {
-        return Err(api_error(
+        return Err(ApiError::from_parts(
             "Предыдущая отправка удалена из Исходящих. Проверьте её итог. Письмо осталось в редакторе.",
+            "send_operation_removed",
+            Some(queued.account_id),
+            None,
         ));
     }
     Ok(())

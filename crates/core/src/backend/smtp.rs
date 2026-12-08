@@ -683,6 +683,11 @@ async fn send_smtp(
             }
         })?;
     submit_smtp(&mut connection, email.envelope(), &raw).await?;
+    // Сразу вернуть подтверждение вызывающему коду для записи результата.
+    // Завершение SMTP-сеанса может дождаться ответа отдельно.
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection.quit()).await;
+    });
     Ok(raw)
 }
 
@@ -773,8 +778,6 @@ async fn submit_smtp(
             ),
         ));
     }
-    // Ответ о приёме получен. Сбой при закрытии уже не меняет итог передачи.
-    let _ = tokio::time::timeout(Duration::from_secs(2), connection.quit()).await;
     Ok(())
 }
 

@@ -1005,6 +1005,14 @@ async fn external_send_reuses_its_key_before_and_after_delivery() {
         assert_eq!(receipt["duplicate"], true);
     }
     assert!(db.claim_send_operation(account).await.unwrap().is_none());
+    let removed = result(request("removed-letter")).await;
+    db.delete_send_operation(account, removed["operation_id"].as_i64().unwrap())
+        .await
+        .unwrap();
+    let replay = result(request("removed-letter")).await;
+    assert_eq!(replay["operation_id"], removed["operation_id"]);
+    assert_eq!(replay["queued"], false);
+    assert_eq!(replay["operation_removed"], true);
     let cc_only = result(http.post(&url).bearer_auth(token).json(&serde_json::json!({
         "account_id":account,"cc":["copy@example.test"],"subject":"Copy only",
     })))
@@ -1722,7 +1730,13 @@ async fn deleting_a_claimed_message_is_refused_and_keeps_its_blobs() {
         )
         .await
         .unwrap();
-    assert_eq!(replacement.operation_id, queued.operation_id);
+    assert!(replacement.operation_id > queued.operation_id);
+    assert_eq!(
+        db.cancel_send_operation(account, queued.operation_id)
+            .await
+            .unwrap(),
+        CancelSendOutcome::AlreadySent
+    );
     let replay = db
         .queue_outgoing_send(
             account,

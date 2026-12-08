@@ -142,9 +142,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          find target/release/bundle -type f \
-            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.sig' \) \
-            -exec gh release upload "$TAG" {} --clobber \;
+          set -- target/release/bundle/deb/*.deb target/release/bundle/rpm/*.rpm \
+            target/release/bundle/appimage/*.AppImage target/release/bundle/appimage/*.AppImage.sig
+          test "$#" -eq 4
+          for package do test -f "$package"; done
+          gh release upload "$TAG" "$@" --clobber
 
   windows:
     needs: meta
@@ -362,6 +364,9 @@ jobs:
           repo = os.environ["REPO"]
           assets = pathlib.Path("assets.txt").read_text().split()
           sigs = {p.name: p.read_text().strip() for p in pathlib.Path("sigs").iterdir()}
+          for suffix in (".deb", ".rpm"):
+              if sum(name.endswith(suffix) for name in assets) != 1:
+                  raise SystemExit(f"ожидался ровно один установщик {suffix}")
           url = lambda name: f"https://github.com/{repo}/releases/download/{tag}/{name}"
           specs = [
               ("windows-x86_64", ".exe"),

@@ -1173,6 +1173,12 @@ impl EwsBackend {
             let next = next_find_page(root, offset, "folders")?;
             folders.extend(parse_folders(&response)?);
             let Some(next) = next else {
+                if folders.is_empty() {
+                    return Err(backend_error(
+                        "folders",
+                        "Exchange не вернул почтовые папки",
+                    ));
+                }
                 return Ok(folders);
             };
             offset = next;
@@ -1263,6 +1269,12 @@ impl EwsBackend {
                     continue;
                 }
             };
+            if !found.complete {
+                skipped_folders.push(super::SkippedFolder {
+                    name: folder.display_name.clone(),
+                    kind: crate::ErrorKind::ServerUnavailable,
+                });
+            }
             changed_remote_ids.extend(found.changed_ids(&sync.deleted_ids));
             let changed_ids_count = sync.changed_ids.len();
             let deleted_ids_count = sync.deleted_ids.len();
@@ -1339,13 +1351,18 @@ impl EwsBackend {
             .and_then(|cursor| cursor.sync_token.as_deref());
         let previous = decode_mail_sync_token(previous_token);
         if previous.items.is_none() {
-            let messages = self
+            let fetched = self
                 .recent_messages_in_folder(password, folder, 50, None)
-                .await?
-                .messages;
+                .await?;
+            if !fetched.complete {
+                return Err(backend_error(
+                    "sync",
+                    "Exchange не вернул часть входящих писем",
+                ));
+            }
             return Ok(ImapDiscovery {
                 folders,
-                messages,
+                messages: fetched.messages,
                 server_remote_ids: Vec::new(),
                 server_uids: Vec::new(),
                 reset_folders: Vec::new(),
@@ -1364,6 +1381,12 @@ impl EwsBackend {
         let fetched = self
             .messages_by_ids(password, &folder.remote_path, &sync.changed_ids)
             .await?;
+        if !fetched.complete {
+            return Err(backend_error(
+                "sync",
+                "Exchange не вернул часть запрошенных писем",
+            ));
+        }
         let server_remote_ids = if sync.initial {
             vec![(folder.remote_path.clone(), sync.changed_ids.clone())]
         } else {
@@ -1487,8 +1510,9 @@ impl EwsBackend {
         expected_version: Option<&str>,
         input: &EventInput,
     ) -> Result<()> {
+        let expected_version = expected_version.ok_or(Error::EditConflict)?;
         let (change_key, was_recurring) = self.calendar_item_state(password, item_id).await?;
-        crate::account::verify_edit_version(expected_version, Some(&change_key))?;
+        crate::account::verify_edit_version(Some(expected_version), Some(&change_key))?;
         let body = update_calendar_item_body(item_id, &change_key, input, was_recurring)?;
         self.soap(password, "UpdateItem", &body)
             .await
@@ -1562,8 +1586,9 @@ impl EwsBackend {
         expected_version: Option<&str>,
         input: &ContactInput,
     ) -> Result<()> {
+        let expected_version = expected_version.ok_or(Error::EditConflict)?;
         let previous = self.contact_remote_state(password, item_id).await?;
-        crate::account::verify_edit_version(expected_version, Some(&previous.change_key))?;
+        crate::account::verify_edit_version(Some(expected_version), Some(&previous.change_key))?;
         let body = update_contact_item_body(item_id, &previous, input);
         self.soap(password, "UpdateItem", &body)
             .await
@@ -1872,11 +1897,24 @@ impl EwsBackend {
             let response = self.soap(password, "GetItem", &body).await?;
             let parsed = parse_contacts(&response)?;
             let mut missing: HashSet<_> = chunk.iter().map(String::as_str).collect();
-            if !parsed
+            let document =
+                Document::parse(&response).map_err(|error| backend_error("xml", error))?;
+            let non_contacts = document
+                .descendants()
+                .filter(|node| node.has_tag_name("Items"))
+                .flat_map(|node| node.children())
+                .filter(|node| node.is_element() && !node.has_tag_name("Contact"))
+                .filter_map(|node| {
+                    node.children()
+                        .find(|child| child.has_tag_name("ItemId"))?
+                        .attribute("Id")
+                });
+            let complete = parsed
                 .iter()
-                .all(|contact| missing.remove(contact.uid.as_str()))
-                || !missing.is_empty()
-            {
+                .map(|contact| contact.uid.as_str())
+                .chain(non_contacts)
+                .all(|id| missing.remove(id));
+            if !complete || !missing.is_empty() {
                 return Err(backend_error(
                     "contacts",
                     "Exchange не вернул часть запрошенных контактов",
@@ -1937,12 +1975,6 @@ fn parse_folders(xml: &str) -> Result<Vec<DiscoveredFolder>> {
             highestmodseq: None,
             sync_token: None,
         });
-    }
-    if folders.is_empty() {
-        return Err(backend_error(
-            "folders",
-            "Exchange не вернул почтовые папки",
-        ));
     }
     Ok(folders)
 }
@@ -4086,13 +4118,57 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_ews_requests_have_automatic_redirects_disabled() {
-        // Winhttp.h, WINHTTP_OPTION_REDIRECT_POLICY. Создание запроса ещё не отправляет его.
+    #[tokio::test]
+    async fn windows_ews_requests_have_automatic_redirects_disabled() {
+        use std::{sync::Arc, time::Duration};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+
         const REDIRECT_POLICY: u32 = 88;
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination_port = destination.local_addr().unwrap().port();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls = ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let origin_server = tokio::spawn(async move {
+            let (socket, _) = origin.accept().await.unwrap();
+            let stream = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                .accept(socket)
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://localhost:{destination_port}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            reader.get_mut().shutdown().await.unwrap();
+        });
         let session =
             winhttp::Session::with_config_async(winhttp::SessionConfig::default()).unwrap();
-        let connection = session.connect("example.test", 443).unwrap();
+        let connection = session.connect("127.0.0.1", origin_port).unwrap();
         let request = connection
             .request("POST", "/EWS/Exchange.asmx")
             .secure()
@@ -4103,6 +4179,24 @@ mod tests {
         assert_eq!(
             u32::from_ne_bytes(value.try_into().unwrap()),
             winhttp::RedirectPolicy::Never as u32
+        );
+        // Сертификат создан только для локального сервера этого теста.
+        request
+            .set_security_flags_typed(winhttp::SecurityFlags::IGNORE_UNKNOWN_CA)
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(8),
+            request.into_async().unwrap().send_with_body(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status_code().unwrap(), 307);
+        origin_server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), destination.accept())
+                .await
+                .is_err()
         );
     }
 

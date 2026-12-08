@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::Path;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const KEYCHAIN_SERVICE: &str = "truemail";
 const KEYCHAIN_KEY: &str = "storage-key";
@@ -103,7 +103,6 @@ impl DatabaseKey {
             .ok_or_else(|| Error::Crypto("ключ SQLCipher ещё не создан".into()))
     }
 
-    #[cfg(test)]
     pub(crate) fn from_key(key: [u8; 32]) -> Self {
         Self(key)
     }
@@ -412,6 +411,25 @@ pub fn export_key_backup(password: &str) -> Result<String> {
 /// would make that archive inaccessible after restart.
 pub fn restore_key_backup(serialized: &str, password: &str) -> Result<()> {
     let keys = open_backup(serialized, password)?;
+    install_backup_keys(&keys)
+}
+
+pub async fn restore_archive_key_backup(
+    directory: &Path,
+    serialized: String,
+    password: Zeroizing<String>,
+) -> Result<()> {
+    let keys = tokio::task::spawn_blocking(move || open_backup(&serialized, &password))
+        .await
+        .map_err(|error| Error::Other(format!("Проверка резервной копии прервана: {error}")))??;
+    let key = DatabaseKey::from_key(keys.database);
+    crate::storage::Db::validate_backup_database(&directory.join("truemail.db"), &key)
+        .await
+        .map_err(|error| Error::Crypto(format!("Резервная копия не открывает архив: {error}")))?;
+    install_backup_keys(&keys)
+}
+
+fn install_backup_keys(keys: &BackupKeys) -> Result<()> {
     let mut existing = OptionalBackupKeys {
         storage: load_key(KEYCHAIN_KEY)?,
         database: None,

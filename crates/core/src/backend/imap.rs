@@ -117,6 +117,35 @@ fn uid_set(uids: &[u32]) -> String {
     ranges.join(",")
 }
 
+async fn require_missing_uids_vanished<
+    S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+>(
+    session: &mut async_imap::Session<S>,
+    pending: std::collections::HashSet<u32>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let ids = pending.into_iter().collect::<Vec<_>>();
+    // Удаление между SEARCH и FETCH допустимо. Перепроверяем существование
+    // только тех писем, которых не было в ответе.
+    let remaining = session
+        .uid_search(format!("UID {}", uid_set(&ids)))
+        .await
+        .map_err(|error| Error::Backend {
+            backend: "imap-search".into(),
+            message: error.to_string(),
+        })?;
+    if remaining.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Backend {
+            backend: "imap-fetch".into(),
+            message: "Сервер не вернул часть запрошенных писем".into(),
+        })
+    }
+}
+
 async fn select_qresync<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     session: &mut async_imap::Session<S>,
     mailbox_name: &str,
@@ -1904,12 +1933,7 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
                 has_attachments: None,
             });
         }
-        if !pending.is_empty() {
-            return Err(Error::Backend {
-                backend: "imap-fetch".into(),
-                message: "Сервер не вернул часть запрошенных писем".into(),
-            });
-        }
+        require_missing_uids_vanished(session, pending).await?;
     }
     Ok((
         messages,
@@ -2699,7 +2723,7 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
     uids: &[u32],
     cursor: chrono::DateTime<chrono::FixedOffset>,
     limit: usize,
-) -> Result<Vec<u32>> {
+) -> Result<Vec<(chrono::DateTime<chrono::FixedOffset>, u32)>> {
     if uids.is_empty() {
         return Ok(Vec::new());
     }
@@ -2709,7 +2733,7 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
     // запрос полной секцией: остаться без даты значит потерять границу страницы.
     let mut items = "(UID BODY.PEEK[HEADER.FIELDS (DATE)])";
     for probe in uids.chunks(ARCHIVE_DATE_BATCH) {
-        let asked = probe
+        let mut asked = probe
             .iter()
             .copied()
             .collect::<std::collections::HashSet<u32>>();
@@ -2720,8 +2744,10 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
         // ответы по спрошенным UID - сервер шлёт в тот же поток и незапрошенные
         // FETCH с флагами, у которых заголовка нет по определению.
         if items.contains("HEADER.FIELDS")
-            && fetched.iter().any(|fetch| {
-                fetch.uid.is_some_and(|uid| asked.contains(&uid)) && fetch.header().is_none()
+            && probe.iter().any(|id| {
+                !fetched
+                    .iter()
+                    .any(|fetch| fetch.uid == Some(*id) && fetch.header().is_some())
             })
         {
             items = "(UID BODY.PEEK[HEADER])";
@@ -2731,7 +2757,7 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
             let uid = fetch.uid?;
             // Сервер шлёт в тот же поток обновления флагов по чужим письмам -
             // берём только то, что сами спрашивали.
-            if !asked.contains(&uid) {
+            if fetch.header().is_none() || !asked.remove(&uid) {
                 return None;
             }
             match header_date(fetch) {
@@ -2745,16 +2771,14 @@ async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug +
                 None => Some((chrono::DateTime::UNIX_EPOCH.fixed_offset(), uid)),
             }
         }));
+        require_missing_uids_vanished(session, asked).await?;
     }
     // Недавно скопированное старое письмо может иметь UID больше всех новых.
     matched.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
     matched.dedup();
     let start = matched.len().saturating_sub(limit);
-    Ok(matched
-        .into_iter()
-        .skip(start)
-        .map(|(_, uid)| uid)
-        .collect())
+    matched.drain(..start);
+    Ok(matched)
 }
 
 /// Догрузить ещё не известные письма, включая письма с датой курсора.
@@ -2792,22 +2816,55 @@ async fn fetch_older_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debu
     let date = (cursor.date_naive() + chrono::Days::new(2))
         .format("%d-%b-%Y")
         .to_string();
-    let found = match session.uid_search(format!("SENTBEFORE {date}")).await {
-        Ok(found) => found,
-        Err(_) => session
-            .uid_search(format!("BEFORE {date}"))
+    let limit = limit.max(1);
+    let mut take = Vec::new();
+    for window in [Some(30), Some(180), Some(730), None] {
+        let lower = window.and_then(|days| {
+            cursor
+                .date_naive()
+                .checked_sub_days(chrono::Days::new(days))
+        });
+        let lower_clause = lower.map_or_else(String::new, |day| {
+            format!(" SENTSINCE {}", day.format("%d-%b-%Y"))
+        });
+        let (found, bounded) = match session
+            .uid_search(format!("SENTBEFORE {date}{lower_clause}"))
             .await
-            .map_err(|error| Error::Backend {
-                backend: "imap-search".into(),
-                message: format!("{}: {error}", folder_label(folder_path)),
-            })?,
-    };
-    let mut uids = found
-        .into_iter()
-        .filter(|uid| known.is_none_or(|known| !known.uids.contains(uid)))
-        .collect::<Vec<u32>>();
-    uids.sort_unstable();
-    let take = older_than_cursor(&mut session, folder_path, &uids, cursor, limit.max(1)).await?;
+        {
+            Ok(found) => (found, lower.is_some()),
+            Err(_) if lower.is_some() => continue,
+            Err(_) => (
+                session
+                    .uid_search(format!("BEFORE {date}"))
+                    .await
+                    .map_err(|error| Error::Backend {
+                        backend: "imap-search".into(),
+                        message: format!("{}: {error}", folder_label(folder_path)),
+                    })?,
+                false,
+            ),
+        };
+        let mut uids = found
+            .into_iter()
+            .filter(|uid| known.is_none_or(|known| !known.uids.contains(uid)))
+            .collect::<Vec<_>>();
+        uids.sort_unstable();
+        let page = older_than_cursor(&mut session, folder_path, &uids, cursor, limit).await?;
+        // SEARCH использует календарную дату письма. Оставляем запас на
+        // часовые пояса, чтобы нижнее окно не исключило письмо с той же датой.
+        let covered = lower
+            .and_then(|day| day.checked_add_days(chrono::Days::new(2)))
+            .is_some_and(|earliest| {
+                page.len() == limit
+                    && page.first().is_some_and(|(date, _)| {
+                        date.with_timezone(&chrono::Utc).date_naive() >= earliest
+                    })
+            });
+        if !bounded || covered {
+            take.extend(page.into_iter().map(|(_, id)| id));
+            break;
+        }
+    }
     if take.is_empty() {
         let _ = session.logout().await;
         return Ok(Vec::new());
@@ -2859,13 +2916,8 @@ async fn fetch_older_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debu
             has_attachments: None,
         });
     }
+    require_missing_uids_vanished(&mut session, pending).await?;
     let _ = session.logout().await;
-    if !pending.is_empty() {
-        return Err(Error::Backend {
-            backend: "imap-fetch".into(),
-            message: "Сервер не вернул часть запрошенной страницы архива".into(),
-        });
-    }
     Ok(messages)
 }
 

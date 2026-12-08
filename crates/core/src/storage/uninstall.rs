@@ -17,10 +17,14 @@ use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 pub async fn remove_installation_data(path: &Path) -> Result<()> {
     let files = ArchiveFiles::prepare(path)?;
     let root = files.root.clone();
-    for credential in archive_credentials(&files.root).await? {
+    let credentials = archive_credentials(&files.root).await?;
+    let reserved = files.reserve_deletion()?;
+    files.erase_files()?;
+    drop(reserved);
+    files.remove_directories()?;
+    for credential in credentials {
         delete_credential(&credential)?;
     }
-    files.erase()?;
     remove_installation_keys()?;
     remove_empty_directory(root)
 }
@@ -128,14 +132,40 @@ impl ArchiveFiles {
         Ok(archive)
     }
 
-    fn erase(self) -> Result<()> {
-        for file in self.files {
+    #[cfg(windows)]
+    fn reserve_deletion(&self) -> Result<Vec<fs::File>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        self.files
+            .iter()
+            .map(|path| {
+                let file = fs::OpenOptions::new()
+                    .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .open(path)?;
+                if file.metadata()?.permissions().readonly() {
+                    return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
+                }
+                Ok(file)
+            })
+            .collect()
+    }
+
+    fn erase_files(&self) -> Result<()> {
+        for file in &self.files {
             if let Err(error) = fs::remove_file(file)
                 && error.kind() != ErrorKind::NotFound
             {
                 return Err(error.into());
             }
         }
+        Ok(())
+    }
+
+    fn remove_directories(self) -> Result<()> {
         for directory in self.directories {
             remove_empty_directory(directory)?;
         }
@@ -193,7 +223,9 @@ mod tests {
         fs::write(shard.join("keep.txt"), b"owner file").unwrap();
         fs::write(root.join("truemail.db"), b"sample").unwrap();
         fs::write(root.join("keep.txt"), b"owner file").unwrap();
-        ArchiveFiles::prepare(&root).unwrap().erase().unwrap();
+        let archive = ArchiveFiles::prepare(&root).unwrap();
+        archive.erase_files().unwrap();
+        archive.remove_directories().unwrap();
         assert!(!root.join("truemail.db").exists());
         assert!(!shard.join("c".repeat(46)).exists());
         assert!(root.join("keep.txt").is_file());

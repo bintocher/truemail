@@ -182,7 +182,8 @@ jobs:
           cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
           (cd apps/desktop/src-tauri && cargo tauri build --config tauri.unsigned.conf.json --bundles dmg)
           set -- target/release/bundle/dmg/*.dmg
-          test "$#" -eq 1 && test -f "$1"
+          test "$#" -eq 1
+          test -f "$1"
           scratch=$(mktemp -d)
           hdiutil attach "$1" -readonly -nobrowse -mountpoint "$scratch"
           trap 'hdiutil detach "$scratch"' EXIT

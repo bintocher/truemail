@@ -6540,6 +6540,7 @@ dependencies = [
  "minisign-verify",
  "quoted_printable",
  "rand",
+ "rcgen",
  "regex",
  "reqwest",
  "roxmltree",
@@ -6557,6 +6558,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "winhttp",
  "zeroize",
 ]

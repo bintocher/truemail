@@ -227,6 +227,8 @@ struct GmailSyncCursor {
     backfill_complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backfill_window: Option<GmailBackfillWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconcile_known_after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +254,7 @@ impl GmailSyncCursor {
             backfill_page_token: None,
             backfill_complete: false,
             backfill_window: None,
+            reconcile_known_after: None,
         }
     }
 
@@ -295,6 +298,7 @@ fn decode_sync_cursor(value: Option<&str>) -> Option<GmailSyncCursor> {
             backfill_page_token: None,
             backfill_complete: true,
             backfill_window: None,
+            reconcile_known_after: None,
         }),
     }
 }
@@ -1088,9 +1092,7 @@ pub async fn discover(
             }
             None => {
                 let history_id = profile_history_id(&client, access_token).await?;
-                tracing::warn!(
-                    "Gmail historyId устарел; backfill перезапущен небольшими страницами"
-                );
+                tracing::warn!("Позиция истории Gmail восстанавливается по снимку ящика");
                 (Vec::new(), GmailSyncCursor::bootstrap(history_id), true)
             }
         }
@@ -1101,10 +1103,13 @@ pub async fn discover(
         (
             Vec::new(),
             GmailSyncCursor::bootstrap(history_id),
-            cursors.values().any(|cursor| !cursor.known_uids.is_empty()),
+            cursors
+                .values()
+                .any(|cursor| !cursor.known_uids.is_empty() || !cursor.known_remote_ids.is_empty()),
         )
     };
     let mut snapshot = if must_reconcile {
+        cursor.reconcile_known_after = Some(String::new());
         let snapshot = mailbox_snapshot(&client, access_token).await?;
         let (changes, history_id) = history_delta(&client, access_token, &cursor.history_id)
             .await?
@@ -1121,7 +1126,22 @@ pub async fn discover(
     };
 
     let history_count = ids.len();
-    let history_ids = ids.iter().cloned().collect::<HashSet<_>>();
+    let mut history_ids = ids.iter().cloned().collect::<HashSet<_>>();
+    if let Some(after) = cursor.reconcile_known_after.as_deref() {
+        // Ранее догруженные письма могут быть старше окна архива. Проверяем
+        // их метки отдельными порциями, сохраняя позицию вместе с историей.
+        let known = cursors
+            .values()
+            .flat_map(|projection| projection.known_remote_ids.iter())
+            .filter(|id| id.as_str() > after)
+            .collect::<std::collections::BTreeSet<_>>();
+        let page_size = BACKFILL_PAGE_SIZE as usize;
+        let batch = known.iter().take(page_size).copied();
+        let last = batch.clone().last().cloned();
+        history_ids.extend(batch.clone().cloned());
+        ids.extend(batch.cloned());
+        cursor.reconcile_known_after = last.filter(|_| known.len() > page_size);
+    }
     let mut backfill_count = 0;
     if let Some(days) = retention_days {
         cursor.prepare_backfill(days, chrono::Utc::now());
@@ -1781,6 +1801,7 @@ mod tests {
                 days: 60,
                 since_ms: Some(1796673600000),
             }),
+            reconcile_known_after: Some("last-old-mail".into()),
         };
         let encoded = encode_sync_cursor(&cursor).expect("encode cursor");
         assert_eq!(decode_sync_cursor(Some(&encoded)), Some(cursor));
@@ -1796,6 +1817,7 @@ mod tests {
                 backfill_page_token: None,
                 backfill_complete: true,
                 backfill_window: None,
+                reconcile_known_after: None,
             })
         );
     }

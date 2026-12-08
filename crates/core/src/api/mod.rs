@@ -486,10 +486,11 @@ async fn execute_tool(
                 )
                 .await?;
             Ok(json!({
-                "queued": true,
+                "queued": !queued.operation_removed,
                 "operation_id": queued.operation_id,
                 "status": queued.status,
                 "duplicate": queued.duplicate,
+                "operation_removed": queued.operation_removed,
             }))
         }
         "label" => {
@@ -689,6 +690,7 @@ struct ApiState {
 struct RequestRates {
     last_cleanup: Instant,
     service: (Instant, u16),
+    auth_audit: (Instant, u16),
     clients: HashMap<String, (Instant, u16)>,
 }
 
@@ -732,20 +734,14 @@ async fn authorize_api_request(
     mut request: Request,
     next: middleware::Next,
 ) -> std::result::Result<Response, HttpError> {
-    let service = state
-        .rates
-        .lock()
-        .map_err(|_| HttpError::internal())?
-        .check_service(Instant::now());
-    if let Err(seconds) = service {
-        return Err(HttpError::rate_limited(seconds));
-    }
-    let client = client_from_headers(&state.core, request.headers()).await?;
-    let allowed = state
-        .rates
-        .lock()
-        .map_err(|_| HttpError::internal())?
-        .check(&client.token_fingerprint, Instant::now());
+    let client = client_from_headers(&state, request.headers()).await?;
+    let allowed = {
+        let mut rates = state.rates.lock().map_err(|_| HttpError::internal())?;
+        let now = Instant::now();
+        rates
+            .check(&client.token_fingerprint, now)
+            .and_then(|()| rates.check_service(now))
+    };
     if let Err(seconds) = allowed {
         let error = HttpError::rate_limited(seconds);
         return Err(
@@ -810,6 +806,7 @@ impl PreparedApiServer {
             rates: Arc::new(std::sync::Mutex::new(RequestRates {
                 last_cleanup: Instant::now(),
                 service: (Instant::now(), 0),
+                auth_audit: (Instant::now(), 0),
                 clients: HashMap::new(),
             })),
         };
@@ -1118,12 +1115,28 @@ fn schema_with_page(mut schema: Value) -> Value {
 }
 
 async fn client_from_headers(
-    core: &Core,
+    state: &ApiState,
     headers: &HeaderMap,
 ) -> std::result::Result<AuthenticatedClient, HttpError> {
-    match verify_client(core, headers).await {
+    match verify_client(&state.core, headers).await {
         Ok(client) => Ok(client),
-        Err(error) => Err(audit_rejection(core, None, "auth:denied", error).await),
+        Err(error) => {
+            let log = RequestRates::apply_window(
+                &mut state
+                    .rates
+                    .lock()
+                    .map_err(|_| HttpError::internal())?
+                    .auth_audit,
+                Instant::now(),
+                SERVICE_REQUESTS_PER_MINUTE,
+            )
+            .is_ok();
+            if log {
+                Err(audit_rejection(&state.core, None, "auth:denied", error).await)
+            } else {
+                Err(error)
+            }
+        }
     }
 }
 
