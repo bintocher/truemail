@@ -74,8 +74,14 @@ fn open_core() -> anyhow::Result<Option<Arc<Core>>> {
     if !truemail_core::crypto::keys_initialized()? {
         return Ok(None);
     }
+    let path = data_dir()?;
+    if !path.join("truemail.db").try_exists()?
+        && !path.join("truemail.db.plaintext.migrating").try_exists()?
+    {
+        anyhow::bail!("В настроенной папке хранилища нет базы truemail");
+    }
     Ok(Some(Arc::new(tauri::async_runtime::block_on(
-        Core::bootstrap(data_dir()),
+        Core::bootstrap(path),
     )?)))
 }
 
@@ -126,11 +132,8 @@ pub(crate) fn default_data_dir() -> std::path::PathBuf {
         .join("truemail")
 }
 
-fn data_dir() -> std::path::PathBuf {
-    truemail_core::crypto::load_data_dir()
-        .ok()
-        .flatten()
-        .unwrap_or_else(default_data_dir)
+fn data_dir() -> truemail_core::Result<std::path::PathBuf> {
+    Ok(truemail_core::crypto::load_data_dir()?.unwrap_or_else(default_data_dir))
 }
 
 fn dirs_data_dir() -> Option<std::path::PathBuf> {

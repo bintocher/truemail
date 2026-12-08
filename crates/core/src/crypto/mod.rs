@@ -441,10 +441,16 @@ pub fn keys_initialized() -> Result<bool> {
 }
 
 pub fn remove_installation_keys() -> Result<()> {
-    delete_key(KEYCHAIN_KEY)?;
-    delete_key(DATABASE_KEYCHAIN_KEY)?;
+    remove_installation_key_material()?;
     delete_credential(DATA_DIR_KEYCHAIN_KEY)?;
     Ok(())
+}
+
+/// Удалить ключи новой установки, сохранив ранее выбранный каталог базы.
+pub fn remove_installation_key_material() -> Result<()> {
+    let storage = delete_key(KEYCHAIN_KEY);
+    let database = delete_key(DATABASE_KEYCHAIN_KEY);
+    storage.and(database)
 }
 
 pub fn store_data_dir(path: &Path) -> Result<()> {

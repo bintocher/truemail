@@ -43,7 +43,10 @@ impl Core {
         let crypto = Arc::new(crypto::StorageCrypto::open(&data_dir)?);
         let db = storage::Db::open(&data_dir, crypto.clone()).await?;
         db.blobs.track_startup_writes();
-        db.migrate().await?;
+        if let Err(error) = db.migrate().await {
+            db.close().await;
+            return Err(error);
+        }
 
         let search: Arc<dyn search::SearchIndex> = Arc::new(search::Fts5Index::new(db.clone()));
 

@@ -1941,18 +1941,159 @@ pub async fn bootstrap_status(state: State<'_, AppState>) -> CmdResult<Bootstrap
     Ok(BootstrapStatus { ready, data_dir })
 }
 
+const INSTALLATION_DATABASE_FILES: &[&str] = &[
+    "truemail.db",
+    "truemail.db-wal",
+    "truemail.db-shm",
+    "truemail.db.sqlcipher.tmp",
+    "truemail.db.sqlcipher.tmp-wal",
+    "truemail.db.sqlcipher.tmp-shm",
+    "truemail.db.plaintext.migrating",
+    "truemail.db.plaintext.migrating-wal",
+    "truemail.db.plaintext.migrating-shm",
+];
+
+/// Блокировка остаётся у попытки до удаления её ресурсов или открытия ядра.
+struct StorageInstallation {
+    _storage: tokio::sync::OwnedRwLockWriteGuard<()>,
+    new_database: Option<PathBuf>,
+    new_keys: bool,
+}
+
+impl StorageInstallation {
+    async fn begin(state: &AppState) -> CmdResult<Self> {
+        let storage = state.storage_work.clone().write_owned().await;
+        if state.core.read().await.is_some() {
+            return Err(api_error("Хранилище этой установки уже открыто"));
+        }
+        Ok(Self {
+            _storage: storage,
+            new_database: None,
+            new_keys: false,
+        })
+    }
+
+    fn reserve_database(&mut self, path: &std::path::Path) -> CmdResult<()> {
+        let existing =
+            || api_error("В выбранной папке уже есть данные truemail. Выберите другую папку.");
+        for name in INSTALLATION_DATABASE_FILES.iter().copied().chain(["blobs"]) {
+            match path.join(name).symlink_metadata() {
+                Ok(_) => return Err(existing()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(truemail_core::Error::from(error).into()),
+            }
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path.join("truemail.db"))
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    existing()
+                } else {
+                    api_error(format!("Не удалось создать файл хранилища: {error}"))
+                }
+            })?;
+        self.new_database = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    async fn finish(
+        mut self,
+        state: &AppState,
+        path: &std::path::Path,
+        core: Core,
+    ) -> CmdResult<()> {
+        let mut current = state.core.write().await;
+        if let Err(error) = truemail_core::crypto::store_data_dir(path) {
+            drop(current);
+            core.db.close().await;
+            return Err(error.into());
+        }
+        let core = Arc::new(core);
+        *current = Some(core.clone());
+        self.new_database = None;
+        self.new_keys = false;
+        drop(current);
+        spawn_charset_repair(core);
+        Ok(())
+    }
+}
+
+impl Drop for StorageInstallation {
+    fn drop(&mut self) {
+        if self.new_keys
+            && let Err(error) = truemail_core::crypto::remove_installation_key_material()
+        {
+            tracing::warn!(
+                error_kind = error.code(),
+                "не удалось удалить ключи незавершённой установки"
+            );
+        }
+        if let Some(path) = self.new_database.take() {
+            for name in INSTALLATION_DATABASE_FILES {
+                if let Err(error) = std::fs::remove_file(path.join(name))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error, "не удалось удалить файл незавершённой установки");
+                }
+            }
+            let _ = std::fs::remove_dir(path.join("blobs"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_installation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rollback_removes_only_the_files_reserved_by_the_current_installation() {
+        let directory =
+            std::env::temp_dir().join(format!("truemail-installation-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let database = directory.join("truemail.db");
+        let previous_backup = directory.join("truemail.db.plaintext.migrating");
+        std::fs::write(&previous_backup, b"existing archive").unwrap();
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let mut installation = StorageInstallation {
+            _storage: lock.clone().write_owned().await,
+            new_database: None,
+            new_keys: false,
+        };
+
+        assert!(installation.reserve_database(&directory).is_err());
+        assert!(lock.try_write().is_err());
+        drop(installation);
+        assert!(!database.exists());
+        assert_eq!(
+            std::fs::read(&previous_backup).unwrap(),
+            b"existing archive"
+        );
+        std::fs::remove_file(previous_backup).unwrap();
+
+        let mut installation = StorageInstallation {
+            _storage: lock.clone().write_owned().await,
+            new_database: None,
+            new_keys: false,
+        };
+        installation.reserve_database(&directory).unwrap();
+        assert!(database.is_file());
+        drop(installation);
+        assert!(!database.exists());
+        std::fs::remove_dir(directory).unwrap();
+    }
+}
+
 #[tauri::command]
 pub async fn initialize_storage(
     state: State<'_, AppState>,
     data_dir: String,
     locale: String,
-    mut entropy: Vec<u8>,
+    entropy: Vec<u8>,
 ) -> CmdResult<()> {
-    if state.core.read().await.is_some() {
-        return Err(ApiError {
-            message: "Хранилище этой установки уже создано".into(),
-        });
-    }
+    let entropy = Zeroizing::new(entropy);
+    let mut installation = StorageInstallation::begin(&state).await?;
     let path = PathBuf::from(data_dir.trim());
     if !path.is_absolute() {
         return Err(ApiError {
@@ -1962,57 +2103,24 @@ pub async fn initialize_storage(
     std::fs::create_dir_all(&path).map_err(|error| ApiError {
         message: format!("Не удалось создать папку данных: {error}"),
     })?;
-    if path.join("truemail.db").exists() {
-        return Err(ApiError {
-            message: "В выбранной папке уже есть truemail.db, но ключи этой установки не найдены. Выберите другую папку.".into(),
-        });
-    }
-    let probe = path.join(format!(".truemail-write-test-{}", std::process::id()));
-    std::fs::write(&probe, b"truemail").map_err(|error| ApiError {
-        message: format!("Нет доступа на запись в выбранную папку: {error}"),
-    })?;
-    let _ = std::fs::remove_file(probe);
-
-    let initialization = async {
-        truemail_core::crypto::initialize_keys_from_entropy(&entropy)?;
-        truemail_core::crypto::store_data_dir(&path)?;
-        let initialized = Arc::new(Core::bootstrap(path.clone()).await?);
+    installation.reserve_database(&path)?;
+    truemail_core::crypto::initialize_keys_from_entropy(&entropy)?;
+    installation.new_keys = true;
+    drop(entropy);
+    let initialized = Core::bootstrap(path.clone()).await?;
+    let settings = async {
         initialized.db.set_setting("locale", &locale).await?;
         initialized
             .db
             .set_setting("data_dir", &path.to_string_lossy())
-            .await?;
-        Ok::<Arc<Core>, truemail_core::Error>(initialized)
+            .await
     }
     .await;
-    entropy.fill(0);
-
-    let initialized = match initialization {
-        Ok(initialized) => initialized,
-        Err(error) => {
-            let _ = truemail_core::crypto::remove_installation_keys();
-            for suffix in [
-                "",
-                "-wal",
-                "-shm",
-                ".encrypted.migrating",
-                ".plaintext.migrating",
-            ] {
-                let _ = std::fs::remove_file(path.join(format!("truemail.db{suffix}")));
-            }
-            let blobs = path.join("blobs");
-            if blobs
-                .read_dir()
-                .is_ok_and(|mut entries| entries.next().is_none())
-            {
-                let _ = std::fs::remove_dir(blobs);
-            }
-            return Err(error.into());
-        }
-    };
-    *state.core.write().await = Some(initialized.clone());
-    spawn_charset_repair(initialized);
-    Ok(())
+    if let Err(error) = settings {
+        initialized.db.close().await;
+        return Err(error.into());
+    }
+    installation.finish(&state, &path, initialized).await
 }
 
 #[tauri::command]
@@ -2049,64 +2157,43 @@ pub async fn restore_key_backup(
     state: State<'_, AppState>,
     data_dir: String,
     backup_path: String,
-    mut password: String,
+    password: String,
 ) -> CmdResult<()> {
-    if state.core.read().await.is_some() {
-        password.zeroize();
-        return Err(ApiError {
-            message: "Хранилище уже открыто; существующие ключи не перезаписываются".into(),
-        });
-    }
+    let password = Zeroizing::new(password);
+    let mut installation = StorageInstallation::begin(&state).await?;
     let data_dir = PathBuf::from(data_dir.trim());
     let backup_path = PathBuf::from(backup_path.trim());
     if !data_dir.is_absolute() || !backup_path.is_absolute() {
-        password.zeroize();
         return Err(ApiError {
             message: "Выберите полные пути к архиву и резервной копии".into(),
         });
     }
     if !data_dir.join("truemail.db").is_file() {
-        password.zeroize();
         return Err(ApiError {
             message: "В выбранной папке нет truemail.db".into(),
         });
     }
-    let serialized = std::fs::read_to_string(&backup_path).map_err(|error| {
-        password.zeroize();
-        ApiError {
-            message: format!("Не удалось прочитать резервную копию: {error}"),
-        }
-    })?;
-    tokio::task::spawn_blocking(move || {
-        let result = truemail_core::crypto::restore_key_backup(&serialized, &password);
-        password.zeroize();
-        result
+    let installation = tokio::task::spawn_blocking(move || {
+        let serialized = std::fs::read_to_string(&backup_path)
+            .map_err(|error| api_error(format!("Не удалось прочитать резервную копию: {error}")))?;
+        truemail_core::crypto::restore_key_backup(&serialized, &password)?;
+        installation.new_keys = true;
+        Ok::<_, ApiError>(installation)
     })
     .await
     .map_err(|error| ApiError {
         message: format!("Восстановление ключей прервано: {error}"),
     })??;
 
-    let opened = async {
-        truemail_core::crypto::store_data_dir(&data_dir)?;
-        Core::bootstrap(data_dir.clone()).await
-    }
-    .await;
-    let opened = match opened {
-        Ok(core) => Arc::new(core),
-        Err(error) => {
-            let _ = truemail_core::crypto::remove_installation_keys();
-            return Err(ApiError {
-                message: format!(
-                    "Ключи расшифрованы, но архив не открылся; восстановление отменено: {error}"
-                ),
-            });
-        }
-    };
+    let opened = Core::bootstrap(data_dir.clone())
+        .await
+        .map_err(|error| ApiError {
+            message: format!(
+                "Ключи расшифрованы, но архив не открылся; восстановление отменено: {error}"
+            ),
+        })?;
     crate::window_behavior::load_settings(&state, &opened.db).await;
-    *state.core.write().await = Some(opened.clone());
-    spawn_charset_repair(opened);
-    Ok(())
+    installation.finish(&state, &data_dir, opened).await
 }
 
 #[tauri::command]
