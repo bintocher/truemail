@@ -841,22 +841,23 @@ test('returning to an account while its signature is being read inserts one sign
 
 test('a restored reply replaces only its own unedited signature when the sender changes', async () => {
   const quoted = {...fullOf(11), body_html: '<div class="composer-signature">Подпись в цитате</div>'};
-  const ui = await openMail({
-    listSignatures: id => [{kind: 'reply', enabled: true, body_html: id === 1 ? '<p>Первая подпись</p>' : '<p>Вторая подпись</p>'}],
-  });
+  const listSignatures = id => [{kind: 'reply', enabled: true, body_html: id === 1 ? '<p>Первая подпись</p>' : '<p>Вторая подпись</p>'}];
+  const ui = await openMail({listSignatures});
   ui.evaluate("renderAccountSettings(coreAccounts,coreAccounts.map(()=>[]),[]);document.querySelector('.from-sel').value='1'");
   ui.evaluate(`activeMessage=messages.find(message=>message.id===11);activeFullMessage=${JSON.stringify(quoted)}`);
   await ui.evaluate("openComposerForMessage('reply')");
   await ui.evaluate('window.flushComposerDraft()');
   const saved = JSON.parse(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1).args[1]);
   assert.equal(saved.signature_unedited, true);
+  assert.equal(saved.signature_kind, 'reply');
   assert.match(saved.body_html, /Первая подпись/);
   assert.match(saved.body_html, /Подпись в цитате/);
-  ui.evaluate(`resetComposer();window.pendingComposerDraft=${JSON.stringify(saved)};renderAccountSettings(coreAccounts,coreAccounts.map(()=>[]),[]);document.querySelector('.from-sel').value='2'`);
-  await ui.evaluate("applyComposerSignature('reply')");
-  assert.match(ui.byId('compEdit').innerHTML, /Вторая подпись/);
-  assert.match(ui.byId('compEdit').innerHTML, /Подпись в цитате/);
-  assert.doesNotMatch(ui.byId('compEdit').innerHTML, /Первая подпись/);
+  const restored = await openMail({listSignatures});
+  restored.evaluate(`window.pendingComposerDraft=${JSON.stringify(saved)};renderAccountSettings(coreAccounts,coreAccounts.map(()=>[]),[]);showView('composeView');const sender=document.querySelector('.from-sel');sender.value='2';sender.onchange()`);
+  await settle();
+  assert.match(restored.byId('compEdit').innerHTML, /Вторая подпись/);
+  assert.match(restored.byId('compEdit').innerHTML, /Подпись в цитате/);
+  assert.doesNotMatch(restored.byId('compEdit').innerHTML, /Первая подпись/);
 });
 
 test('S-022: a size the core already knows is checked before the file is read', async () => {
