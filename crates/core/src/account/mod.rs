@@ -2258,6 +2258,12 @@ impl AccountManager {
                 .filter(|(days, _)| *days == account.retention_days)
                 .map_or(first, |(_, received_at)| *received_at);
             chrono::DateTime::from_timestamp_millis(bound).map(|time| time.to_rfc3339())
+        } else if account.backend_kind == BackendKind::Jmap {
+            self.db
+                .folder_oldest_received_ms(folder.id)
+                .await?
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|time| time.to_rfc3339())
         } else {
             None
         };

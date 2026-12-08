@@ -160,6 +160,7 @@ pub struct AppState {
     pub generation: Arc<std::sync::atomic::AtomicU64>,
     pub maintenance_generation: std::sync::atomic::AtomicU64,
     pub maintenance_jobs: AccountJobs,
+    pub realtime_start_jobs: AccountJobs,
     pub storage_work: Arc<tokio::sync::RwLock<()>>,
     pub outbox_work: Arc<tokio::sync::RwLock<()>>,
     pub api_server: Arc<tokio::sync::Mutex<Option<truemail_core::api::RunningApiServer>>>,
@@ -2218,6 +2219,26 @@ impl StorageInstallation {
 
 impl Drop for StorageInstallation {
     fn drop(&mut self) {
+        let mut files_removed = true;
+        if let Some(path) = self.new_database.take() {
+            for name in INSTALLATION_DATABASE_FILES {
+                if let Err(error) = std::fs::remove_file(path.join(name))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    files_removed = false;
+                    tracing::warn!(%error, "не удалось удалить файл незавершённой установки");
+                }
+            }
+            if let Err(error) = std::fs::remove_dir(path.join("blobs"))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                files_removed = false;
+                tracing::warn!(%error, "не удалось очистить каталог незавершённой установки");
+            }
+        }
+        if self.new_keys && !files_removed {
+            return;
+        }
         if self.new_keys
             && let Err(error) = truemail_core::crypto::remove_installation_key_material()
         {
@@ -2237,16 +2258,6 @@ impl Drop for StorageInstallation {
                     "не удалось восстановить путь незавершённой установки"
                 );
             }
-        }
-        if let Some(path) = self.new_database.take() {
-            for name in INSTALLATION_DATABASE_FILES {
-                if let Err(error) = std::fs::remove_file(path.join(name))
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(%error, "не удалось удалить файл незавершённой установки");
-                }
-            }
-            let _ = std::fs::remove_dir(path.join("blobs"));
         }
     }
 }
@@ -3354,7 +3365,7 @@ pub async fn save_attachment(
     message_id: i64,
     attachment_id: i64,
     dest_path: String,
-) -> CmdResult<()> {
+) -> CmdResult<String> {
     let dest_path = PathBuf::from(dest_path);
     if !dest_path.is_absolute() || dest_path.file_name().is_none() {
         return Err(api_error("Выберите полный путь для сохранения вложения"));
@@ -3364,8 +3375,12 @@ pub async fn save_attachment(
         .db
         .attachment_bytes(message_id, attachment_id)
         .await?;
-    save_new_attachment(dest_path, bytes).await?;
-    Ok(())
+    let path = save_new_attachment(dest_path, bytes).await?;
+    Ok(path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned())
 }
 
 async fn save_new_attachment(path: PathBuf, bytes: Vec<u8>) -> CmdResult<PathBuf> {
@@ -5441,14 +5456,27 @@ pub(crate) fn schedule_start_realtime(app: &AppHandle) {
         if state.core.read().await.is_none() {
             return;
         }
-        if let Err(error) = start_realtime(app.clone(), state).await {
-            tracing::warn!(error = %error.safe_message(), "не удалось запустить фоновые задачи почты");
+        let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(_job) = AccountJob::start(&state.realtime_start_jobs, (generation, 0)).await
+        else {
+            return;
+        };
+        let mut delay = std::time::Duration::from_secs(2);
+        while state.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            match start_realtime(app.clone(), app.state()).await {
+                Ok(()) => return,
+                Err(error) if delay.as_secs() == 2 => {
+                    tracing::warn!(error = %error.safe_message(), "фоновый запуск почты будет повторён");
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(30));
         }
     });
 }
 
 /// Запускает проверку почты и обработчики очереди по одному разу на ящик.
-#[tauri::command]
 pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
@@ -5987,8 +6015,11 @@ pub async fn send_message<R: tauri::Runtime>(
             )
             .await?
     };
+    require_current_composer_operation(&queued)?;
     // S-024: передача начинается не позднее чем через секунду после срока
     // отмены, а работник в этот момент может спать до десяти секунд.
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    ensure_account_send_worker(&app, &state, &core, &account, generation).await;
     state.send_wakeup.notify_waiters();
     emit_account_data(&app, account.id, "mail");
     Ok(queued)
@@ -6001,6 +6032,15 @@ pub async fn draft_already_submitted(state: State<'_, AppState>, draft_id: i64) 
         .db
         .draft_already_submitted(draft_id)
         .await?)
+}
+
+fn require_current_composer_operation(queued: &truemail_core::model::SendQueued) -> CmdResult<()> {
+    if queued.operation_removed {
+        return Err(api_error(
+            "Предыдущая отправка удалена из Исходящих. Проверьте её итог. Письмо осталось в редакторе.",
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -6441,7 +6481,8 @@ async fn outgoing_message(
 }
 
 #[tauri::command]
-pub async fn schedule_message(
+pub async fn schedule_message<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     request: SendMessageRequest,
     send_at: String,
@@ -6503,6 +6544,9 @@ pub async fn schedule_message(
             .queue_scheduled_composer_send(account.id, outgoing, &scheduled, request_key)
             .await?
     };
+    require_current_composer_operation(&queued)?;
+    let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    ensure_account_send_worker(&app, &state, &core, &account, generation).await;
     state.send_wakeup.notify_waiters();
     Ok(queued)
 }

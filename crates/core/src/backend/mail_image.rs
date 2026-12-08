@@ -45,11 +45,11 @@ impl MailImageSource {
         parse_source_url(value).is_some_and(|url| self.urls.contains(&url))
     }
 
-    /// При постоянном разрешении DKIM должен подтвердить адрес целиком и
-    /// подписать From и всё тело. Заголовки Authentication-Results этого не доказывают.
+    /// При постоянном разрешении домен From должен подписать сам заголовок From
+    /// и всё тело. Заголовки Authentication-Results этого не доказывают.
     pub async fn sender_verified(&self) -> bool {
         use mail_auth::{AuthenticatedMessage, DkimResult, MessageAuthenticator};
-        let Some(message) = AuthenticatedMessage::parse(&self.raw) else {
+        let Some(mut message) = AuthenticatedMessage::parse(&self.raw) else {
             return false;
         };
         let Some((_, domain)) = self.sender.rsplit_once('@') else {
@@ -59,8 +59,23 @@ impl MailImageSource {
             || !message
                 .first_from_address()
                 .eq_ignore_ascii_case(&self.sender)
-            || !can_verify_dkim(message.headers(), domain)
+            || message
+                .headers()
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(b"from"))
+                .count()
+                != 1
         {
+            return false;
+        }
+        message.retain_dkim_signatures(|signature| {
+            if signature_covers_sender(signature, &self.sender, domain) {
+                Ok(())
+            } else {
+                Err(mail_auth::dkim::DkimError::AuidMismatch)
+            }
+        });
+        if message.dkim_signatures().is_empty() {
             return false;
         }
         let Ok(authenticator) = MessageAuthenticator::new_system_conf() else {
@@ -74,34 +89,29 @@ impl MailImageSource {
         results.iter().any(|output| {
             output.result() == &DkimResult::Pass
                 && output.signature().is_some_and(|signature| {
-                    signature.l == 0
-                        && signature.d.eq_ignore_ascii_case(domain)
-                        && signature.i.eq_ignore_ascii_case(&self.sender)
-                        && signature
-                            .h
-                            .iter()
-                            .any(|name| name.eq_ignore_ascii_case("from"))
+                    signature_covers_sender(signature, &self.sender, domain)
                 })
         })
     }
 }
 
-fn can_verify_dkim(headers: &[(&[u8], &[u8])], domain: &str) -> bool {
-    let mut from = 0;
-    let mut signed = false;
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case(b"from") {
-            from += 1;
-        } else if name.eq_ignore_ascii_case(b"dkim-signature") {
-            if !mail_auth::dkim::Signature::parse(value).is_ok_and(|signature| {
-                signature.d.eq_ignore_ascii_case(domain) && signature.atps.is_none()
-            }) {
-                return false;
-            }
-            signed = true;
-        }
-    }
-    from == 1 && signed
+fn signature_covers_sender(
+    signature: &mail_auth::dkim::Signature,
+    sender: &str,
+    domain: &str,
+) -> bool {
+    let domain_identity = signature
+        .i
+        .strip_prefix('@')
+        .is_some_and(|identity| identity.eq_ignore_ascii_case(domain));
+    signature.l == 0
+        && signature.atps.is_none()
+        && signature.d.eq_ignore_ascii_case(domain)
+        && (signature.i.is_empty() || domain_identity || signature.i.eq_ignore_ascii_case(sender))
+        && signature
+            .h
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("from"))
 }
 
 fn parse_source_url(value: &str) -> Option<Url> {
@@ -119,7 +129,7 @@ fn parse_source_url(value: &str) -> Option<Url> {
     .then_some(url)
 }
 
-fn public_address(address: IpAddr) -> bool {
+pub(super) fn public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
@@ -183,6 +193,25 @@ async fn image_scope_uses_the_mime_and_does_not_trust_a_sender_header() {
     assert!(!message.contains_url("https://images.example.test/text-only"));
     assert!(!message.contains_url("https://images.example.test/other-message"));
     assert!(!message.sender_verified().await);
+}
+
+#[cfg(test)]
+#[test]
+fn image_sender_signature_may_use_a_domain_identity() {
+    use mail_auth::dkim::Signature;
+    for (tag, expected) in [
+        ("", true),
+        ("i=@example.test; ", true),
+        ("i=third@example.test; ", false),
+    ] {
+        let value =
+            format!("v=1; a=rsa-sha256; d=example.test; s=test; h=From; {tag}bh=YWJj; b=YWJj");
+        let signature = Signature::parse(value.as_bytes()).unwrap();
+        assert_eq!(
+            signature_covers_sender(&signature, "owner@example.test", "example.test"),
+            expected
+        );
+    }
 }
 
 pub async fn fetch_remote_mail_image(value: &str) -> Result<(String, Vec<u8>)> {

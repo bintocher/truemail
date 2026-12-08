@@ -1679,7 +1679,7 @@ async fn deleting_a_claimed_message_is_refused_and_keeps_its_blobs() {
             account,
             letter("me@example.test"),
             SEND_ORIGIN_ORDINARY,
-            None,
+            Some("delete-claimed".into()),
             0,
         )
         .await
@@ -1712,6 +1712,32 @@ async fn deleting_a_claimed_message_is_refused_and_keeps_its_blobs() {
     db.delete_send_operation(account, queued.operation_id)
         .await
         .expect("удалить письмо");
+    let replacement = db
+        .queue_outgoing_send(
+            account,
+            letter("me@example.test"),
+            SEND_ORIGIN_ORDINARY,
+            Some("replacement".into()),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replacement.operation_id, queued.operation_id);
+    let replay = db
+        .queue_outgoing_send(
+            account,
+            letter("me@example.test"),
+            SEND_ORIGIN_ORDINARY,
+            Some("delete-claimed".into()),
+            0,
+        )
+        .await
+        .expect("прочитать прежний итог по тому же ключу");
+    assert_eq!(replay.operation_id, queued.operation_id);
+    assert!(replay.operation_removed);
+    db.delete_send_operation(account, replacement.operation_id)
+        .await
+        .unwrap();
     assert!(
         db.blobs.references().expect("перечень объектов").is_empty(),
         "объекты удалённого письма стёрты"

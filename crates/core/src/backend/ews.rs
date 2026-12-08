@@ -606,6 +606,7 @@ fn edit_conflict(error: Error) -> Error {
         "ErrorIrresolvableConflict",
         "ErrorInvalidChangeKey",
         "ErrorStaleObject",
+        "ErrorItemNotFound",
     ]
     .iter()
     .any(|code| message.contains(code))
@@ -1612,10 +1613,8 @@ impl EwsBackend {
         cursors: &AuxiliarySyncCursors,
     ) -> Result<DavSyncResult> {
         let calendar_url = "ews-calendar:calendar";
-        let calendar_state = cursors
-            .calendars
-            .get(calendar_url)
-            .and_then(|cursor| cursor.sync_token.as_deref());
+        let calendar_cursor = cursors.calendars.get(calendar_url);
+        let calendar_state = calendar_cursor.and_then(|cursor| cursor.sync_token.as_deref());
         let calendar_folder = r#"<t:DistinguishedFolderId Id="calendar"/>"#;
         let (calendars, calendar_available) = match self
             .sync_folder_items(password, calendar_folder, calendar_state)
@@ -1623,7 +1622,7 @@ impl EwsBackend {
         {
             Ok(sync) => {
                 match async {
-                    let (fetched, sync_scope) = if sync.initial {
+                    let (mut fetched, sync_scope) = if sync.initial {
                         self.calendar_events(password).await?
                     } else {
                         (
@@ -1632,6 +1631,29 @@ impl EwsBackend {
                             SyncScope::Delta,
                         )
                     };
+                    if let Some(cursor) = calendar_cursor {
+                        let missing = cursor
+                            .resource_etags
+                            .iter()
+                            .filter(|(_, version)| version.is_empty())
+                            .filter_map(|(url, _)| url.strip_prefix("ews-event:"))
+                            .filter(|id| {
+                                !sync.deleted_ids.iter().any(|deleted| deleted == id)
+                                    && !fetched.events.iter().any(|event| event.uid == *id)
+                            })
+                            .take(100)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>();
+                        if !missing.is_empty() {
+                            match self.calendar_events_by_ids(password, &missing).await {
+                                Ok(extra) => fetched.events.extend(extra.events),
+                                Err(error) => tracing::debug!(
+                                    code = error.code(),
+                                    "версии старых событий будут прочитаны позже"
+                                ),
+                            }
+                        }
+                    }
                     Ok::<_, Error>(vec![DavCalendar {
                         url: calendar_url.into(),
                         name: "Exchange".into(),
@@ -1848,7 +1870,19 @@ impl EwsBackend {
                 r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds>{item_ids}</m:ItemIds></m:GetItem>"#
             );
             let response = self.soap(password, "GetItem", &body).await?;
-            contacts.extend(parse_contacts(&response)?);
+            let parsed = parse_contacts(&response)?;
+            let mut missing: HashSet<_> = chunk.iter().map(String::as_str).collect();
+            if !parsed
+                .iter()
+                .all(|contact| missing.remove(contact.uid.as_str()))
+                || !missing.is_empty()
+            {
+                return Err(backend_error(
+                    "contacts",
+                    "Exchange не вернул часть запрошенных контактов",
+                ));
+            }
+            contacts.extend(parsed);
         }
         Ok(contacts)
     }

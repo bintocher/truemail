@@ -2304,10 +2304,10 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         let event_etag_rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT c.url, e.remote_url, e.etag
+            "SELECT c.url, e.remote_url, coalesce(e.etag,'')
              FROM events e JOIN calendars c ON c.id=e.calendar_id
              WHERE c.account_id=? AND c.url IS NOT NULL
-               AND e.remote_url IS NOT NULL AND e.etag IS NOT NULL",
+               AND e.remote_url IS NOT NULL AND (e.etag IS NOT NULL OR e.remote_url LIKE 'ews-event:%')",
         )
         .bind(account_id)
         .fetch_all(&self.pool)
@@ -3609,6 +3609,15 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(value.flatten().filter(|date| !date.is_empty()))
+    }
+
+    pub(crate) async fn folder_oldest_received_ms(&self, folder_id: i64) -> Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT MIN(received_at_ms) FROM messages WHERE folder_id=?")
+                .bind(folder_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
     pub(crate) async fn cached_remote_projection_body(
@@ -6117,13 +6126,9 @@ impl Db {
         // undo-send.md S-010: большие объекты письма освобождаются только после
         // успеха операции. До него они нужны и самой отправке, и возврату
         // отменённого письма в композер.
-        let released = if matches!(operation.op_kind.as_str(), "send" | "append_sent") {
-            serde_json::from_str::<crate::model::SendPayload>(&operation.payload)
-                .map(|payload| payload.blob_refs())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        if matches!(operation.op_kind.as_str(), "send" | "append_sent") {
+            return self.complete_send_operation(operation.id).await;
+        }
         let mut replaced = Vec::new();
         let mut tx = self.begin_write().await?;
         if matches!(operation.op_kind.as_str(), "move" | "delete")
@@ -6182,9 +6187,6 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        for reference in released {
-            let _ = self.blobs.remove(&reference);
-        }
         self.release_mail_blobs(replaced).await;
         Ok(())
     }

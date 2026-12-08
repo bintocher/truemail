@@ -685,7 +685,8 @@ document.getElementById('ruleRunOpen').onclick=()=>{renderRuleRunFolders();ruleR
 document.getElementById('ruleRunClose').onclick=()=>ruleRunPanel.classList.add('hidden');
 function showRuleRunReport(report){
   lastRuleRun=report;
-  ruleRunReport.textContent=`${L('Прогон завершён','The run has finished')}: ${mailRulesModel.runReportText(report,ruleLang())}`;
+  const heading=report?.state==='running'?L('Обработка продолжается','The run is in progress'):L('Обработка завершена','The run has finished');
+  ruleRunReport.textContent=`${heading}. ${mailRulesModel.runReportText(report,ruleLang())}`;
   // Остаток писем означает, что прогон упёрся в предел запуска и продолжается
   // с сохранённого курсора задания (S-069, S-070).
   ruleRunContinue.classList.toggle('hidden',!report||report.remaining<=0);
@@ -941,8 +942,9 @@ async function submitAuxiliary(form,status,save,success){
     window.reloadAuxiliaryData?.().catch(console.error);
   }catch(error){
     if(auxEditorKey===key){status.textContent=error?.kind==='auxiliary_edit_conflict'
-      ? L('Запись изменилась. Обновите список и откройте её заново.','The record changed. Refresh the list and reopen it.')
+      ? L('Запись изменилась. После обновления списка откройте её заново.','The record changed. Reopen it after the list refreshes.')
       : String(error?.message||error);status.dataset.kind='error';}
+    if(error?.kind==='auxiliary_edit_conflict')window.tm?.syncAuxiliaryAccounts?.().catch(console.error);
   }finally{
     auxSaving=false;
     controls.forEach(control=>{control.disabled=false;});

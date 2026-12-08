@@ -16,11 +16,13 @@ use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 #[cfg(windows)]
 pub async fn remove_installation_data(path: &Path) -> Result<()> {
     let files = ArchiveFiles::prepare(path)?;
+    let root = files.root.clone();
     for credential in archive_credentials(&files.root).await? {
         delete_credential(&credential)?;
     }
     files.erase()?;
-    remove_installation_keys()
+    remove_installation_keys()?;
+    remove_empty_directory(root)
 }
 
 #[cfg(windows)]
@@ -123,7 +125,6 @@ impl ArchiveFiles {
                 archive.files.push(file);
             }
         }
-        archive.directories.push(archive.root.clone());
         Ok(archive)
     }
 
@@ -136,16 +137,24 @@ impl ArchiveFiles {
             }
         }
         for directory in self.directories {
-            if let Err(error) = fs::remove_dir(directory)
-                && !matches!(
-                    error.kind(),
-                    ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
-                )
-            {
-                return Err(error.into());
-            }
+            remove_empty_directory(directory)?;
         }
         Ok(())
+    }
+}
+
+fn remove_empty_directory(directory: PathBuf) -> Result<()> {
+    match fs::remove_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

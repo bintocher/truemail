@@ -191,6 +191,7 @@ fn initial_app_state(log_dir: std::path::PathBuf, pending_attachments: Vec<Strin
         reminder_jobs: Default::default(),
         maintenance_generation: std::sync::atomic::AtomicU64::new(u64::MAX),
         maintenance_jobs: Default::default(),
+        realtime_start_jobs: Default::default(),
         generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         storage_work: Arc::new(tokio::sync::RwLock::new(())),
         outbox_work: Arc::new(tokio::sync::RwLock::new(())),
@@ -275,15 +276,17 @@ fn main() {
 
 #[cfg(windows)]
 async fn remove_data_for_uninstall() -> truemail_core::Result<()> {
+    let default = default_data_dir();
     if let Some(path) = truemail_core::crypto::load_data_dir()? {
-        return truemail_core::storage::remove_installation_data(&path).await;
-    }
-    let path = default_data_dir();
-    if path.try_exists()? {
-        truemail_core::storage::remove_installation_data(&path).await
+        truemail_core::storage::remove_installation_data(&path).await?;
+    } else if default.try_exists()? {
+        truemail_core::storage::remove_installation_data(&default).await?;
     } else {
-        truemail_core::crypto::remove_installation_keys()
+        truemail_core::crypto::remove_installation_keys()?;
     }
+    diagnostics::remove_installation_logs(&default.join("logs"))?;
+    commands::cleanup_update_files();
+    Ok(())
 }
 
 /// Единственный способ сообщить об ошибке запуска: у релизной сборки нет
@@ -735,7 +738,6 @@ fn run() -> anyhow::Result<()> {
             commands::sync_accounts,
             commands::refresh_mail_account,
             commands::sync_auxiliary_accounts,
-            commands::start_realtime,
             commands::send_message,
             commands::draft_already_submitted,
             commands::quit_draft_saved,

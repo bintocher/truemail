@@ -140,6 +140,9 @@ pub struct SendQueued {
     /// Повторное нажатие с тем же ключом запроса второй отправки не создаёт
     /// (S-053).
     pub duplicate: bool,
+    /// Предыдущая операция удалена из очереди без подтверждённой доставки.
+    #[serde(skip)]
+    pub operation_removed: bool,
     #[serde(default)]
     pub draft_recorded: bool,
     #[serde(default)]

@@ -260,11 +260,14 @@ impl JmapBackend {
         account_id: &str,
         mailbox_id: &str,
         cursor: Option<&JmapCursor>,
-        after: Option<&str>,
+        (after, before): (Option<&str>, Option<&str>),
     ) -> Result<QueryResult> {
         let mut filter = json!({"inMailbox": mailbox_id});
         if let Some(after) = after {
             filter["after"] = json!(after);
+        }
+        if let Some(before) = before {
+            filter["before"] = json!(before);
         }
         if let Some(cursor) = cursor {
             let response = self
@@ -703,7 +706,7 @@ impl JmapBackend {
                     parsed_cursors
                         .get(mailbox.id.as_str())
                         .filter(|_| had_email_changes && requested.is_none()),
-                    None,
+                    (None, None),
                 )
                 .await?;
             let previous = parsed_cursors.get(mailbox.id.as_str());
@@ -721,7 +724,7 @@ impl JmapBackend {
                             &account_id,
                             &mailbox.id,
                             None,
-                            after.as_deref(),
+                            (after.as_deref(), None),
                         )
                         .await?
                         .ids,
@@ -1420,10 +1423,21 @@ impl MailBackend for JmapBackend {
         let session = self.session(credential).await?;
         let account_id = self.mail_account(&session)?;
         if let Some(known) = known.remote_ids {
-            // Курсор интерфейса основан на Date письма, а JMAP сортирует
-            // по receivedAt. Дата также не различает письма одной секунды.
+            // JMAP сравнивает before по receivedAt строго. Включаем пограничную
+            // секунду, а уже известные письма отсекаем по идентификатору.
+            let before = crate::storage::repo::parse_utc_time(before)
+                .and_then(|time| time.checked_add_signed(chrono::TimeDelta::seconds(1)))
+                .ok_or_else(|| Error::AccountConfig("JMAP: неверная дата догрузки".into()))?
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let page = self
-                .query_mailbox(&session, credential, account_id, folder_path, None, None)
+                .query_mailbox(
+                    &session,
+                    credential,
+                    account_id,
+                    folder_path,
+                    None,
+                    (None, Some(&before)),
+                )
                 .await?;
             let ids = page
                 .ids
@@ -1910,6 +1924,8 @@ mod tests {
                 if tag == "older" {
                     assert_eq!(call[1]["filter"]["before"], "2026-11-25T12:00:00Z");
                     assert_eq!(call[1]["limit"], 10);
+                } else if mailbox == "inbox-id" && !call[1]["filter"]["before"].is_null() {
+                    assert_eq!(call[1]["filter"]["before"], "2026-11-25T12:00:01Z");
                 }
                 args
             }
@@ -2069,14 +2085,21 @@ mod tests {
         };
         let session = backend.session("password").await.unwrap();
         let large = backend
-            .query_mailbox(&session, "password", "a1", "large", None, None)
+            .query_mailbox(&session, "password", "a1", "large", None, (None, None))
             .await
             .unwrap();
         assert!(large.full);
         assert_eq!(large.ids.len(), 501);
         assert_eq!(large.ids.last().unwrap(), "email-500");
         let no_total = backend
-            .query_mailbox(&session, "password", "a1", "without-total", None, None)
+            .query_mailbox(
+                &session,
+                "password",
+                "a1",
+                "without-total",
+                None,
+                (None, None),
+            )
             .await
             .unwrap();
         assert!(!no_total.full);

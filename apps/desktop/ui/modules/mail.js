@@ -66,7 +66,12 @@ function openAttachment(full,att,messageId){
   else saveOneAttachment(messageId,att);
 }
 async function saveOneAttachment(messageId,att){
-  try{const path=await window.tm.saveFileDialog(att.filename);if(!path)return;await window.tm.saveAttachment(messageId,att.id,path);showToast(L('Вложение сохранено','Attachment saved'));}
+  try{
+    const path=await window.tm.saveFileDialog(att.filename);if(!path)return;
+    const saved=await window.tm.saveAttachment(messageId,att.id,path);
+    const requested=path.split(/[\\/]/).at(-1);
+    showToast(saved&&saved!==requested?L(`Вложение сохранено как ${saved}`,`Attachment saved as ${saved}`):L('Вложение сохранено','Attachment saved'));
+  }
   catch(error){showToast(error);}
 }
 async function saveAllAttachments(messageId){

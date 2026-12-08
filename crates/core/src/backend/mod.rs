@@ -239,35 +239,9 @@ fn reject_if_disallowed(ip: std::net::IpAddr) -> Result<()> {
     Ok(())
 }
 
-/// Loopback, link-local, приватные диапазоны и unspecified-адрес запрещены
-/// и для IPv4, и для IPv6 - в эти сети как раз и попадает локальный API
-/// приложения и внутренняя сеть пользователя.
+/// Локальные и специальные адреса исключаются общим для почтовых HTTP-запросов правилом.
 fn is_disallowed_unsubscribe_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            // IPv4-mapped (::ffff:a.b.c.d) - проверяем как обычный IPv4.
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_unsubscribe_ip(IpAddr::V4(mapped));
-            }
-            // fc00::/7 - Unique Local Address, IPv6-аналог приватных сетей;
-            // is_unique_local() в std пока нестабилен, поэтому маска вручную.
-            let unique_local = (v6.segments()[0] & 0xfe00) == 0xfc00;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unicast_link_local()
-                || v6.is_multicast()
-                || unique_local
-        }
-    }
+    !mail_image::public_address(ip)
 }
 
 use crate::Result;

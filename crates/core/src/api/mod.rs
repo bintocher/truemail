@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const MAX_API_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const REQUESTS_PER_MINUTE: u16 = 120;
+const SERVICE_REQUESTS_PER_MINUTE: u16 = 1200;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const AUDIT_RETENTION: &str = "-30 days";
 
@@ -687,6 +688,7 @@ struct ApiState {
 
 struct RequestRates {
     last_cleanup: Instant,
+    service: (Instant, u16),
     clients: HashMap<String, (Instant, u16)>,
 }
 
@@ -697,14 +699,26 @@ impl RequestRates {
                 .retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
             self.last_cleanup = now;
         }
-        let (start, count) = self
+        let client = self
             .clients
             .entry(fingerprint.to_owned())
             .or_insert((now, 0));
+        Self::apply_window(client, now, REQUESTS_PER_MINUTE)
+    }
+
+    fn check_service(&mut self, now: Instant) -> std::result::Result<(), u64> {
+        Self::apply_window(&mut self.service, now, SERVICE_REQUESTS_PER_MINUTE)
+    }
+
+    fn apply_window(
+        (start, count): &mut (Instant, u16),
+        now: Instant,
+        limit: u16,
+    ) -> std::result::Result<(), u64> {
         let elapsed = now.duration_since(*start);
         if elapsed >= RATE_WINDOW {
             (*start, *count) = (now, 0);
-        } else if *count >= REQUESTS_PER_MINUTE {
+        } else if *count >= limit {
             let remaining = RATE_WINDOW - elapsed;
             return Err(remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
         }
@@ -718,6 +732,14 @@ async fn authorize_api_request(
     mut request: Request,
     next: middleware::Next,
 ) -> std::result::Result<Response, HttpError> {
+    let service = state
+        .rates
+        .lock()
+        .map_err(|_| HttpError::internal())?
+        .check_service(Instant::now());
+    if let Err(seconds) = service {
+        return Err(HttpError::rate_limited(seconds));
+    }
     let client = client_from_headers(&state.core, request.headers()).await?;
     let allowed = state
         .rates
@@ -787,6 +809,7 @@ impl PreparedApiServer {
             core: core.clone(),
             rates: Arc::new(std::sync::Mutex::new(RequestRates {
                 last_cleanup: Instant::now(),
+                service: (Instant::now(), 0),
                 clients: HashMap::new(),
             })),
         };
@@ -1020,7 +1043,7 @@ async fn mcp(
                     json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&output)?}], "structuredContent": output, "isError": false})
                 }
                 Err(error) => {
-                    json!({"content": [{"type": "text", "text": error.message}], "isError": true})
+                    json!({"content": [{"type": "text", "text": error.message}], "structuredContent":{"code":error.code}, "isError": true})
                 }
             }
         }
@@ -1055,7 +1078,7 @@ fn rpc_error(status: StatusCode, id: Value, code: i32, message: &str) -> Respons
 fn tool_schema(name: &str) -> Value {
     match name {
         "search" => {
-            json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]})
+            json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":["integer","null"]}},"required":["query"]})
         }
         "get_message" | "fetch_message_body" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"}},"required":["message_id"]})
@@ -1078,19 +1101,19 @@ fn tool_schema(name: &str) -> Value {
             }})
         }
         "label" => {
-            json!({"type":"object","properties":{"message_id":{"type":"integer"},"label_id":{"type":"integer"},"on":{"type":"boolean"}},"required":["message_id","label_id"]})
+            json!({"type":"object","properties":{"message_id":{"type":"integer"},"label_id":{"type":"integer"},"on":{"type":["boolean","null"]}},"required":["message_id","label_id"]})
         }
-        "list_contacts" => {
-            schema_with_page(json!({"type":"object","properties":{"query":{"type":"string"}}}))
-        }
+        "list_contacts" => schema_with_page(
+            json!({"type":"object","properties":{"query":{"type":["string","null"]}}}),
+        ),
         "list_events" => schema_with_page(json!({"type":"object","properties":{}})),
         _ => json!({"type":"object","properties":{}}),
     }
 }
 
 fn schema_with_page(mut schema: Value) -> Value {
-    schema["properties"]["limit"] = json!({"type":"integer"});
-    schema["properties"]["offset"] = json!({"type":"integer","minimum":0});
+    schema["properties"]["limit"] = json!({"type":["integer","null"]});
+    schema["properties"]["offset"] = json!({"type":["integer","null"],"minimum":0});
     schema
 }
 

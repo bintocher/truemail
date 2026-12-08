@@ -193,7 +193,6 @@ fn first_send_in_open_archive(path: &Path, name: &str) {
             super::commands::send_message(app.handle().clone(), app.state(), request, None, None)
                 .await
                 .unwrap();
-        super::commands::ensure_account_send_worker(app.handle(), &state, &core, &account, 0).await;
         let message = tokio::time::timeout(Duration::from_secs(25), smtp)
             .await
             .unwrap()

@@ -82,7 +82,8 @@ impl Db {
     /// окно отмены поверх него не добавляется - пользователь уже выбрал время
     /// сам (S-055). Отменить такую операцию можно из раздела "Исходящие", пока
     /// она не перешла в состояние передачи (S-056).
-    pub async fn queue_scheduled_send(
+    #[cfg(test)]
+    pub(crate) async fn queue_scheduled_send(
         &self,
         account_id: i64,
         message: OutgoingMessage,
@@ -270,6 +271,7 @@ impl Db {
                 cancel_until,
                 undo_seconds,
                 duplicate: false,
+                operation_removed: false,
                 draft_recorded: draft_id.is_some(),
                 draft_cleanup_failed,
             })
@@ -301,26 +303,37 @@ impl Db {
         account_id: i64,
         request_key: &str,
     ) -> Result<Option<SendQueued>> {
-        let row: Option<(i64, String, String, bool, bool)> = sqlx::query_as(
-            "SELECT operation_id, coalesce(cancel_until,''), outcome, draft_recorded, draft_cleanup_failed
-               FROM send_request_keys WHERE request_key=? AND account_id=?",
+        let row: Option<(i64, String, String, bool, bool, bool)> = sqlx::query_as(
+            "SELECT k.operation_id, coalesce(k.cancel_until,''), k.outcome,
+                    k.draft_recorded, k.draft_cleanup_failed,
+                    k.outcome<>'sent' AND NOT EXISTS (
+                       SELECT 1 FROM outbox_ops o WHERE o.id=k.operation_id
+                         AND o.request_key=k.request_key AND o.account_id=k.account_id
+                    )
+               FROM send_request_keys k WHERE k.request_key=? AND k.account_id=?",
         )
         .bind(request_key)
         .bind(account_id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(
-            |(operation_id, cancel_until, status, draft_recorded, draft_cleanup_failed)| {
-                SendQueued {
-                    operation_id,
-                    account_id,
-                    status,
-                    cancel_until,
-                    undo_seconds: 0,
-                    duplicate: true,
-                    draft_recorded,
-                    draft_cleanup_failed,
-                }
+            |(
+                operation_id,
+                cancel_until,
+                status,
+                draft_recorded,
+                draft_cleanup_failed,
+                operation_removed,
+            )| SendQueued {
+                operation_id,
+                account_id,
+                status,
+                cancel_until,
+                undo_seconds: 0,
+                duplicate: true,
+                operation_removed,
+                draft_recorded,
+                draft_cleanup_failed,
             },
         ))
     }
@@ -910,6 +923,7 @@ impl Db {
                         cancel_until,
                         undo_seconds: 0,
                         duplicate: false,
+                        operation_removed: false,
                         draft_recorded,
                         draft_cleanup_failed,
                     },

@@ -482,6 +482,12 @@ FunctionEnd
 {{#each language_files}}
   !include "{{this}}"
 {{/each}}
+LangString TruemailWebViewSignatureError ${LANG_ENGLISH} "Unable to verify the WebView2 installer signature."
+LangString TruemailRemoveDataError ${LANG_ENGLISH} "Unable to remove the mail archive or its keys. Check access to storage and retry."
+!ifdef LANG_RUSSIAN
+LangString TruemailWebViewSignatureError ${LANG_RUSSIAN} "Не удалось проверить подпись установщика WebView2."
+LangString TruemailRemoveDataError ${LANG_RUSSIAN} "Не удалось удалить почтовый архив или его ключи. Проверьте доступ к хранилищу и повторите удаление."
+!endif
 
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -606,7 +612,7 @@ Section WebView2
         Pop $1
         ${If} $1 != "0"
           Delete "$6"
-          DetailPrint "Не удалось проверить подпись установщика WebView2."
+          DetailPrint "$(TruemailWebViewSignatureError)"
           Abort "$(webview2AbortError)"
         ${EndIf}
         ClearErrors
@@ -812,7 +818,7 @@ Section Uninstall
     ${If} ${Errors}
     ${OrIf} $1 != 0
       SetErrorLevel 1
-      Abort "Не удалось удалить почтовый архив или его ключи. Проверьте доступ к хранилищу и повторите удаление."
+      Abort "$(TruemailRemoveDataError)"
     ${EndIf}
   ${EndIf}
 

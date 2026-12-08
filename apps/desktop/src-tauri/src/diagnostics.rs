@@ -249,6 +249,29 @@ fn discover_log_candidates(logs_dir: &Path) -> io::Result<(Vec<PathBuf>, usize)>
     Ok((paths, foreign_names))
 }
 
+#[cfg(windows)]
+pub(crate) fn remove_installation_logs(logs_dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    match logs_dir.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && metadata.file_attributes() & 0x400 == 0 => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let (paths, _) = discover_log_candidates(logs_dir)?;
+    for path in paths {
+        let metadata = path.symlink_metadata()?;
+        if metadata.is_file() && metadata.file_attributes() & 0x400 == 0 {
+            fs::remove_file(path)?;
+        }
+    }
+    match fs::remove_dir(logs_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Открывает файл по пути и сразу проверяет тип уже открытого дескриптора -
 /// обычный файл, не символическая ссылка и не иной особый тип (S-002). На
 /// Windows флаг `FILE_FLAG_OPEN_REPARSE_POINT` не даёт `CreateFile` прозрачно

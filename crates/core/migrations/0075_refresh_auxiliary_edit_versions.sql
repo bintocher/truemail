@@ -1,5 +1,5 @@
--- События и контакты Exchange получат ChangeKey при следующей проверке.
-UPDATE calendars SET sync_token=NULL WHERE url='ews-calendar:calendar';
+-- Контакты Exchange будут прочитаны заново для получения ChangeKey.
+-- Курсор календаря сохраняется для получения удалений за пределами окна.
 UPDATE auxiliary_collections SET sync_token=NULL WHERE url='ews-contacts:contacts';
 
 -- В старой базе есть общий ETag человека, для записи нужен ETag его контакта.

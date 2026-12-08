@@ -1828,6 +1828,10 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
     };
     let mut messages = Vec::with_capacity(selected.len());
     for chunk in selected.chunks(limit.max(1)) {
+        let mut pending = chunk
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
         let set = chunk
             .iter()
             .map(u32::to_string)
@@ -1850,6 +1854,9 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
             })?;
         for fetch in fetched {
             let Some(uid) = fetch.uid else { continue };
+            if !pending.contains(&uid) {
+                continue;
+            }
             let raw = if metadata_only {
                 let Some(header) = fetch.header() else {
                     continue;
@@ -1871,6 +1878,7 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
                 };
                 raw.to_vec()
             };
+            pending.remove(&uid);
             let flags: Vec<_> = fetch.flags().collect();
             messages.push(DiscoveredMessage {
                 received_at_ms: fetch.internal_date().map(|date| date.timestamp_millis()),
@@ -1894,6 +1902,12 @@ async fn fetch_incremental_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt
                 raw,
                 body_fetched: !metadata_only,
                 has_attachments: None,
+            });
+        }
+        if !pending.is_empty() {
+            return Err(Error::Backend {
+                backend: "imap-fetch".into(),
+                message: "Сервер не вернул часть запрошенных писем".into(),
             });
         }
     }

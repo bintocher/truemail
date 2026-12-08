@@ -907,10 +907,7 @@ where
         }
         page_token = Some(token);
     }
-    Err(Error::Backend {
-        backend: "gmail-history".into(),
-        message: "Gmail не завершил выдачу истории в пределах числа страниц".into(),
-    })
+    Ok(None)
 }
 
 async fn fetch_messages(
@@ -1534,7 +1531,8 @@ mod tests {
         assert!(
             collect_history_pages(1, |_| std::future::ready(Ok(page(Some("next".into())))))
                 .await
-                .is_err()
+                .unwrap()
+                .is_none()
         );
         let complete = collect_history_pages(1, |_| std::future::ready(Ok(page(None))))
             .await
