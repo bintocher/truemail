@@ -1564,6 +1564,11 @@ mod tests {
         .unwrap();
 
         db.preserve_exchange_calendar_cursors().await.unwrap();
+        sqlx::query("UPDATE calendars SET sync_token='latest-before-upgrade'")
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        db.preserve_exchange_calendar_cursors().await.unwrap();
         let mut interrupted = sqlx::migrate!("./migrations");
         interrupted
             .migrations
@@ -1576,7 +1581,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(saved.as_deref(), Some("before-upgrade"));
+        assert_eq!(saved.as_deref(), Some("latest-before-upgrade"));
         db.close().await;
         std::fs::remove_dir_all(root).unwrap();
     }

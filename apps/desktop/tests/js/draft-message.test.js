@@ -655,14 +655,40 @@ test('a removed send opened from Drafts also requires confirmation in the editor
 
 test('a removed send still warns about delivery when another letter occupies the editor', async () => {
   const ui = await openMail({
-    sendMessage: () => Promise.reject({kind: 'send_operation_removed', message: 'Проверьте папку Отправленные'}),
+    sendMessage: () => Promise.reject({kind: 'send_operation_removed', message: 'Предыдущая отправка удалена из Исходящих. Проверьте папку "Отправленные".'}),
   });
   ui.evaluate("resetComposer();document.getElementById('compSubj').value='Другое письмо'");
   await openLetter(ui, 21);
   ui.byId('threadSendDraft').onclick();
   await settle();
   assert.equal(ui.byId('compSubj').value, 'Другое письмо');
-  assert.match(notices(ui).join(' '), /Проверьте папку Отправленные/);
+  assert.match(notices(ui).join(' '), /Проверьте папку "Отправленные"/);
+});
+
+test('a repeated send keeps its editor until the queue reports the outcome', async () => {
+  let submissions = 0;
+  let rejectRetry;
+  const ui = await openMail({
+    sendMessage: () => {
+      if (++submissions === 1) return Promise.reject(new Error('Ответ очереди не получен'));
+      return new Promise((_, reject) => { rejectRetry = reject; });
+    },
+  });
+  ui.evaluate("resetComposer();setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Первое письмо'");
+  await ui.byId('compSend').onclick();
+  await ui.evaluate('window.flushComposerDraft()');
+  const saved = JSON.parse(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1).args[1]);
+  assert.equal(saved.send_attempted, true);
+  ui.evaluate(`window.restoreComposerRequestKey(${JSON.stringify(saved.request_key)},false,true)`);
+  const retry = ui.byId('compSend').onclick();
+  await settle();
+  await ui.byId('composeBtn').onclick();
+  assert.equal(ui.byId('compSubj').value, 'Первое письмо');
+  rejectRetry({kind: 'send_operation_removed', message: 'Проверьте папку "Отправленные"'});
+  await retry;
+  assert.match(ui.byId('composeStatus').textContent, /Отправленные/);
+  await ui.byId('compSend').onclick();
+  assert.equal(submissions, 2);
 });
 
 test('S-022: a size the core already knows is checked before the file is read', async () => {

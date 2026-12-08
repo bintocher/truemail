@@ -6071,7 +6071,7 @@ pub async fn draft_already_submitted(state: State<'_, AppState>, draft_id: i64) 
 fn require_current_composer_operation(queued: &truemail_core::model::SendQueued) -> CmdResult<()> {
     if queued.operation_removed {
         return Err(ApiError::from_parts(
-            "Предыдущая отправка удалена из Исходящих. Проверьте её итог. Письмо осталось в редакторе.",
+            "Предыдущая отправка удалена из Исходящих. Проверьте папку \"Отправленные\".",
             "send_operation_removed",
             Some(queued.account_id),
             None,

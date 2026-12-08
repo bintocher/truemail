@@ -24,14 +24,9 @@ pub async fn remove_installation_data(path: &Path) -> Result<()> {
     }
     files.erase_files()?;
     drop(reserved);
-    files.remove_directories()?;
+    files.remove_directories();
     remove_installation_keys()?;
-    if let Err(error) = remove_empty_directory(root) {
-        tracing::warn!(
-            code = error.code(),
-            "не удалось удалить пустой каталог архива"
-        );
-    }
+    remove_empty_directory(root);
     Ok(())
 }
 
@@ -178,26 +173,21 @@ impl ArchiveFiles {
         Ok(())
     }
 
-    fn remove_directories(self) -> Result<()> {
+    fn remove_directories(self) {
         for directory in self.directories {
-            remove_empty_directory(directory)?;
+            remove_empty_directory(directory);
         }
-        Ok(())
     }
 }
 
-fn remove_empty_directory(directory: PathBuf) -> Result<()> {
-    match fs::remove_dir(directory) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
+fn remove_empty_directory(directory: PathBuf) {
+    if let Err(error) = fs::remove_dir(directory)
+        && !matches!(
+            error.kind(),
+            ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+        )
+    {
+        tracing::warn!(%error, "не удалось удалить пустой каталог архива");
     }
 }
 
@@ -238,7 +228,7 @@ mod tests {
         fs::write(root.join("keep.txt"), b"owner file").unwrap();
         let archive = ArchiveFiles::prepare(&root).unwrap();
         archive.erase_files().unwrap();
-        archive.remove_directories().unwrap();
+        archive.remove_directories();
         assert!(!root.join("truemail.db").exists());
         assert!(!shard.join("c".repeat(46)).exists());
         assert!(root.join("keep.txt").is_file());

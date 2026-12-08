@@ -530,9 +530,10 @@ impl JmapBackend {
         let (values, _, not_found) = self.get_emails(session, password, account_id, ids).await?;
         if values.iter().any(|message| {
             !message["mailboxIds"].as_object().is_some_and(|mailboxes| {
-                mailboxes
-                    .values()
-                    .all(|member| member.as_bool() == Some(true))
+                !mailboxes.is_empty()
+                    && mailboxes
+                        .values()
+                        .all(|member| member.as_bool() == Some(true))
             })
         }) {
             return Err(backend_error(
@@ -1965,8 +1966,14 @@ mod tests {
                 });
                 let requested = call[1]["ids"].as_array().into_iter().flatten();
                 let list = requested
-                    .filter(|id| *id == "email-1")
-                    .map(|_| email.clone())
+                    .filter_map(|id| match id.as_str()? {
+                        "email-1" => Some(email.clone()),
+                        "empty-mailboxes" => Some(json!({"id":"empty-mailboxes","mailboxIds":{}})),
+                        "invalid-mailboxes" => {
+                            Some(json!({"id":"invalid-mailboxes","mailboxIds":{"inbox-id":false}}))
+                        }
+                        _ => None,
+                    })
                     .collect::<Vec<_>>();
                 json!({"accountId": "a1", "state": "e1", "list": list, "notFound": []})
             }
@@ -2102,6 +2109,29 @@ mod tests {
             username: "user@example.test".into(),
         };
         let session = backend.session("password").await.unwrap();
+        let policy = ProjectionPolicy {
+            cursors: &HashMap::new(),
+            body_ids: &HashSet::new(),
+            cutoff: None,
+            max_body_bytes: 4096,
+        };
+        for id in ["empty-mailboxes", "invalid-mailboxes"] {
+            for projection in [None, Some(&policy)] {
+                assert!(
+                    backend
+                        .discover_messages(
+                            &session,
+                            "password",
+                            "a1",
+                            &[id.to_owned()],
+                            Some("inbox-id"),
+                            projection,
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+        }
         let large = backend
             .query_mailbox(&session, "password", "a1", "large", None, (None, None))
             .await
