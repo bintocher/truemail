@@ -2994,8 +2994,6 @@ async fn deleting_an_account_clears_its_search_index() {
 /// осталось.
 #[tokio::test]
 async fn the_local_api_checks_tokens_and_records_denied_calls() {
-    use sha2::Digest as _;
-
     let db: TestDb = open_test_db("repo-api").await;
     let account = seed_account(&db, "repo@example.test").await;
     let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
@@ -3003,10 +3001,7 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
 
     // Ключ доступа хранится отпечатком: в базе его открытого вида нет.
     let token = "tm_integration_test_token";
-    let fingerprint = sha2::Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let fingerprint = crate::api::token_hash(token);
     sqlx::query(
         "INSERT INTO api_clients(name, token_ref, token_hash, caps)
          VALUES('integration', 'not-used-in-test', ?, '[\"read\"]')",
@@ -3085,7 +3080,7 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
             .status(),
         reqwest::StatusCode::FORBIDDEN
     );
-    server.stop();
+    server.stop().await;
 
     assert!(
         crate::api::list_audit(journal.as_ref(), db.limit(LIMIT_MESSAGE_PAGE))
@@ -3096,6 +3091,85 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
         "отказ записан в журнал доступа"
     );
     db.close().await;
+}
+
+#[tokio::test]
+async fn local_api_releases_the_port_and_uses_the_reopened_storage() {
+    async fn archive(name: &str, subject: &str, token: &str) -> (TestDb, Arc<crate::Core>, i64) {
+        let db = open_test_db(name).await;
+        let account = seed_account(&db, "owner@example.test").await;
+        let folder = seed_folder(&db, account, "INBOX", Some("inbox")).await;
+        seed_message(&db, account, folder, 1, subject).await;
+        let fingerprint = crate::api::token_hash(token);
+        sqlx::query("INSERT INTO api_clients(name, token_ref, token_hash, caps) VALUES('integration', 'test', ?, '[\"read\"]')")
+            .bind(fingerprint)
+            .execute(&db.write_pool)
+            .await
+            .unwrap();
+        let core = Arc::new(crate::Core {
+            db: db.clone(),
+            search: Arc::new(crate::search::Fts5Index::new(db.clone())),
+            crypto: Arc::new(crate::crypto::StorageCrypto::from_key([7_u8; 32])),
+            accounts: crate::account::AccountManager::new(db.clone()),
+        });
+        (db, core, folder)
+    }
+
+    async fn subject(server: &crate::api::RunningApiServer, folder: i64, token: &str) -> String {
+        let rows: serde_json::Value = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{}/v1/tools/list_messages",
+                server.port
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"folder_id": folder}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rows[0]["subject"].as_str().unwrap().to_owned()
+    }
+
+    let token = "tm_storage_move_test";
+    let (source, original, source_folder) = archive("api-original", "Исходное письмо", token).await;
+    let (target, replacement, target_folder) =
+        archive("api-replacement", "Новое письмо", token).await;
+    let server = crate::api::start_server(original.clone(), 0).await.unwrap();
+    let port = server.port;
+    assert_eq!(
+        subject(&server, source_folder, token).await,
+        "Исходное письмо"
+    );
+    server.stop().await;
+
+    let binding = crate::api::prepare_server(port).await.unwrap();
+    target
+        .record_external_api_start(binding.port())
+        .await
+        .unwrap();
+    let server = binding.start(replacement);
+    assert_eq!(subject(&server, target_folder, token).await, "Новое письмо");
+    assert_eq!(
+        target.setting("external_api_port").await.unwrap(),
+        Some(port.to_string())
+    );
+    server.stop().await;
+
+    let server = crate::api::prepare_server(port)
+        .await
+        .unwrap()
+        .start(original);
+    assert_eq!(
+        subject(&server, source_folder, token).await,
+        "Исходное письмо"
+    );
+    server.stop().await;
+    target.close().await;
+    source.close().await;
 }
 
 /// Решение о проверке сертификата принадлежит ящику и доезжает до его

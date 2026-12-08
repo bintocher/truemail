@@ -4481,6 +4481,7 @@ pub async fn move_storage(
             "Дождитесь завершения отправки писем и повторите перенос",
         ));
     }
+    let api = prepare_api_for_storage_move(&state, &current).await?;
     let old_core = state.core.write().await.take().ok_or_else(|| ApiError {
         message: "Хранилище ещё не создано".into(),
     })?;
@@ -4501,6 +4502,7 @@ pub async fn move_storage(
             &app,
             &state,
             &source,
+            api,
             api_error(format!("Не удалось завершить запись в базу: {reason}")),
         )
         .await);
@@ -4508,7 +4510,7 @@ pub async fn move_storage(
     let copy_result = copy_storage_for_move(&source, &target)
         .map_err(|error| api_error(format!("Не удалось скопировать хранилище: {error}")));
     if let Err(error) = copy_result {
-        return Err(restore_storage_after_error(&app, &state, &source, error).await);
+        return Err(restore_storage_after_error(&app, &state, &source, api, error).await);
     }
     let replacement = match Core::bootstrap(target.clone()).await {
         Ok(core) => Arc::new(core),
@@ -4519,6 +4521,7 @@ pub async fn move_storage(
                 &app,
                 &state,
                 &source,
+                api,
                 api_error(format!("Копия не прошла проверку: {error}")),
             )
             .await);
@@ -4526,9 +4529,9 @@ pub async fn move_storage(
     };
     if let Err(error) = truemail_core::crypto::store_data_dir(&target) {
         replacement.db.close().await;
-        return Err(restore_storage_after_error(&app, &state, &source, error.into()).await);
+        return Err(restore_storage_after_error(&app, &state, &source, api, error.into()).await);
     }
-    *state.core.write().await = Some(replacement);
+    publish_moved_storage(&state, replacement, api).await;
     restart_storage_tasks(&app, &state, &target).await;
     Ok(())
 }
@@ -4577,11 +4580,12 @@ async fn restore_storage_after_error(
     app: &AppHandle,
     state: &AppState,
     source: &std::path::Path,
+    api: Option<truemail_core::api::PreparedApiServer>,
     error: ApiError,
 ) -> ApiError {
     match Core::bootstrap(source.to_path_buf()).await {
         Ok(restored) => {
-            *state.core.write().await = Some(Arc::new(restored));
+            publish_moved_storage(state, Arc::new(restored), api).await;
             restart_storage_tasks(app, state, source).await;
             error
         }
@@ -4589,6 +4593,36 @@ async fn restore_storage_after_error(
             "{}; исходное хранилище не открылось: {restore}",
             error.safe_message()
         )),
+    }
+}
+
+async fn publish_moved_storage(
+    state: &AppState,
+    core: Arc<Core>,
+    api: Option<truemail_core::api::PreparedApiServer>,
+) {
+    *state.core.write().await = Some(core.clone());
+    if let Some(api) = api {
+        *state.api_server.lock().await = Some(api.start(core));
+    }
+}
+
+async fn prepare_api_for_storage_move(
+    state: &AppState,
+    core: &Core,
+) -> CmdResult<Option<truemail_core::api::PreparedApiServer>> {
+    let mut server = state.api_server.lock().await;
+    let Some(port) = stop_running_api(&mut server).await else {
+        return Ok(None);
+    };
+    match truemail_core::api::prepare_server(port).await {
+        Ok(api) => Ok(Some(api)),
+        Err(error) => {
+            core.db.set_setting("external_api_enabled", "0").await?;
+            Err(api_error(format!(
+                "Не удалось сохранить порт локального API {port}: {error}"
+            )))
+        }
     }
 }
 
@@ -7844,6 +7878,7 @@ pub async fn start_external_api(
     state: State<'_, AppState>,
     port: Option<u16>,
 ) -> CmdResult<ExternalApiStatus> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     let mut server = state.api_server.lock().await;
     if let Some(running) = server.as_ref() {
@@ -7853,14 +7888,10 @@ pub async fn start_external_api(
             url: Some(format!("http://127.0.0.1:{}", running.port)),
         });
     }
-    let requested_port = port.unwrap_or(34981);
-    let running = truemail_core::api::start_server(core.clone(), requested_port).await?;
-    let actual_port = running.port;
-    *server = Some(running);
-    core.db.set_setting("external_api_enabled", "1").await?;
-    core.db
-        .set_setting("external_api_port", &requested_port.to_string())
-        .await?;
+    let prepared = truemail_core::api::prepare_server(port.unwrap_or(34981)).await?;
+    let actual_port = prepared.port();
+    core.db.record_external_api_start(actual_port).await?;
+    *server = Some(prepared.start(core));
     Ok(ExternalApiStatus {
         running: true,
         port: Some(actual_port),
@@ -7870,16 +7901,25 @@ pub async fn start_external_api(
 
 #[tauri::command]
 pub async fn stop_external_api(state: State<'_, AppState>) -> CmdResult<ExternalApiStatus> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
-    if let Some(server) = state.api_server.lock().await.take() {
-        server.stop();
-    }
+    let mut server = state.api_server.lock().await;
     core.db.set_setting("external_api_enabled", "0").await?;
+    stop_running_api(&mut server).await;
     Ok(ExternalApiStatus {
         running: false,
         port: None,
         url: None,
     })
+}
+
+async fn stop_running_api(
+    server: &mut Option<truemail_core::api::RunningApiServer>,
+) -> Option<u16> {
+    let running = server.take()?;
+    let port = running.port;
+    running.stop().await;
+    Some(port)
 }
 
 #[tauri::command]

@@ -349,6 +349,15 @@ impl Db {
         if key == composer_draft::COMPOSER_DRAFT_KEY {
             return self.save_composer_draft(value).await;
         }
+        self.write_setting(key, value, &self.write_pool).await
+    }
+
+    async fn write_setting<'e>(
+        &self,
+        key: &str,
+        value: &str,
+        executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    ) -> Result<()> {
         let encrypted = self.encrypt_setting(value)?;
         sqlx::query(
             "INSERT INTO settings(key, value) VALUES(?, ?)
@@ -356,8 +365,18 @@ impl Db {
         )
         .bind(key)
         .bind(encrypted)
-        .execute(&self.write_pool)
+        .execute(executor)
         .await?;
+        Ok(())
+    }
+
+    pub async fn record_external_api_start(&self, port: u16) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        self.write_setting("external_api_port", &port.to_string(), &mut *tx)
+            .await?;
+        self.write_setting("external_api_enabled", "1", &mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1931,7 +1950,7 @@ mod tests {
                 .status(),
             reqwest::StatusCode::FORBIDDEN
         );
-        api_server.stop();
+        api_server.stop().await;
         assert!(
             crate::api::list_audit(audit_core.as_ref(), 10)
                 .await

@@ -124,7 +124,7 @@ pub fn mcp_tools() -> Vec<McpTool> {
     ]
 }
 
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     sha2::Sha256::digest(token.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -449,42 +449,65 @@ struct ApiState {
 
 pub struct RunningApiServer {
     pub port: u16,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningApiServer {
-    pub fn stop(mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
+    pub async fn stop(self) {
+        let _ = self.shutdown.send(());
+        if let Err(error) = self.task.await {
+            tracing::warn!(%error, "не удалось дождаться остановки локального API");
         }
     }
 }
 
-pub async fn start_server(core: Arc<Core>, port: u16) -> Result<RunningApiServer> {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let actual_port = listener.local_addr()?.port();
-    let state = ApiState { core };
-    let router = Router::new()
-        .route("/health", get(health))
-        .route("/v1/tools", get(rest_tools))
-        .route("/v1/tools/{name}", post(rest_call))
-        .route("/mcp", post(mcp))
-        .with_state(state);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            })
-            .await
-        {
-            tracing::error!(%error, "локальный API listener остановлен с ошибкой");
+/// Порт уже занят приложением, а запросы начнут обрабатываться после открытия ядра.
+pub struct PreparedApiServer {
+    listener: tokio::net::TcpListener,
+    port: u16,
+}
+
+impl PreparedApiServer {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn start(self, core: Arc<Core>) -> RunningApiServer {
+        let Self { listener, port } = self;
+        let router = Router::new()
+            .route("/health", get(health))
+            .route("/v1/tools", get(rest_tools))
+            .route("/v1/tools/{name}", post(rest_call))
+            .route("/mcp", post(mcp))
+            .with_state(ApiState { core });
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+            {
+                tracing::error!(%error, "локальный API остановлен с ошибкой");
+            }
+        });
+        RunningApiServer {
+            port,
+            shutdown,
+            task,
         }
-    });
-    Ok(RunningApiServer {
-        port: actual_port,
-        shutdown: Some(shutdown_tx),
-    })
+    }
+}
+
+pub async fn prepare_server(port: u16) -> Result<PreparedApiServer> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
+    Ok(PreparedApiServer { listener, port })
+}
+
+pub async fn start_server(core: Arc<Core>, port: u16) -> Result<RunningApiServer> {
+    Ok(prepare_server(port).await?.start(core))
 }
 
 async fn health() -> Json<Value> {
