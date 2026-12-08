@@ -528,7 +528,12 @@ impl JmapBackend {
             return Ok((Vec::new(), HashSet::new()));
         }
         let (values, _, not_found) = self.get_emails(session, password, account_id, ids).await?;
-        if policy.is_none() && values.len() + not_found.len() != ids.len() {
+        if policy.is_none()
+            && (values.len() + not_found.len() != ids.len()
+                || values
+                    .iter()
+                    .any(|message| !message["mailboxIds"].is_object()))
+        {
             return Err(backend_error(
                 "archive",
                 "Email/get не вернул часть запрошенных писем",

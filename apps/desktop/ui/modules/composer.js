@@ -42,6 +42,7 @@ let composerGeneration=0;
    открытия нового письма он сбрасывается, иначе ядро вернуло бы прежнюю
    операцию, а новое содержимое пропало бы вместе с очищенным композером. */
 let composerRequestKey='';
+let composerNeedsDeliveryReview=false;
 /* The draft being sent from its reading pane: once the letter is queued, the
    draft has served its purpose. Every reset starts another letter. */
 let draftBeingSent=null;
@@ -53,7 +54,7 @@ let composerTextMissing=false;
 let composerFromAccount=null;
 window.rememberComposerFrom=()=>{composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;};
 window.composerFromValue=()=>composerFromAccount==null?'':String(composerFromAccount);
-function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';draftBeingSent=null;composerTextMissing=false;composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('compSendAt').classList.add('hidden');}
+function resetComposer(){document.getElementById('compCopySubmitted')?.classList.add('hidden');clearTimeout(draftSaveTimer);composerGeneration++;composerRequestKey='';composerNeedsDeliveryReview=false;draftBeingSent=null;composerTextMissing=false;composerFromAccount=Number(document.querySelector('.from-sel')?.value)||null;['compTo','compCc','compBcc'].forEach(clearRecipientField);document.getElementById('compSubj').value='';setRecipientFieldVisible('compCc',false);setRecipientFieldVisible('compBcc',false);document.querySelectorAll('.recipient-suggestions').forEach(menu=>menu.classList.remove('open'));compEditEl.innerHTML='';composerAttachments=[];compAtt.innerHTML='';document.getElementById('composeStatus').textContent='';document.getElementById('compSendAt').classList.add('hidden');}
 const signatureCache=new Map();let composerSignatureKind='new';
 async function accountSignatures(accountId,refresh=false){if(!refresh&&signatureCache.has(accountId))return signatureCache.get(accountId);const values=await window.tm.listSignatures(accountId);signatureCache.set(accountId,values);return values;}
 async function applyComposerSignature(kind=composerSignatureKind){composerSignatureKind=kind;compEditEl.querySelector('.composer-signature')?.remove();const accountId=Number(document.querySelector('.from-sel')?.value);if(!accountId)return;try{const signature=(await accountSignatures(accountId)).find(item=>item.kind===kind&&item.enabled&&item.body_html.trim());if(!signature)return;const node=document.createElement('div');node.className='composer-signature';node.innerHTML=editorSafeHtml(signature.body_html);const quote=compEditEl.querySelector('.mail-quote-head');if(quote)compEditEl.insertBefore(node,quote);else compEditEl.appendChild(node);scheduleDraftSave();}catch(error){console.error(error);}}
@@ -899,8 +900,8 @@ function editorRequestKey(){
   if(!composerRequestKey)composerRequestKey=`send-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return composerRequestKey;
 }
-window.restoreComposerRequestKey=key=>{composerRequestKey=typeof key==='string'&&key.startsWith('send-')?key:'';};
-function draftPayload(){return {request_key:editorRequestKey(),account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
+window.restoreComposerRequestKey=(key,review)=>{composerRequestKey=typeof key==='string'&&key.startsWith('send-')?key:'';composerNeedsDeliveryReview=review===true;if(composerNeedsDeliveryReview)showSubmittedEditorNotice();};
+function draftPayload(){return {request_key:editorRequestKey(),needs_delivery_review:composerNeedsDeliveryReview,account_id:+document.querySelector('.from-sel').value||coreAccounts[0]?.id||0,to:typedAddresses('compTo'),cc:typedAddresses('compCc'),bcc:typedAddresses('compBcc'),subject:document.getElementById('compSubj').value,body_html:compEditEl.innerHTML,body_text:composerTextMissing?'':compEditEl.innerText,draft_message_id:draftBeingSent,text_missing:composerTextMissing};}
 function writeDraft(draft,attachments=[]){
   const saved=draftSaveChain.then(async()=>{
     if(!window.tm?.setSetting)return;
@@ -1488,16 +1489,21 @@ function ownsEditorVersion(generation,key){return generation===composerGeneratio
 function keepEditorAfterRemovedOperation(error,generation,key){
   if(error?.kind!=='send_operation_removed'||!ownsEditorVersion(generation,key))return;
   draftBeingSent=null;
+  composerNeedsDeliveryReview=true;
   scheduleDraftSave();
+  showSubmittedEditorNotice();
 }
 function showSubmittedEditorNotice(){
   const status=document.getElementById('composeStatus');
-  status.textContent=L('Этот черновик уже поставлен в очередь. Чтобы отправить правки отдельным письмом, сохраните их как новое письмо.','This draft is already queued. Save your edits as a new message to send them separately.');
+  status.textContent=composerNeedsDeliveryReview
+    ?L('Проверьте папку "Отправленные". Если письмо нужно отправить снова, сохраните его как новое.','Check Sent. If the message needs to be sent again, save it as a new message.')
+    :L('Этот черновик уже поставлен в очередь. Чтобы отправить правки отдельным письмом, сохраните их как новое письмо.','This draft is already queued. Save your edits as a new message to send them separately.');
   status.dataset.kind='error';
   document.getElementById('compCopySubmitted')?.classList.remove('hidden');
 }
 document.getElementById('compCopySubmitted').onclick=()=>{
   draftBeingSent=null;
+  composerNeedsDeliveryReview=false;
   composerRequestKey='';
   document.getElementById('compCopySubmitted').classList.add('hidden');
   document.getElementById('composeStatus').textContent='';
@@ -1510,6 +1516,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
   const generation=composerGeneration;
   const status=document.getElementById('composeStatus');
   if(letterHandedOver(generation))return;
+  if(composerNeedsDeliveryReview){showSubmittedEditorNotice();return;}
   status.textContent=L('Подготавливаю письмо…','Preparing the message…');
   await settleDraftLink();
   await settleAttachments();
@@ -1535,7 +1542,7 @@ document.getElementById('compSend').onclick=()=>trackComposerHandoff(async()=>{
     // S-003: письмо не принято - композер и черновик остаются нетронутыми.
     keepEditorAfterRemovedOperation(error,generation,key);
     showToast(error);return;
-  }finally{if(handingOverGeneration===generation){handingOverGeneration=null;if(generation===composerGeneration)status.textContent='';}}
+  }finally{if(handingOverGeneration===generation){handingOverGeneration=null;if(generation===composerGeneration&&!composerNeedsDeliveryReview)status.textContent='';}}
   // S-002: композер очищается только после подтверждённой записи в очередь;
   // очистка снимает и ключ запроса - следующее письмо получит свой. Другое
   // письмо, начатое за время ожидания, остаётся.
@@ -1554,6 +1561,7 @@ document.getElementById('compSendLater').onclick=()=>trackComposerHandoff(async(
   // The letter already taken by the queue, or being taken now, is not scheduled
   // twice. The sign is set before the first wait, so a second click sees it.
   if(letterHandedOver(generation))return;
+  if(composerNeedsDeliveryReview){showSubmittedEditorNotice();return;}
   handingOverGeneration=generation;
   try{
     await settleDraftLink();

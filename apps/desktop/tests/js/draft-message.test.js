@@ -601,6 +601,34 @@ test('S-012: a letter the core refuses opens the editor with the reason', async 
   assert.equal(trashed(ui).length, 0, 'the refused draft was removed from Drafts');
 });
 
+test('an uncertain removed send cannot be sent again before the user creates a new letter', async () => {
+  let submissions = 0;
+  const ui = await openMail({
+    sendMessage: () => {
+      if (++submissions === 1) throw {kind: 'send_operation_removed', message: 'Проверьте папку Отправленные'};
+      return {account_id: 1, operation_id: 502, cancel_until: null};
+    },
+  });
+  const fill = "resetComposer();setRecipients('compTo',['recipient@example.test']);document.getElementById('compSubj').value='Проверка';showView('composeView')";
+  ui.evaluate(fill);
+  await ui.byId('compSend').onclick();
+  await ui.evaluate('window.flushComposerDraft()');
+  const firstKey = ui.callsOf('sendMessage')[0].args[1];
+  const saved = JSON.parse(ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').at(-1).args[1]);
+  assert.notEqual(saved.request_key, firstKey);
+  assert.equal(saved.needs_delivery_review, true);
+  ui.evaluate(fill);
+  ui.evaluate(`window.restoreComposerRequestKey(${JSON.stringify(saved.request_key)},${saved.needs_delivery_review})`);
+  await ui.byId('compSend').onclick();
+  await ui.byId('compSendLater').onclick();
+  assert.equal(submissions, 1);
+  assert.match(ui.byId('composeStatus').textContent, /Отправленные/);
+  ui.byId('compCopySubmitted').onclick();
+  await ui.byId('compSend').onclick();
+  assert.equal(submissions, 2);
+  assert.notEqual(ui.callsOf('sendMessage')[1].args[1], firstKey);
+});
+
 test('S-022: a size the core already knows is checked before the file is read', async () => {
   const ui = await openMail({
     getMessage: id => ({...fullOf(id), attachments: [part(0), part(1, {size: 30 * 1024 * 1024})]}),

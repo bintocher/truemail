@@ -1107,7 +1107,13 @@ impl EwsBackend {
             escape(&folder.remote_path)
         );
         let response = self.soap(password, "FindItem", &body).await?;
-        let ids = parse_item_ids(&response)?;
+        let (ids, next) = archive_item_page(&response, 0)?;
+        if ids.is_empty() && next.is_some() {
+            return Err(backend_error(
+                "messages",
+                "Exchange вернул пустую незавершённую страницу",
+            ));
+        }
         self.messages_by_ids(password, &folder.remote_path, &ids)
             .await
     }
@@ -1977,11 +1983,6 @@ fn parse_folders(xml: &str) -> Result<Vec<DiscoveredFolder>> {
         });
     }
     Ok(folders)
-}
-
-fn parse_item_ids(xml: &str) -> Result<Vec<String>> {
-    let document = Document::parse(xml).map_err(|error| backend_error("xml", error))?;
-    Ok(item_ids_under(document.root()))
 }
 
 fn item_ids_under(root: roxmltree::Node<'_, '_>) -> Vec<String> {

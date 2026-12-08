@@ -2918,6 +2918,12 @@ async fn fetch_older_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debu
     }
     require_missing_uids_vanished(&mut session, pending).await?;
     let _ = session.logout().await;
+    if messages.is_empty() {
+        return Err(Error::Backend {
+            backend: "imap-fetch".into(),
+            message: "Страница архива изменилась во время загрузки. Повторите догрузку.".into(),
+        });
+    }
     Ok(messages)
 }
 

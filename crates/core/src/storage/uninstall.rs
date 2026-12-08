@@ -19,12 +19,12 @@ pub async fn remove_installation_data(path: &Path) -> Result<()> {
     let root = files.root.clone();
     let credentials = archive_credentials(&files.root).await?;
     let reserved = files.reserve_deletion()?;
-    files.erase_files()?;
-    drop(reserved);
-    files.remove_directories()?;
     for credential in credentials {
         delete_credential(&credential)?;
     }
+    files.erase_files()?;
+    drop(reserved);
+    files.remove_directories()?;
     remove_installation_keys()?;
     remove_empty_directory(root)
 }
@@ -136,17 +136,24 @@ impl ArchiveFiles {
     fn reserve_deletion(&self) -> Result<Vec<fs::File>> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
 
         self.files
             .iter()
-            .map(|path| {
-                let file = fs::OpenOptions::new()
+            .map(|path| (path, false))
+            .chain(self.directories.iter().map(|path| (path, true)))
+            .map(|(path, directory)| {
+                let mut options = fs::OpenOptions::new();
+                options
                     .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                    .open(path)?;
-                if file.metadata()?.permissions().readonly() {
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+                if directory {
+                    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+                }
+                let file = options.open(path)?;
+                if !directory && file.metadata()?.permissions().readonly() {
                     return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
                 }
                 Ok(file)

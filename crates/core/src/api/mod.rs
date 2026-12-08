@@ -310,11 +310,10 @@ struct AuthenticatedClient {
 async fn authenticate(core: &Core, token: &str) -> Result<AuthenticatedClient> {
     let token_fingerprint = token_hash(token);
     let row: Option<(i64, String, String, String, Option<String>)> = sqlx::query_as(
-        "UPDATE api_clients SET last_used=datetime('now') WHERE token_hash=?
-         RETURNING id, name, caps, created_at, last_used",
+        "SELECT id,name,caps,created_at,last_used FROM api_clients WHERE token_hash=?",
     )
     .bind(&token_fingerprint)
-    .fetch_optional(&core.db.write_pool)
+    .fetch_optional(&core.db.pool)
     .await?;
     let Some((id, name, caps, created_at, last_used)) = row else {
         return Err(Error::Forbidden("действительный API-токен".into()));
@@ -747,6 +746,20 @@ async fn authorize_api_request(
         return Err(
             audit_rejection(&state.core, Some(client.profile.id), "rate:denied", error).await,
         );
+    }
+    let updated =
+        sqlx::query("UPDATE api_clients SET last_used=datetime('now') WHERE id=? AND token_hash=?")
+            .bind(client.profile.id)
+            .bind(&client.token_fingerprint)
+            .execute(&state.core.db.write_pool)
+            .await
+            .map_err(Error::from)?;
+    if updated.rows_affected() != 1 {
+        return Err(HttpError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "API-токен недействителен или отозван",
+        ));
     }
     request.extensions_mut().insert(Arc::new(client));
     Ok(next.run(request).await)

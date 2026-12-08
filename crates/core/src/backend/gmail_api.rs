@@ -312,7 +312,7 @@ fn encode_sync_cursor(cursor: &GmailSyncCursor) -> Result<String> {
 struct RawMessage {
     id: String,
     #[serde(default)]
-    label_ids: Vec<String>,
+    label_ids: Option<Vec<String>>,
     #[serde(default)]
     raw: Option<String>,
     #[serde(default)]
@@ -1035,7 +1035,7 @@ fn project_messages(
             ),
             None => (metadata_projection_raw(&message), false),
         };
-        let labels: HashSet<_> = message.label_ids.iter().cloned().collect();
+        let labels: HashSet<_> = message.label_ids.iter().flatten().cloned().collect();
         let mut destinations: Vec<String> = labels
             .iter()
             .filter(|label| included.contains(*label))
@@ -1194,6 +1194,13 @@ pub async fn discover(
         }
         snapshot.extend(fetched.iter().map(|message| message.id.clone()));
     }
+    let without_labels: HashSet<_> = fetched
+        .iter()
+        .filter(|message| message.label_ids.is_none())
+        .map(|message| message.id.as_str())
+        .collect();
+    // Успешный ответ без списка ярлыков не подтверждает их снятие.
+    changed_remote_ids.retain(|id| !without_labels.contains(id.as_str()));
     if let Some(since) = cursor
         .backfill_window
         .as_ref()
@@ -1285,7 +1292,11 @@ pub async fn fetch_older_messages(
                 .received_at_ms()
                 .is_none_or(|date| date <= before_ms)
                 && (folder_path == "ALL"
-                    || message.label_ids.iter().any(|label| label == folder_path))
+                    || message
+                        .label_ids
+                        .iter()
+                        .flatten()
+                        .any(|label| label == folder_path))
         }));
         if result.len() >= limit {
             break;
@@ -1618,7 +1629,7 @@ mod tests {
         let projected = project_messages(
             vec![RawMessage {
                 id: "remote-1".into(),
-                label_ids: vec!["INBOX".into(), "UNREAD".into()],
+                label_ids: Some(vec!["INBOX".into(), "UNREAD".into()]),
                 raw: Some(GMAIL_RAW_B64.encode(raw)),
                 size_estimate: raw.len() as u32,
                 snippet: String::new(),
@@ -1649,7 +1660,7 @@ mod tests {
     fn older_page_keeps_newest_messages_when_fetches_finish_in_reverse_order() {
         let message = |id: &str, date: i64| RawMessage {
             id: id.into(),
-            label_ids: Vec::new(),
+            label_ids: Some(Vec::new()),
             raw: None,
             size_estimate: 0,
             snippet: String::new(),
@@ -1681,7 +1692,7 @@ mod tests {
         let error = project_messages(
             vec![RawMessage {
                 id: "remote-1".into(),
-                label_ids: vec!["INBOX".into()],
+                label_ids: Some(vec!["INBOX".into()]),
                 raw: Some("%%%".into()),
                 size_estimate: 3,
                 snippet: String::new(),
@@ -1699,7 +1710,7 @@ mod tests {
         let projected = project_messages(
             vec![RawMessage {
                 id: "remote-metadata".into(),
-                label_ids: vec!["INBOX".into()],
+                label_ids: Some(vec!["INBOX".into()]),
                 raw: None,
                 size_estimate: 50_000_000,
                 snippet: "small preview".into(),

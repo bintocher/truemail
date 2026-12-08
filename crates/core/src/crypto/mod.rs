@@ -423,9 +423,35 @@ pub async fn restore_archive_key_backup(
         .await
         .map_err(|error| Error::Other(format!("Проверка резервной копии прервана: {error}")))??;
     let key = DatabaseKey::from_key(keys.database);
-    crate::storage::Db::validate_backup_database(&directory.join("truemail.db"), &key)
+    let plaintext =
+        crate::storage::Db::validate_backup_database(&directory.join("truemail.db"), &key)
+            .await
+            .map_err(|error| {
+                Error::Crypto(format!("Резервная копия не открывает архив: {error}"))
+            })?;
+    if plaintext {
+        let blobs = directory.join("blobs");
+        let crypto = std::sync::Arc::new(StorageCrypto::from_key(keys.storage));
+        tokio::task::spawn_blocking(move || {
+            if blobs.try_exists()? {
+                let store = crate::storage::BlobStore::new(blobs, crypto)?;
+                let references = store.references()?;
+                if !references.is_empty()
+                    && !references
+                        .iter()
+                        .take(8)
+                        .any(|reference| store.get(reference).is_ok())
+                {
+                    return Err(Error::Crypto(
+                        "Резервная копия не открывает файлы архива".into(),
+                    ));
+                }
+            }
+            Ok(())
+        })
         .await
-        .map_err(|error| Error::Crypto(format!("Резервная копия не открывает архив: {error}")))?;
+        .map_err(|error| Error::Other(format!("Проверка файлов архива прервана: {error}")))??;
+    }
     install_backup_keys(&keys)
 }
 

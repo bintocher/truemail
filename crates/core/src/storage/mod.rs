@@ -115,8 +115,9 @@ const MIN_APP_VERSION_KEY: &str = "min_app_version";
 const MIN_COMPATIBLE_APP_VERSION: &str = "0.2.19";
 
 impl Db {
-    pub(crate) async fn validate_backup_database(path: &Path, key: &DatabaseKey) -> Result<()> {
-        let options = if has_plaintext_sqlite_header(path)? {
+    pub(crate) async fn validate_backup_database(path: &Path, key: &DatabaseKey) -> Result<bool> {
+        let plaintext = has_plaintext_sqlite_header(path)?;
+        let options = if plaintext {
             SqliteConnectOptions::new().filename(path)
         } else {
             encrypted_database_key_options(path, key)
@@ -126,7 +127,7 @@ impl Db {
             .fetch_optional(&mut connection)
             .await?;
         connection.close().await?;
-        Ok(())
+        Ok(plaintext)
     }
 
     /// Открыть/создать базу в data_dir/truemail.db и blob-store в data_dir/blobs.
@@ -243,6 +244,7 @@ impl Db {
         // шагом и на слишком новой базе упал бы техническим текстом раньше
         // любой прикладной проверки.
         self.check_min_app_version().await?;
+        self.preserve_exchange_calendar_cursors().await?;
         sqlx::migrate!("./migrations")
             .run(&self.write_pool)
             .await
@@ -301,6 +303,43 @@ impl Db {
         // recipient-history.md S-002: почтовые контакты прежнего сбора
         // переносятся в историю получателей прикладным шагом миграции.
         self.migrate_mail_contacts_to_history().await?;
+        Ok(())
+    }
+
+    async fn preserve_exchange_calendar_cursors(&self) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        let tables_exist: bool = sqlx::query_scalar(
+            "SELECT count(*)=2 FROM sqlite_schema WHERE type='table'
+               AND name IN ('calendars', '_sqlx_migrations')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if tables_exist {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=75)
+                   AND EXISTS(SELECT 1 FROM pragma_table_info('calendars') WHERE name='sync_token')",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if pending {
+                // Сохраняем старые токены до 0075, даже если процесс остановится
+                // между сбросом и завершающей миграцией 0077.
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS exchange_calendar_cursor_before_0075(
+                        calendar_id INTEGER PRIMARY KEY, sync_token TEXT NOT NULL)",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT OR IGNORE INTO exchange_calendar_cursor_before_0075
+                       SELECT id,sync_token FROM calendars
+                        WHERE url='ews-calendar:calendar' AND sync_token IS NOT NULL",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1468,6 +1507,49 @@ mod tests {
         );
         reopened.close().await;
         std::fs::remove_dir_all(root).expect("remove temp data dir");
+    }
+
+    #[tokio::test]
+    async fn exchange_calendar_cursor_survives_interrupted_migration_0075() {
+        let root = std::env::temp_dir().join(format!("truemail-calendar-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open_with_database_key(
+            &root,
+            Arc::new(StorageCrypto::from_key(random_key())),
+            &DatabaseKey::from_key(random_key()),
+        )
+        .await
+        .unwrap();
+        let mut legacy = sqlx::migrate!("./migrations");
+        legacy
+            .migrations
+            .to_mut()
+            .retain(|migration| migration.version < 75);
+        legacy.run(&db.write_pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO calendars(name,kind,url,sync_token)
+                     VALUES('Exchange','exchange','ews-calendar:calendar','before-upgrade')",
+        )
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+
+        db.preserve_exchange_calendar_cursors().await.unwrap();
+        let mut interrupted = sqlx::migrate!("./migrations");
+        interrupted
+            .migrations
+            .to_mut()
+            .retain(|migration| migration.version <= 75);
+        interrupted.run(&db.write_pool).await.unwrap();
+        db.migrate().await.unwrap();
+
+        let saved: Option<String> = sqlx::query_scalar("SELECT sync_token FROM calendars")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(saved.as_deref(), Some("before-upgrade"));
+        db.close().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
