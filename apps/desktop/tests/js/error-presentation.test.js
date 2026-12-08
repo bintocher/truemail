@@ -581,16 +581,20 @@ test('ручная проверка очищает предупреждение 
   report('1:8',[]);
   assert.equal(entries(app).length,0);
   sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:200});
-  report('1:7',[failure],undefined,100);
+  report('1:7',[failure],undefined,100,failure.kind);
   assert.equal(entries(app).length,0);
   report('1:7',[{kind:'certificate_error',account_id:1}],undefined,250);
-  report('1:7',[failure],undefined,300);
+  report('1:7',[failure],undefined,300,failure.kind);
   assert.equal(entries(app).length,2);
   sync({account_id:1,scope:'mail',status:'ready',mail_finished_at:400});
   assert.equal(entries(app).length,1);
   assert.match(statusText(app),/сертификат/);
   report('1:7',[],undefined,500);
   assert.equal(entries(app).length,0);
+  report('1:7',[{kind:'certificate_error',account_id:1}],undefined,550);
+  report('1:7',[{kind:'storage_busy',account_id:1}],undefined,600);
+  assert.equal(entries(app).length,1);
+  assert.match(statusText(app),/хранилище занято/);
 });
 
 test('частичный успех удаляет прежнюю причину и сохраняет действующее предупреждение', async () => {

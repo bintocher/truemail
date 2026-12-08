@@ -208,7 +208,7 @@ window.finishManualMailRefresh=async function({account_id,folder_id,warnings,err
   if(!pending)return;
   const failures=(warnings||[]).map(warning=>({...warning,account_id}));
   if(error)failures.push({...error,message:error?.message||String(error),account_id});
-  window.reportManualRefreshActivity(key,failures,()=>startManualMailRefresh([account_id],folder_id),finished_at);
+  window.reportManualRefreshActivity(key,failures,()=>startManualMailRefresh([account_id],folder_id),finished_at,error?.kind);
   try{await window.reloadCoreData([account_id]);}
   catch(error){showToast(error);}
   finally{if(pendingManualMailRefresh.get(key)===pending)pendingManualMailRefresh.delete(key);updateFolderRefreshButton();}

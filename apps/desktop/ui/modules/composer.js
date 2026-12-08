@@ -375,11 +375,11 @@ function errorToastItem(error,context={}){
     locale:presented.locale,translations};
 }
 function showApiError(error,context={}){return logActivity(errorToastItem(error,context));}
-window.reportManualRefreshActivity=function(key,failures,retry,finishedAt=Date.now()){
+window.reportManualRefreshActivity=function(key,failures,retry,finishedAt=Date.now(),errorKind){
   const items=failures.filter(failure=>failure.kind!=='mail_queue_busy'||
     finishedAt>=(syncOutcomes.get(`mail:${failure.account_id}`)??-Infinity))
     .map(failure=>errorToastItem(failure,{key,retry}));
-  if(!failures.some(failure=>failure.kind==='mail_queue_busy'||failure.kind==='storage_busy')){
+  if(errorKind!=='mail_queue_busy'&&errorKind!=='storage_busy'){
     const kinds=new Set(items.map(item=>item.kind));
     activityLog=activityModel.removeEntries(activityLog,entry=>entry.key===key&&!kinds.has(entry.kind));
   }
