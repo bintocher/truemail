@@ -19,6 +19,74 @@ use crate::model::*;
 use std::sync::Arc;
 use tokio::sync::Barrier;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuing_a_manual_rule_run_cannot_claim_already_running_work() {
+    let db = open_test_db("race-manual-rule-run").await;
+    let account = seed_account(&db, "me@example.test").await;
+    let inbox = seed_folder(&db, account, "INBOX", "inbox").await;
+    let rule = MailRuleInput {
+        id: "manual-race".into(),
+        name: "Отметить письмо".into(),
+        account_id: Some(account),
+        enabled: true,
+        groups: vec![MailRuleGroup {
+            logic: "all".into(),
+            conditions: vec![MailRuleCondition {
+                field: "sender_address".into(),
+                op: "equals".into(),
+                value: "list@example.test".into(),
+                unit: None,
+                value2: None,
+            }],
+        }],
+        exceptions: Vec::new(),
+        actions: vec![MailRuleAction {
+            kind: "mark_read".into(),
+            folder_id: None,
+            folder_role: None,
+            label_id: None,
+        }],
+        confirm_key: None,
+    };
+    db.save_mail_rule(&rule, false, None).await.unwrap();
+    db.save_discovered_messages(
+        account,
+        &[
+            discovered(1, "list@example.test"),
+            discovered(2, "list@example.test"),
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    let version = db.list_mail_rules().await.unwrap()[0].version;
+    let run: i64 = sqlx::query_scalar(
+        "INSERT INTO mail_rule_runs(folder_ids,rule_versions,max_message_id,state)
+         VALUES(?,?,(SELECT max(id) FROM messages),'running') RETURNING id",
+    )
+    .bind(serde_json::json!([inbox]).to_string())
+    .bind(serde_json::json!([{"id": rule.id, "version": version}]).to_string())
+    .fetch_one(&db.write_pool)
+    .await
+    .unwrap();
+    let already_running = db.continue_mail_rule_run(run).await.unwrap();
+    assert_eq!(already_running.state, "running");
+    assert_eq!(already_running.scanned, 0);
+
+    db.restore_mail_rule_runs().await.unwrap();
+    let (first, second) = tokio::join!(
+        db.continue_mail_rule_run(run),
+        db.continue_mail_rule_run(run)
+    );
+    first.unwrap();
+    second.unwrap();
+    let finished = db.last_mail_rule_run().await.unwrap().unwrap();
+    assert_eq!(finished.state, "done");
+    assert_eq!(finished.scanned, 2);
+    assert_eq!(finished.applied, 2);
+    db.close().await;
+}
+
 async fn seed_account(db: &Db, email: &str) -> i64 {
     sqlx::query_as::<_, (i64,)>(
         "INSERT INTO accounts(uuid, email, provider, backend_kind, auth_kind)

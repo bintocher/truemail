@@ -7392,10 +7392,19 @@ impl Db {
 
     /// Продолжить задание с сохранённого курсора (S-070).
     pub async fn continue_mail_rule_run(&self, run_id: i64) -> Result<MailRuleRunReport> {
-        sqlx::query("UPDATE mail_rule_runs SET state='running', updated_at=datetime('now') WHERE id=? AND state IN ('pending','running')")
+        let claimed = sqlx::query("UPDATE mail_rule_runs SET state='running', updated_at=datetime('now') WHERE id=? AND state='pending'")
             .bind(run_id)
             .execute(&self.write_pool)
             .await?;
+        if claimed.rows_affected() == 0 {
+            let report: MailRuleRunRow = sqlx::query_as(
+                "SELECT id, state, scanned, applied, queued, skipped, remaining FROM mail_rule_runs WHERE id=?",
+            )
+            .bind(run_id)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(report.into());
+        }
         self.run_mail_rule_job(run_id).await
     }
 
