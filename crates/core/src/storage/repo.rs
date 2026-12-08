@@ -7034,24 +7034,14 @@ impl Db {
         // операции. Прочитанные до неё, они дали бы двум одновременным
         // прогонам одну пачку писем и повтор местных действий.
         let mut tx = self.begin_write().await?;
-        let rules: Vec<MailRule> = load_mail_rules_in_tx(&mut tx)
-            .await?
-            .into_iter()
-            .filter(|rule| rule.enabled && rule.state == "ok")
-            .collect();
+        let rules = active_automatic_rules(&mut tx).await?;
         let Some(min_progress) = rules.iter().map(|rule| rule.progress_message_id).min() else {
             return Ok(0);
         };
         // S-061 - S-064: пачка не больше 500 писем, только рабочие папки, без
         // догруженных прокруткой писем и без писем, закрытых прежней стадией.
-        let snapshots = load_rule_snapshots(
-            &mut tx,
-            "m.id>? AND m.backfilled=0 AND m.closed_by_stage IS NULL
-               AND (f.role IS NULL OR f.role NOT IN ('sent','drafts','archive','spam','trash'))",
-            vec![min_progress],
-            500,
-        )
-        .await?;
+        let selection = format!("m.id>? AND {}", automatic_rule_candidates());
+        let snapshots = load_rule_snapshots(&mut tx, &selection, vec![min_progress], 500).await?;
         let mut progress: Vec<i64> = rules.iter().map(|rule| rule.progress_message_id).collect();
         let mut counters = RuleRunCounters::default();
         for snapshot in &snapshots {
@@ -7080,6 +7070,26 @@ impl Db {
         }
         tx.commit().await?;
         Ok(counters.applied as usize)
+    }
+
+    pub(crate) async fn first_message_waiting_for_rules(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<Option<i64>> {
+        let rules = active_automatic_rules(tx).await?;
+        let Some(progress) = rules.iter().map(|rule| rule.progress_message_id).min() else {
+            return Ok(None);
+        };
+        let query = format!(
+            "SELECT min(m.id) FROM messages m JOIN folders f ON f.id=m.folder_id
+             WHERE m.id>? AND coalesce(m.processing_origin_id,m.id)>? AND {}",
+            automatic_rule_candidates()
+        );
+        let pending = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .bind(progress)
+            .bind(progress)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(pending)
     }
 
     /// Применить все подходящие правила к одному письму по его снимку
@@ -10584,6 +10594,23 @@ const FOLDER_ROLES_SQL: &str = "SELECT account_id, role FROM folders";
 /// Правила и их состояние, прочитанные внутри уже открытой неделимой операции.
 /// Чтение из пула чтения до её открытия дало бы двум параллельным прогонам
 /// разных ящиков одну и ту же пачку писем (S-057).
+fn automatic_rule_candidates() -> String {
+    format!(
+        "m.backfilled=0 AND m.closed_by_stage IS NULL AND {}",
+        super::stages::WORKING_FOLDERS
+    )
+}
+
+async fn active_automatic_rules(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<Vec<MailRule>> {
+    Ok(load_mail_rules_in_tx(tx)
+        .await?
+        .into_iter()
+        .filter(|rule| rule.enabled && rule.state == "ok")
+        .collect())
+}
+
 async fn load_mail_rules_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> Result<Vec<MailRule>> {

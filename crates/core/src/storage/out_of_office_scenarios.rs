@@ -523,7 +523,7 @@ async fn a_finally_failed_reply_does_not_silence_the_sender() {
         },
     )
     .await;
-    db.process_out_of_office_stage()
+    db.process_sync_batch_stages()
         .await
         .expect("стадия автоответа");
     let (operation_id,): (i64,) = sqlx::query_as(
@@ -565,7 +565,7 @@ async fn a_finally_failed_reply_does_not_silence_the_sender() {
         },
     )
     .await;
-    db.process_out_of_office_stage()
+    db.process_sync_batch_stages()
         .await
         .expect("вторая стадия автоответа");
     assert_eq!(
@@ -621,7 +621,7 @@ async fn the_unanswered_counter_holds_only_messages_that_would_have_been_answere
         seed_message(&db, account, inbox, uid, seed).await;
         uid += 1;
     }
-    db.process_out_of_office_stage()
+    db.process_sync_batch_stages()
         .await
         .expect("стадия автоответа");
     let (skipped,): (i64,) =
@@ -652,7 +652,7 @@ async fn the_unanswered_counter_holds_only_messages_that_would_have_been_answere
         },
     )
     .await;
-    db.process_out_of_office_stage()
+    db.process_sync_batch_stages()
         .await
         .expect("вторая стадия автоответа");
     let (skipped,): (i64,) =
@@ -666,5 +666,105 @@ async fn the_unanswered_counter_holds_only_messages_that_would_have_been_answere
         queued_replies(&db, account).await.is_empty(),
         "запоздалых ответов программа не рассылает"
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_waiting_absence_stage_checks_settings_after_the_write_lock_is_released() {
+    let db = open_test_db("oof-disable-during-stage").await;
+    let account = seed_account(&db, "me@example.test").await;
+    let inbox = seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    enable_local_absence(&db, account).await;
+    seed_message(
+        &db,
+        account,
+        inbox,
+        1,
+        Incoming {
+            from: "colleague@example.test",
+            message_id: "<question@example.test>",
+            headers_known: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    db.process_sender_policy_stage().await.unwrap();
+    db.process_ignored_conversation_stage().await.unwrap();
+    db.process_sender_sweep_stage().await.unwrap();
+    let mut disable = db.begin_write().await.unwrap();
+    sqlx::query("UPDATE out_of_office_settings SET enabled=0 WHERE account_id=?")
+        .bind(account)
+        .execute(&mut *disable)
+        .await
+        .unwrap();
+
+    {
+        let stage = db.process_out_of_office_stage();
+        tokio::pin!(stage);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut stage)
+                .await
+                .is_err()
+        );
+        disable.commit().await.unwrap();
+        assert_eq!(stage.await.unwrap(), 0);
+    }
+    assert!(queued_replies(&db, account).await.is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn absence_stage_does_not_overtake_a_rule_that_files_the_message() {
+    let db = open_test_db("oof-waits-for-rules").await;
+    let account = seed_account(&db, "me@example.test").await;
+    let inbox = seed_folder(&db, account, "INBOX", Some("inbox")).await;
+    seed_folder(&db, account, "Spam", Some("spam")).await;
+    enable_local_absence(&db, account).await;
+    let rule = MailRuleInput {
+        id: "file-without-reply".into(),
+        name: "Перенести до ответа".into(),
+        account_id: Some(account),
+        enabled: true,
+        groups: vec![MailRuleGroup {
+            logic: "all".into(),
+            conditions: vec![MailRuleCondition {
+                field: "sender_address".into(),
+                op: "equals".into(),
+                value: "sender@example.test".into(),
+                unit: None,
+                value2: None,
+            }],
+        }],
+        exceptions: Vec::new(),
+        actions: vec![MailRuleAction {
+            kind: "spam".into(),
+            folder_id: None,
+            folder_role: None,
+            label_id: None,
+        }],
+        confirm_key: None,
+    };
+    db.save_mail_rule(&rule, false, None).await.unwrap();
+    seed_message(
+        &db,
+        account,
+        inbox,
+        1,
+        Incoming {
+            from: "sender@example.test",
+            message_id: "<file-this@example.test>",
+            headers_known: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    db.process_sender_policy_stage().await.unwrap();
+    db.process_ignored_conversation_stage().await.unwrap();
+    db.process_sender_sweep_stage().await.unwrap();
+
+    assert_eq!(db.process_out_of_office_stage().await.unwrap(), 0);
+    assert!(queued_replies(&db, account).await.is_empty());
+    assert_eq!(db.process_sync_batch_stages().await.unwrap(), 1);
+    assert!(queued_replies(&db, account).await.is_empty());
     db.close().await;
 }

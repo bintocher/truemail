@@ -4279,12 +4279,10 @@ impl AccountManager {
                     ).await {
                         warnings.push(SyncWarning::from_error("Удалённые папки не очищены", &error, None));
                     }
-                    if let Err(error) = self.db.apply_imap_vanished(account.id, &imap.deleted_uids).await {
-                        warnings.push(SyncWarning::from_error("Удаления IMAP не сохранились", &error, None));
-                    }
-                    if let Err(error) = self.db.apply_imap_flag_updates(account.id, &imap.flag_updates).await {
-                        warnings.push(SyncWarning::from_error("Флаги писем не сохранились", &error, None));
-                    }
+                    // При отказе записи позиция не продвигается. Сервер
+                    // должен повторить ту же пачку удалений и флагов.
+                    self.db.apply_imap_vanished(account.id, &imap.deleted_uids).await?;
+                    self.db.apply_imap_flag_updates(account.id, &imap.flag_updates).await?;
                     self.db.reconcile_exact_remote_projections(
                         account.id, &imap.messages, &imap.changed_remote_ids,
                         imap.remote_snapshot.as_deref(), &imap.server_remote_ids,

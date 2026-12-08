@@ -317,15 +317,16 @@ impl Db {
         // Снимок пределов берётся один раз на проход: правила молчания -
         // чистые функции и базу не видят.
         let limits = self.limit_set();
+        // Отключение и постановка ответа пользуются одним писателем.
+        let mut tx = self.begin_write().await?;
         let settings: Vec<(i64, String, String, String, String, String, String)> = sqlx::query_as(
             "SELECT s.account_id, a.email, s.starts_at, s.ends_at, s.internal_text,
                     s.external_text, s.internal_domains
                FROM out_of_office_settings s JOIN accounts a ON a.id=s.account_id
               WHERE s.mode='local' AND s.enabled=1",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        let mut tx = self.begin_write().await?;
         if settings.is_empty() {
             // Курсор двигается и без включённых настроек: иначе первое же
             // включение разобрало бы всю историю писем разом.
@@ -335,16 +336,28 @@ impl Db {
             return Ok(0);
         }
         let cursor = Self::stage_cursor(&mut tx, STAGE_NAME).await?;
+        let mut ready_through = i64::MAX;
+        for stage in [
+            SENDER_POLICY_STAGE_NAME,
+            IGNORED_CONVERSATION_STAGE_NAME,
+            SENDER_SWEEP_STAGE_NAME,
+        ] {
+            ready_through = ready_through.min(Self::stage_cursor(&mut tx, stage).await?);
+        }
+        if let Some(waiting) = Self::first_message_waiting_for_rules(&mut tx).await? {
+            ready_through = ready_through.min(waiting - 1);
+        }
         let batch: Vec<ReplyRow> = sqlx::query_as(
             "SELECT m.id, m.account_id, f.role AS folder_role, m.backfilled, m.closed_by_stage,
                     m.date, m.from_addr, m.subject, m.rfc822_message_id, m.to_addrs, m.cc_addrs,
                     m.reply_to_addrs, m.is_newsletter, m.auto_submitted, m.precedence,
                     m.return_path_empty, m.auto_response_suppress, m.silence_headers_known
                FROM messages m JOIN folders f ON f.id=m.folder_id
-              WHERE m.id>? AND coalesce(m.processing_origin_id,m.id)>? ORDER BY m.id LIMIT ?",
+              WHERE m.id>? AND coalesce(m.processing_origin_id,m.id)>? AND m.id<=? ORDER BY m.id LIMIT ?",
         )
         .bind(cursor)
         .bind(cursor)
+        .bind(ready_through)
         .bind(self.limit(LIMIT_STAGE_BATCH))
         .fetch_all(&mut *tx)
         .await?;
