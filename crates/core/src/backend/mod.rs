@@ -14,11 +14,11 @@ pub(crate) const UNLISTED_FOLDER_CURSOR: &str = "";
 pub use ews::{EwsBackend, EwsTimeouts, OofState, discover_ews_url};
 pub use imap::{
     DiscoveredFlagUpdate, DiscoveredFolder, DiscoveredMessage, FolderSyncCursor, ImapDiscovery,
-    ImapUid, apply_gmail_operation, apply_password_operation, apply_yandex_operation,
-    discover_gmail, discover_gmail_folders, discover_gmail_inbox, discover_password,
-    discover_password_folders, discover_password_inbox, discover_yandex, discover_yandex_folders,
-    discover_yandex_inbox, validate_gmail, validate_password, validate_yandex,
-    wait_for_gmail_change, wait_for_password_change, wait_for_yandex_change,
+    ImapUid, SkippedFolder, apply_gmail_operation, apply_password_operation,
+    apply_yandex_operation, discover_gmail, discover_gmail_folders, discover_gmail_inbox,
+    discover_password, discover_password_folders, discover_password_inbox, discover_yandex,
+    discover_yandex_folders, discover_yandex_inbox, validate_gmail, validate_password,
+    validate_yandex, wait_for_gmail_change, wait_for_password_change, wait_for_yandex_change,
 };
 pub use jmap::{JmapBackend, probe_session_url as probe_jmap_session_url};
 pub use mail_image::fetch_remote_mail_image;
@@ -273,6 +273,19 @@ fn is_disallowed_unsubscribe_ip(ip: std::net::IpAddr) -> bool {
 use crate::Result;
 use crate::model::{Security, ServerConfig};
 use async_trait::async_trait;
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Default)]
+pub struct KnownBackfillMessages<'a> {
+    pub remote_ids: Option<&'a HashSet<String>>,
+    pub imap: Option<KnownImapMessages<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct KnownImapMessages<'a> {
+    pub uidvalidity: Option<u32>,
+    pub uids: &'a HashSet<u32>,
+}
 use std::collections::HashMap;
 
 /// Provider-neutral boundary used by account orchestration. A second provider
@@ -356,7 +369,7 @@ pub trait MailBackend: Send + Sync {
         folder_path: &str,
         before: &str,
         limit: usize,
-        _known_remote_ids: Option<&std::collections::HashSet<String>>,
+        _known: KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
         let _ = (email, credential, folder_path, before, limit);
         Ok(Vec::new())
@@ -486,7 +499,7 @@ impl MailBackend for YandexBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
-        _known_remote_ids: Option<&std::collections::HashSet<String>>,
+        known: KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
         imap::fetch_older_oauth(
             "imap.yandex.com",
@@ -495,6 +508,7 @@ impl MailBackend for YandexBackend {
             folder_path,
             before,
             limit,
+            known.imap,
         )
         .await
     }
@@ -619,9 +633,9 @@ impl MailBackend for GmailBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
-        known_remote_ids: Option<&std::collections::HashSet<String>>,
+        known: KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
-        gmail_api::fetch_older_messages(credential, folder_path, before, limit, known_remote_ids)
+        gmail_api::fetch_older_messages(credential, folder_path, before, limit, known.remote_ids)
             .await
     }
 }
@@ -767,7 +781,7 @@ impl MailBackend for OutlookBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
-        _known_remote_ids: Option<&std::collections::HashSet<String>>,
+        known: KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
         imap::fetch_older_oauth(
             "outlook.office365.com",
@@ -776,6 +790,7 @@ impl MailBackend for OutlookBackend {
             folder_path,
             before,
             limit,
+            known.imap,
         )
         .await
     }
@@ -999,7 +1014,7 @@ impl MailBackend for GenericImapBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
-        _known_remote_ids: Option<&std::collections::HashSet<String>>,
+        known: KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
         imap::fetch_older_password(
             &self.imap.host,
@@ -1011,6 +1026,7 @@ impl MailBackend for GenericImapBackend {
             folder_path,
             before,
             limit,
+            known.imap,
         )
         .await
     }

@@ -1412,14 +1412,14 @@ impl MailBackend for JmapBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
-        known_remote_ids: Option<&std::collections::HashSet<String>>,
+        known: super::KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let session = self.session(credential).await?;
         let account_id = self.mail_account(&session)?;
-        if let Some(known) = known_remote_ids {
+        if let Some(known) = known.remote_ids {
             // Курсор интерфейса основан на Date письма, а JMAP сортирует
             // по receivedAt. Дата также не различает письма одной секунды.
             let page = self
@@ -2033,7 +2033,7 @@ mod tests {
                 "inbox-id",
                 "2026-11-25 12:00:00",
                 10,
-                None,
+                crate::backend::KnownBackfillMessages::default(),
             )
             .await
             .unwrap();
@@ -2046,7 +2046,10 @@ mod tests {
                 "inbox-id",
                 "2026-11-25 12:00:00",
                 10,
-                Some(&known),
+                crate::backend::KnownBackfillMessages {
+                    remote_ids: Some(&known),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();

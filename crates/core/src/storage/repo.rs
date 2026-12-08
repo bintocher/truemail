@@ -3650,6 +3650,24 @@ impl Db {
         .collect())
     }
 
+    pub(crate) async fn folder_backfill_imap_uids(
+        &self,
+        folder_id: i64,
+    ) -> Result<(Option<u32>, std::collections::HashSet<u32>)> {
+        let (generation, pending): (Option<u32>, Option<u32>) =
+            sqlx::query_as("SELECT uidvalidity, pending_uidvalidity FROM folders WHERE id=?")
+                .bind(folder_id)
+                .fetch_one(&self.pool)
+                .await?;
+        if pending.is_some() {
+            return Err(crate::Error::ImapMessageIdentityChanged);
+        }
+        let uids: Vec<u32> = sqlx::query_scalar(
+            "SELECT uid FROM messages WHERE folder_id=? AND (imap_uidvalidity IS NULL OR imap_uidvalidity=?)",
+        ).bind(folder_id).bind(generation).fetch_all(&self.pool).await?;
+        Ok((generation, uids.into_iter().collect()))
+    }
+
     /// Cursor page ordered by `(date DESC, id DESC)`. Unlike OFFSET this stays
     /// stable while IMAP inserts new mail at the top of the folder.
     pub async fn list_messages_page(
@@ -3990,14 +4008,14 @@ impl Db {
         Ok(messages)
     }
 
-    /// Вернуть письма страницы JMAP, включая те, что уже за границей
+    /// Вернуть письма серверной страницы, включая те, что уже за границей
     /// курсора списка по дате и номеру строки. Скрытые письма не выдаём.
     pub(crate) async fn list_backfilled_folder_messages(
         &self,
         folder_id: i64,
-        remote_ids: &[&str],
+        messages: &[crate::backend::DiscoveredMessage],
     ) -> Result<Vec<MessageMeta>> {
-        if remote_ids.is_empty() {
+        if messages.is_empty() {
             return Ok(Vec::new());
         }
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -4007,12 +4025,24 @@ impl Db {
                  AND o.op_kind IN ('move','delete') AND o.status IN ('pending','processing','retry'))
                AND folder_id=",
         );
-        query.push_bind(folder_id).push(" AND remote_id IN (");
-        let mut ids = query.separated(",");
-        for id in remote_ids {
-            ids.push_bind(*id);
+        query.push_bind(folder_id);
+        if messages.iter().any(|message| message.remote_id.is_some()) {
+            query.push(" AND remote_id IN (");
+            let mut ids = query.separated(",");
+            for id in messages
+                .iter()
+                .filter_map(|message| message.remote_id.as_deref())
+            {
+                ids.push_bind(id);
+            }
+        } else {
+            query.push(" AND uid IN (");
+            let mut ids = query.separated(",");
+            for message in messages {
+                ids.push_bind(message.uid);
+            }
         }
-        ids.push_unseparated(") ORDER BY date DESC,id DESC");
+        query.push(") ORDER BY date DESC,id DESC");
         let ids = query.build_query_scalar().fetch_all(&self.pool).await?;
         self.list_messages_by_ids(&ids).await
     }

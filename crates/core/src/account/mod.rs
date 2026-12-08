@@ -497,66 +497,49 @@ pub struct BodyPrefetch {
     pub remaining: usize,
 }
 
-/// Чем закончился проход, в котором часть папок пропущена из-за обрыва связи
-/// (imap-reconnect-resilience.md, S-007 и S-008).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SkippedFolders {
-    /// Пропусков не было.
-    None,
-    /// Часть папок пропущена: письма из остальных сохраняются, пользователь
-    /// видит предупреждение.
-    Warn(String),
-    /// Не прочитана ни одна папка: пустой результат нельзя выдавать за успех.
-    Failed(String),
-}
-
-/// Решение по пропущенным папкам. Вынесено отдельно, чтобы проверять правило
-/// без сети и без базы.
-pub fn skipped_folders_outcome(skipped: &[String], total_folders: usize) -> SkippedFolders {
-    let Some(first) = skipped.first() else {
-        return SkippedFolders::None;
-    };
-    let count = skipped.len();
-    if count >= total_folders {
-        return SkippedFolders::Failed(format!(
-            "связь обрывалась, ни одна папка не прочитана (пропущено {count}, первая: {first})"
-        ));
-    }
-    SkippedFolders::Warn(format!(
-        "Из-за обрыва связи пропущено папок: {count} (первая: {first})"
-    ))
-}
-
-/// Применить решение по пропущенным папкам к проходу синхронизации: частичный
-/// проход продолжается с предупреждением, проход, в котором не прочитана ни
-/// одна папка, заканчивается ошибкой. Пустой результат обрыва нельзя выдавать
-/// за успех: интерфейс показал бы "синхронизировано", а писем не прибавилось
-/// бы вовсе (imap-reconnect-resilience.md, S-007, S-008).
+/// Частичный проход сохраняет прочитанные папки. Для каждой причины
+/// пропуска формируется одно сообщение, даже если пострадало много папок.
 fn apply_skipped_folders(
-    skipped: &[String],
+    skipped: &[crate::backend::SkippedFolder],
     total_folders: usize,
+    backend: &str,
     warnings: &mut Vec<SyncWarning>,
 ) -> Result<()> {
-    match skipped_folders_outcome(skipped, total_folders) {
-        SkippedFolders::None => Ok(()),
-        SkippedFolders::Warn(text) => {
-            warnings.push(SyncWarning::classified(
-                ErrorKind::NetworkUnavailable,
-                text,
-                Some("imap"),
-            ));
-            Ok(())
-        }
-        // Проход, в котором не прочитана ни одна папка, заканчивается отказом,
-        // а не предупреждением: иначе интерфейс показал бы "синхронизировано"
-        // при пустом результате обрыва. Предупреждения при этом не заводим -
-        // причина уже названа самой ошибкой (S-008).
-        SkippedFolders::Failed(text) => Err(crate::Error::classified_backend(
-            "imap-sync",
-            ErrorKind::NetworkUnavailable,
-            text,
-        )),
+    let Some(first) = skipped.first() else {
+        return Ok(());
+    };
+    if skipped.len() >= total_folders {
+        return Err(crate::Error::classified_backend(
+            format!("{backend}-sync"),
+            first.kind,
+            format!(
+                "Ни одна папка не прочитана. Пропущено {}. Первая папка {}.",
+                skipped.len(),
+                first.name
+            ),
+        ));
     }
+    let mut groups = std::collections::BTreeMap::new();
+    for folder in skipped {
+        let (_, _, count) =
+            groups
+                .entry(folder.kind.code())
+                .or_insert((folder.kind, &folder.name, 0));
+        *count += 1;
+    }
+    for (kind, first, count) in groups.into_values() {
+        let reason = match kind {
+            ErrorKind::Timeout => "Сервер не ответил вовремя.",
+            ErrorKind::NetworkUnavailable => "Соединение прервалось.",
+            _ => "Сервер не завершил проверку.",
+        };
+        warnings.push(SyncWarning::classified(
+            kind,
+            format!("{reason} Пропущено папок - {count}, первая - {first}."),
+            Some(backend),
+        ));
+    }
+    Ok(())
 }
 
 /// Результат догрузки старых писем папки: сколько пришло с сервера и какая
@@ -586,88 +569,36 @@ enum MailSyncMode<'a> {
 
 #[cfg(test)]
 mod skipped_folders_tests {
-    //! imap-reconnect-resilience.md, S-006 - S-008.
-    use super::{SkippedFolders, SyncWarning, apply_skipped_folders, skipped_folders_outcome};
+    use super::{ErrorKind, SyncWarning, apply_skipped_folders};
+    use crate::backend::SkippedFolder;
 
-    /// Правило целиком: сколько папок пропущено и сколько их было всего -
-    /// таким проход и объявляется. Слитая граница (count >= total) означает
-    /// пустой проход, выданный за успешный.
-    #[test]
-    fn a_pass_is_named_by_how_many_folders_it_missed() {
-        let cases: [(&str, &[&str], usize, SkippedFolders); 5] = [
-            ("пропусков не было", &[], 5, SkippedFolders::None),
-            (
-                "часть папок",
-                &["INBOX", "Archive"],
-                7,
-                SkippedFolders::Warn(
-                    "Из-за обрыва связи пропущено папок: 2 (первая: INBOX)".into(),
-                ),
-            ),
-            (
-                "все папки",
-                &["INBOX", "Sent"],
-                2,
-                SkippedFolders::Failed(
-                    "связь обрывалась, ни одна папка не прочитана (пропущено 2, первая: INBOX)"
-                        .into(),
-                ),
-            ),
-            (
-                "одна папка из одной",
-                &["INBOX"],
-                1,
-                SkippedFolders::Failed(
-                    "связь обрывалась, ни одна папка не прочитана (пропущено 1, первая: INBOX)"
-                        .into(),
-                ),
-            ),
-            (
-                // Перечень папок успел укоротиться на самом проходе: пропусков
-                // больше, чем папок. Это тот же полностью потерянный проход.
-                "пропущено больше, чем папок",
-                &["INBOX", "Sent", "Archive"],
-                2,
-                SkippedFolders::Failed(
-                    "связь обрывалась, ни одна папка не прочитана (пропущено 3, первая: INBOX)"
-                        .into(),
-                ),
-            ),
-        ];
-        for (name, skipped, total, expected) in cases {
-            let skipped: Vec<String> = skipped.iter().map(|value| value.to_string()).collect();
-            assert_eq!(
-                skipped_folders_outcome(&skipped, total),
-                expected,
-                "случай: {name}"
-            );
+    fn skipped(name: &str, kind: ErrorKind) -> SkippedFolder {
+        SkippedFolder {
+            name: name.into(),
+            kind,
         }
     }
 
-    /// Как решение применяется в самом проходе синхронизации: частичный проход
-    /// продолжается с предупреждением нужного вида, а проход без единой
-    /// прочитанной папки обязан стать ошибкой. Без этого обрыв связи выглядел
-    /// бы успешной синхронизацией, в которой просто "нет новых писем".
     #[test]
-    fn a_pass_without_a_single_folder_fails_instead_of_reporting_success() {
+    fn complete_and_partial_passes_keep_transport_reasons() {
         let mut warnings: Vec<SyncWarning> = Vec::new();
-        apply_skipped_folders(&[], 3, &mut warnings).expect("проход без пропусков успешен");
+        apply_skipped_folders(&[], 3, "imap", &mut warnings).unwrap();
         assert!(warnings.is_empty());
-
-        let partial = vec!["INBOX".to_string()];
-        apply_skipped_folders(&partial, 3, &mut warnings).expect("частичный проход успешен");
-        assert_eq!(warnings.len(), 1);
+        let partial = [
+            skipped("Archive", ErrorKind::Timeout),
+            skipped("Other", ErrorKind::Timeout),
+            skipped("Sent", ErrorKind::NetworkUnavailable),
+        ];
+        apply_skipped_folders(&partial, 4, "imap", &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 2);
         assert_eq!(warnings[0].kind, "network_unavailable");
-        assert_eq!(warnings[0].backend.as_deref(), Some("imap"));
-        assert!(warnings[0].message.contains("INBOX"));
-
-        let all = vec!["INBOX".to_string(), "Sent".to_string()];
-        let error = apply_skipped_folders(&all, 2, &mut warnings)
-            .expect_err("проход без прочитанных папок не может быть успехом");
+        assert_eq!(warnings[1].kind, "timeout");
+        assert!(warnings[1].message.contains("папок - 2, первая - Archive"));
+        warnings.clear();
+        let error = apply_skipped_folders(&partial, 3, "imap", &mut warnings).unwrap_err();
         assert_eq!(error.backend(), Some("imap-sync"));
-        assert!(error.to_string().contains("ни одна папка"));
-        // Отказ прохода не превращается ещё и в предупреждение.
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert!(warnings.is_empty());
     }
 }
 
@@ -771,6 +702,29 @@ mod sync_registry_tests {
             )
             .await;
         assert_eq!(manual.unwrap(), 7);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn archive_scroll_does_not_start_during_mail_or_action_work() {
+        let db = crate::storage::repo::test_storage::open_test_db("archive-scroll-lanes").await;
+        let manager = AccountManager::new((*db).clone());
+        let account: i64 = sqlx::query_scalar(
+            "INSERT INTO accounts(uuid,email,provider,backend_kind,auth_kind)
+             VALUES('archive-scroll','archive@example.test','generic','imap','password') RETURNING id",
+        ).fetch_one(&db.write_pool).await.unwrap();
+        let folder: i64 = sqlx::query_scalar(
+            "INSERT INTO folders(account_id,remote_path,display_name) VALUES(?,'Archive','Archive') RETURNING id",
+        ).bind(account).fetch_one(&db.write_pool).await.unwrap();
+        let work = manager.sync_registry.account(account).await;
+        let mail = work.mail.acquire().await.unwrap();
+        let fetch = || manager.fetch_older_folder_messages(folder, "2026-12-01T00:00:00Z", 30);
+        assert!(matches!(fetch().await, Err(crate::Error::AccountWorkBusy)));
+        drop(mail);
+        let action = work.actions.lock().await;
+        assert!(matches!(fetch().await, Err(crate::Error::AccountWorkBusy)));
+        drop(action);
+        assert!(work.mail.try_acquire().is_ok());
         db.close().await;
     }
 
@@ -2073,7 +2027,31 @@ impl AccountManager {
         before: &str,
         limit: usize,
     ) -> Result<BackfillPage> {
-        let folder = self.db.folder(folder_id).await?;
+        let account_id = self.db.folder(folder_id).await?.account_id;
+        let work = self.sync_registry.account(account_id).await;
+        self.sync_registry
+            .exclusive(account_id, SyncKind::Mail, async {
+                let _actions = work
+                    .actions
+                    .try_lock()
+                    .map_err(|_| crate::Error::AccountWorkBusy)?;
+                let folder = self.db.folder(folder_id).await?;
+                if folder.account_id != account_id {
+                    return Err(crate::Error::AccountWorkBusy);
+                }
+                self.fetch_older_folder_messages_inner(folder, before, limit)
+                    .await
+            })
+            .await
+    }
+
+    async fn fetch_older_folder_messages_inner(
+        &self,
+        folder: crate::model::Folder,
+        before: &str,
+        limit: usize,
+    ) -> Result<BackfillPage> {
+        let folder_id = folder.id;
         let Some(account) = self
             .db
             .list_accounts()
@@ -2087,12 +2065,27 @@ impl AccountManager {
         tracing::info!(folder_id, before, provider = ?account.provider, remote_path = %folder.remote_path, "догрузка: запрос старых писем с сервера");
         let credential = self.mail_credential(&account).await?;
         let backend = Self::mail_backend(&account)?;
-        let known_ids =
-            if account.backend_kind == BackendKind::Jmap || account.provider == Provider::Gmail {
-                Some(self.db.folder_remote_message_ids(folder.id).await?)
+        let (remote_ids, imap) =
+            if account.backend_kind == BackendKind::Imap && account.provider != Provider::Gmail {
+                (
+                    None,
+                    Some(self.db.folder_backfill_imap_uids(folder.id).await?),
+                )
             } else {
-                None
+                (
+                    Some(self.db.folder_remote_message_ids(folder.id).await?),
+                    None,
+                )
             };
+        let known = crate::backend::KnownBackfillMessages {
+            remote_ids: remote_ids.as_ref(),
+            imap: imap
+                .as_ref()
+                .map(|(uidvalidity, uids)| crate::backend::KnownImapMessages {
+                    uidvalidity: *uidvalidity,
+                    uids,
+                }),
+        };
         let received_before = if account.provider == Provider::Gmail {
             let displayed = chrono::DateTime::parse_from_rfc3339(before)
                 .map_err(|_| crate::Error::Other("некорректная дата для догрузки Gmail".into()))?
@@ -2110,16 +2103,28 @@ impl AccountManager {
         } else {
             None
         };
-        let messages = backend
-            .fetch_older_messages(
-                &account.email,
-                &credential,
-                &folder.remote_path,
-                received_before.as_deref().unwrap_or(before),
-                limit,
-                known_ids.as_ref(),
+        let fetched = self
+            .mail_network_read(
+                account.id,
+                MailSyncMode::Manual {
+                    folder_path: Some(&folder.remote_path),
+                },
+                backend.fetch_older_messages(
+                    &account.email,
+                    &credential,
+                    &folder.remote_path,
+                    received_before.as_deref().unwrap_or(before),
+                    limit,
+                    known,
+                ),
             )
-            .await?;
+            .await;
+        if matches!(fetched, Err(crate::Error::ImapMessageIdentityChanged)) {
+            self.db
+                .invalidate_imap_folder(account.id, &folder.remote_path)
+                .await?;
+        }
+        let messages = fetched?;
         tracing::info!(
             folder_id,
             fetched = messages.len(),
@@ -2133,6 +2138,10 @@ impl AccountManager {
                 oldest: self.db.folder_oldest_message_date(folder_id).await?,
                 messages: None,
             });
+        }
+        let current = self.db.folder(folder_id).await?;
+        if current.account_id != folder.account_id || current.remote_path != folder.remote_path {
+            return Err(crate::Error::AccountWorkBusy);
         }
         let count = messages.len();
         // Правила не должны срабатывать на старую переписку, поднятую прокруткой:
@@ -2160,24 +2169,15 @@ impl AccountManager {
             }
         }
         self.db.process_backfill_stages().await?;
-        let visible = if known_ids.is_some() {
-            let remote_ids = messages
-                .iter()
-                .filter_map(|message| message.remote_id.as_deref())
-                .collect::<Vec<_>>();
-            Some(
-                self.db
-                    .list_backfilled_folder_messages(folder_id, &remote_ids)
-                    .await?,
-            )
-        } else {
-            None
-        };
+        let visible = self
+            .db
+            .list_backfilled_folder_messages(folder_id, &messages)
+            .await?;
         tracing::info!(folder_id, count, account = %crate::logging::mask_email(&account.email), "догружены более старые письма папки");
         Ok(BackfillPage {
             fetched: count,
             oldest: self.db.folder_oldest_message_date(folder_id).await?,
-            messages: visible,
+            messages: Some(visible),
         })
     }
 
@@ -2247,18 +2247,30 @@ impl AccountManager {
     /// письма за рамками периода при открытии докачиваются с сервера.
     pub async fn prune_all_caches_on_start(&self) -> Result<()> {
         for account in self.db.list_accounts().await? {
-            if account.retention_days <= 0 {
+            let work = self.sync_registry.account(account.id).await;
+            let _lifecycle = work.lifecycle.read().await;
+            let _mail = work
+                .mail
+                .acquire()
+                .await
+                .expect("account mail lane stays open");
+            let retention_days: Option<i64> =
+                sqlx::query_scalar("SELECT retention_days FROM accounts WHERE id=?")
+                    .bind(account.id)
+                    .fetch_optional(&self.db.pool)
+                    .await?;
+            let Some(retention_days) = retention_days.filter(|days| *days > 0) else {
                 continue;
-            }
+            };
             match self
                 .db
-                .prune_cached_messages(account.id, account.retention_days)
+                .prune_cached_messages(account.id, retention_days)
                 .await
             {
                 Ok(pruned) if pruned > 0 => tracing::info!(
                     account = %crate::logging::mask_email(&account.email),
                     pruned,
-                    retention_days = account.retention_days,
+                    retention_days,
                     "кэш очищен по глубине хранения (старт)"
                 ),
                 Ok(_) => {}
@@ -4262,8 +4274,18 @@ impl AccountManager {
                         Some("imap-status"),
                     ));
                 }
-                // Обрыв связи посреди обхода папок (imap-reconnect-resilience.md).
-                apply_skipped_folders(&imap.skipped_folders, imap.folders.len(), &mut warnings)?;
+                let backend_name = match account.backend_kind {
+                    BackendKind::Ews => "ews",
+                    BackendKind::Jmap => "jmap",
+                    BackendKind::Imap if account.provider == Provider::Gmail => "gmail",
+                    BackendKind::Imap => "imap",
+                };
+                apply_skipped_folders(
+                    &imap.skipped_folders,
+                    imap.folders.len(),
+                    backend_name,
+                    &mut warnings,
+                )?;
                 let save_before_reconcile = account.backend_kind == BackendKind::Jmap;
                 let saved: Result<()> = async {
                     self.db.save_discovered_folders(account.id, &imap.folders).await?;

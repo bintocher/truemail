@@ -1051,7 +1051,7 @@ impl EwsBackend {
             .await
     }
 
-    /// Письма папки строго старше даты `before` (для догрузки при прокрутке).
+    /// Письма папки, не попавшие в локальную копию на границе даты `before`.
     /// Сортировка по убыванию даты - следующие за уже показанными.
     async fn older_messages_in_folder(
         &self,
@@ -1059,26 +1059,40 @@ impl EwsBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
+        known: Option<&HashSet<String>>,
     ) -> Result<Vec<DiscoveredMessage>> {
         // Курсор приходит из даты письма в базе, а она берётся из заголовка Date,
         // то есть из времени отправки. Поэтому и фильтр, и сортировка идут по
         // item:DateTimeSent: по DateTimeReceived шкалы расходились и догрузка то
         // пропускала письма, то возвращала уже показанные.
+        // Сохранённая дата имеет точность до секунды. Включаем всю секунду
+        // курсора и пропускаем уже известные идентификаторы.
+        let before = chrono::DateTime::parse_from_rfc3339(before)
+            .ok()
+            .and_then(|time| time.checked_add_signed(chrono::TimeDelta::seconds(1)))
+            .ok_or_else(|| backend_error("archive", "Некорректная дата курсора Exchange"))?
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339();
         let restriction = format!(
             r#"<m:Restriction><t:IsLessThan><t:FieldURI FieldURI="item:DateTimeSent"/><t:FieldURIOrConstant><t:Constant Value="{}"/></t:FieldURIOrConstant></t:IsLessThan></m:Restriction>"#,
-            escape(before)
+            escape(&before)
         );
-        let body = format!(
-            r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="{}" Offset="0" BasePoint="Beginning"/>{restriction}<m:SortOrder><t:FieldOrder Order="Descending"><t:FieldURI FieldURI="item:DateTimeSent"/></t:FieldOrder></m:SortOrder><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds></m:FindItem>"#,
-            limit,
-            escape(folder_path)
-        );
-        let response = self.soap(password, "FindItem", &body).await?;
-        let ids = parse_item_ids(&response)?;
-        Ok(self
-            .messages_by_ids(password, folder_path, &ids)
-            .await?
-            .messages)
+        let size = limit.clamp(1, 100);
+        let ids = collect_archive_ids(limit, known, |offset| {
+            let body = format!(
+                r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="{size}" Offset="{offset}" BasePoint="Beginning"/>{restriction}<m:SortOrder><t:FieldOrder Order="Descending"><t:FieldURI FieldURI="item:DateTimeSent"/></t:FieldOrder></m:SortOrder><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds></m:FindItem>"#,
+                escape(folder_path)
+            );
+            async move { self.soap(password, "FindItem", &body).await }
+        }).await?;
+        let batch = self.messages_by_ids(password, folder_path, &ids).await?;
+        if !batch.complete {
+            return Err(backend_error(
+                "archive",
+                "Exchange не вернул часть страницы архива",
+            ));
+        }
+        Ok(batch.messages)
     }
 
     async fn folders(&self, password: &str) -> Result<Vec<DiscoveredFolder>> {
@@ -1142,7 +1156,10 @@ impl EwsBackend {
                 Ok(sync) => sync,
                 Err(error) => {
                     tracing::warn!(folder = %folder.display_name, %error, "EWS: инкрементальная синхронизация папки пропущена");
-                    skipped_folders.push(folder.display_name.clone());
+                    skipped_folders.push(super::SkippedFolder {
+                        name: folder.display_name.clone(),
+                        kind: error.kind(),
+                    });
                     continue;
                 }
             };
@@ -1157,7 +1174,10 @@ impl EwsBackend {
                 Ok(messages) => messages,
                 Err(error) => {
                     tracing::warn!(folder=%folder.display_name,error_kind=error.code(),"EWS: не удалось загрузить письма папки");
-                    skipped_folders.push(folder.display_name.clone());
+                    skipped_folders.push(super::SkippedFolder {
+                        name: folder.display_name.clone(),
+                        kind: error.kind(),
+                    });
                     continue;
                 }
             };
@@ -1804,11 +1824,70 @@ fn parse_folders(xml: &str) -> Result<Vec<DiscoveredFolder>> {
 
 fn parse_item_ids(xml: &str) -> Result<Vec<String>> {
     let document = Document::parse(xml).map_err(|error| backend_error("xml", error))?;
-    Ok(document
-        .descendants()
+    Ok(item_ids_under(document.root()))
+}
+
+fn item_ids_under(root: roxmltree::Node<'_, '_>) -> Vec<String> {
+    root.descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "ItemId")
         .filter_map(|node| node.attribute("Id").map(str::to_owned))
-        .collect())
+        .collect()
+}
+
+fn archive_item_page(xml: &str, offset: usize) -> Result<(Vec<String>, Option<usize>)> {
+    let document = Document::parse(xml).map_err(|error| backend_error("xml", error))?;
+    let root = document
+        .descendants()
+        .find(|node| node.has_tag_name("RootFolder"))
+        .ok_or_else(|| backend_error("archive", "Exchange не вернул страницу архива"))?;
+    let next = match root.attribute("IncludesLastItemInRange") {
+        Some("true" | "1") => None,
+        Some("false" | "0") => Some(
+            root.attribute("IndexedPagingOffset")
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|next| *next > offset)
+                .ok_or_else(|| backend_error("archive", "Exchange не продвинул страницу архива"))?,
+        ),
+        _ => {
+            return Err(backend_error(
+                "archive",
+                "Exchange не подтвердил полноту страницы архива",
+            ));
+        }
+    };
+    Ok((item_ids_under(root), next))
+}
+
+async fn collect_archive_ids<F>(
+    limit: usize,
+    known: Option<&HashSet<String>>,
+    mut fetch: impl FnMut(usize) -> F,
+) -> Result<Vec<String>>
+where
+    F: std::future::Future<Output = Result<String>> + Send,
+{
+    let mut ids = Vec::new();
+    let mut selected = HashSet::new();
+    let mut offset = 0;
+    for _ in 0..1000 {
+        let (page, next) = archive_item_page(&fetch(offset).await?, offset)?;
+        let remaining = limit.saturating_sub(ids.len());
+        ids.extend(
+            page.into_iter()
+                .filter(|id| {
+                    known.is_none_or(|known| !known.contains(id)) && selected.insert(id.clone())
+                })
+                .take(remaining),
+        );
+        match next {
+            Some(next) if ids.len() < limit => offset = next,
+            _ => return Ok(ids),
+        }
+    }
+    Err(backend_error(
+        "archive",
+        "Exchange не завершил выдачу архива",
+    ))
 }
 
 fn stable_uid(id: &str) -> u32 {
@@ -3755,9 +3834,9 @@ impl MailBackend for EwsBackend {
         folder_path: &str,
         before: &str,
         limit: usize,
-        _known_remote_ids: Option<&std::collections::HashSet<String>>,
+        known: super::KnownBackfillMessages<'_>,
     ) -> Result<Vec<DiscoveredMessage>> {
-        self.older_messages_in_folder(credential, folder_path, before, limit)
+        self.older_messages_in_folder(credential, folder_path, before, limit, known.remote_ids)
             .await
     }
 }
@@ -3868,6 +3947,37 @@ impl EwsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn archive_scroll_reads_every_exchange_page_at_the_boundary() {
+        let mut known = HashSet::from(["a".to_owned()]);
+        for expected in [vec!["b", "c"], vec!["d", "e"], vec![]] {
+            let mut offsets = Vec::new();
+            let ids = collect_archive_ids(2, Some(&known), |offset| {
+                offsets.push(offset);
+                let xml = match offset {
+                    0 => r#"<RootFolder IncludesLastItemInRange="false" IndexedPagingOffset="2"><Message><ItemId Id="a"/></Message><Message><ItemId Id="b"/></Message></RootFolder>"#,
+                    2 => r#"<RootFolder IncludesLastItemInRange="false" IndexedPagingOffset="4"><Message><ItemId Id="c"/></Message><Message><ItemId Id="d"/></Message></RootFolder>"#,
+                    4 => r#"<RootFolder IncludesLastItemInRange="true"><Message><ItemId Id="e"/></Message></RootFolder>"#,
+                    _ => panic!("Неожиданное смещение {offset}"),
+                };
+                async move { Ok(xml.to_owned()) }
+            }).await.unwrap();
+            assert_eq!(ids, expected);
+            assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+            for id in ids {
+                assert!(known.insert(id));
+            }
+        }
+        assert_eq!(known.len(), 5);
+        assert!(
+            archive_item_page(
+                r#"<RootFolder IncludesLastItemInRange="false" IndexedPagingOffset="2"/>"#,
+                2
+            )
+            .is_err()
+        );
+    }
 
     /// Отказ транспорта Exchange называется словами, а не кодом (#117).
     ///

@@ -2671,6 +2671,7 @@ pub async fn fetch_older_messages(
     before: String,
     limit: Option<i64>,
 ) -> CmdResult<truemail_core::account::BackfillPage> {
+    let _storage = state.storage_work.read().await;
     let core = core(&state).await?;
     Ok(core
         .accounts

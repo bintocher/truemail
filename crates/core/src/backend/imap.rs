@@ -233,6 +233,12 @@ async fn select_qresync<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Se
 }
 
 #[derive(Debug)]
+pub struct SkippedFolder {
+    pub name: String,
+    pub kind: ErrorKind,
+}
+
+#[derive(Debug)]
 pub struct ImapDiscovery {
     pub folders: Vec<DiscoveredFolder>,
     pub messages: Vec<DiscoveredMessage>,
@@ -247,9 +253,8 @@ pub struct ImapDiscovery {
     pub flag_updates: Vec<DiscoveredFlagUpdate>,
     /// Exact expunged UIDs reported by QRESYNC VANISHED, scoped per mailbox.
     pub deleted_uids: Vec<(String, Vec<u32>)>,
-    /// Папки, пропущенные из-за обрыва соединения (S-006 imap-reconnect-resilience.md).
-    /// Пустой вектор означает, что проход обошёл все папки.
-    pub skipped_folders: Vec<String>,
+    /// Причина пропуска каждой папки, определённая в проходе транспорта.
+    pub skipped_folders: Vec<SkippedFolder>,
     pub retain_folder_paths: Vec<String>,
 }
 
@@ -2336,15 +2341,18 @@ async fn discover_with_auth(
     }
     let deadline =
         bounded.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(60));
-    let mut stopped = None;
+    let mut stopped: Option<Error> = None;
     let mut completed_folders = 0;
     for folder in &mut folders {
         let path = folder.remote_path.clone();
         if selected.is_some_and(|selected| selected != path) {
             continue;
         }
-        if stopped.is_some() {
-            skipped_folders.push(path);
+        if let Some(error) = &stopped {
+            skipped_folders.push(SkippedFolder {
+                name: folder.display_name.clone(),
+                kind: error.kind(),
+            });
             continue;
         }
         let folder_started = std::time::Instant::now();
@@ -2423,7 +2431,10 @@ async fn discover_with_auth(
                 // Возвращаем курсор к состоянию до чтения (S-006): пропущенная
                 // папка должна попасть в следующий проход целиком.
                 *folder = before_read;
-                skipped_folders.push(path);
+                skipped_folders.push(SkippedFolder {
+                    name: folder.display_name.clone(),
+                    kind: error.kind(),
+                });
                 if bounded && (error.kind() == ErrorKind::Timeout || connection_lost(&error)) {
                     // После тайм-аута это соединение больше не используется.
                     // Уже прочитанные папки можно сохранить независимо.
@@ -2647,8 +2658,8 @@ fn header_date(fetch: &async_imap::types::Fetch) -> Option<chrono::DateTime<chro
     parse_header_date(fetch.header()?)
 }
 
-async fn fetch_header_dates(
-    session: &mut OAuthSession,
+async fn fetch_header_dates<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut async_imap::Session<S>,
     folder_path: &str,
     uids: &[u32],
     items: &str,
@@ -2666,12 +2677,12 @@ async fn fetch_header_dates(
         .map_err(failed)
 }
 
-/// Отобрать UID писем строго старше курсора. SEARCH отбирает по дню, так что
+/// Отобрать UID писем с датой курсора или старше. SEARCH отбирает по дню, так что
 /// письма дня курсора приходят вместе с более новыми - точную границу проверяем
 /// по заголовку Date (дешёвый FETCH без тела). Возвращает не больше `limit`
 /// самых свежих подходящих; окно расширяется, пока страница не набрана.
-async fn older_than_cursor(
-    session: &mut OAuthSession,
+async fn older_than_cursor<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut async_imap::Session<S>,
     folder_path: &str,
     uids: &[u32],
     cursor: chrono::DateTime<chrono::FixedOffset>,
@@ -2717,7 +2728,7 @@ async fn older_than_cursor(
                     return None;
                 }
                 match header_date(fetch) {
-                    Some(date) if date >= cursor => None,
+                    Some(date) if date > cursor => None,
                     Some(date) => Some((date, uid)),
                     // Заголовок не прочитался - письмо берём: повторная запись
                     // безвредна (save_discovered_messages идемпотентен), потеря
@@ -2744,13 +2755,13 @@ async fn older_than_cursor(
     }
 }
 
-/// Догрузить более старые письма папки (бесконечная прокрутка): письма с датой
-/// строго раньше `before` (ISO 8601), не больше `limit` самых свежих среди них.
-async fn fetch_older_messages(
-    mut session: OAuthSession,
+/// Догрузить ещё не известные письма, включая письма с датой курсора.
+async fn fetch_older_messages<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    mut session: async_imap::Session<S>,
     folder_path: &str,
     before: &str,
     limit: usize,
+    known: Option<super::KnownImapMessages<'_>>,
 ) -> Result<Vec<DiscoveredMessage>> {
     let mailbox = session
         .select(folder_path)
@@ -2759,6 +2770,11 @@ async fn fetch_older_messages(
             backend: "imap-select".into(),
             message: format!("{}: {error}", folder_label(folder_path)),
         })?;
+    if let Some(expected) = known.and_then(|known| known.uidvalidity)
+        && mailbox.uid_validity != Some(expected)
+    {
+        return Err(Error::ImapMessageIdentityChanged);
+    }
     // Курсор приходит с точным временем самого старого показанного письма, а
     // SEARCH сравнивает даты только по дню. Поэтому ищем с запасом - по день
     // курсора включительно, - а точную границу применяем сами по заголовку Date.
@@ -2784,7 +2800,10 @@ async fn fetch_older_messages(
                 message: format!("{}: {error}", folder_label(folder_path)),
             })?,
     };
-    let mut uids = found.into_iter().collect::<Vec<u32>>();
+    let mut uids = found
+        .into_iter()
+        .filter(|uid| known.is_none_or(|known| !known.uids.contains(uid)))
+        .collect::<Vec<u32>>();
     uids.sort_unstable();
     let take = older_than_cursor(&mut session, folder_path, &uids, cursor, limit.max(1)).await?;
     if take.is_empty() {
@@ -2806,9 +2825,13 @@ async fn fetch_older_messages(
             message: error.to_string(),
         })?;
     let mut messages = Vec::new();
+    let mut pending = take.into_iter().collect::<std::collections::HashSet<_>>();
     for fetch in fetched {
         let Some(uid) = fetch.uid else { continue };
         let Some(raw) = fetch.body() else { continue };
+        if !pending.remove(&uid) {
+            continue;
+        }
         let flags: Vec<_> = fetch.flags().collect();
         messages.push(DiscoveredMessage {
             received_at_ms: None,
@@ -2835,6 +2858,12 @@ async fn fetch_older_messages(
         });
     }
     let _ = session.logout().await;
+    if !pending.is_empty() {
+        return Err(Error::Backend {
+            backend: "imap-fetch".into(),
+            message: "Сервер не вернул часть запрошенной страницы архива".into(),
+        });
+    }
     Ok(messages)
 }
 
@@ -2846,12 +2875,13 @@ async fn fetch_older_with_reconnect(
     folder_path: &str,
     before: &str,
     limit: usize,
+    known: Option<super::KnownImapMessages<'_>>,
 ) -> Result<Vec<DiscoveredMessage>> {
     let mut reconnects = 0usize;
     let mut attempt = 0usize;
     loop {
         let session = connect_with_reconnect(&auth, &mut reconnects).await?;
-        match fetch_older_messages(session, folder_path, before, limit).await {
+        match fetch_older_messages(session, folder_path, before, limit, known).await {
             Ok(messages) => return Ok(messages),
             Err(error) => {
                 if !connection_lost(&error)
@@ -2881,6 +2911,7 @@ pub async fn fetch_older_oauth(
     folder_path: &str,
     before: &str,
     limit: usize,
+    known: Option<super::KnownImapMessages<'_>>,
 ) -> Result<Vec<DiscoveredMessage>> {
     fetch_older_with_reconnect(
         ImapAuth::OAuth {
@@ -2891,6 +2922,7 @@ pub async fn fetch_older_oauth(
         folder_path,
         before,
         limit,
+        known,
     )
     .await
 }
@@ -2905,6 +2937,7 @@ pub async fn fetch_older_password(
     folder_path: &str,
     before: &str,
     limit: usize,
+    known: Option<super::KnownImapMessages<'_>>,
 ) -> Result<Vec<DiscoveredMessage>> {
     fetch_older_with_reconnect(
         ImapAuth::Password {
@@ -2918,6 +2951,7 @@ pub async fn fetch_older_password(
         folder_path,
         before,
         limit,
+        known,
     )
     .await
 }
@@ -3043,6 +3077,102 @@ fn encode_modified_utf7(value: &str) -> String {
 mod manual_refresh_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn manual_folder_deadline_keeps_timeout_as_the_cause() {
+        let error = manual_imap_read(
+            Some(tokio::time::Instant::now()),
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        let disconnected =
+            Error::classified_backend("imap", ErrorKind::NetworkUnavailable, "Соединение прервано");
+        let error = manual_imap_read(None, async { Err::<(), _>(disconnected) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NetworkUnavailable);
+    }
+
+    #[tokio::test]
+    async fn archive_scroll_reads_every_message_with_the_same_date_once() {
+        use std::collections::HashSet;
+
+        let date = "Date: Tue, 8 Dec 2026 10:00:00 +0000\r\n\r\n";
+        let mut known = HashSet::from([5]);
+        for expected in [2, 2, 0] {
+            let (client, server) = tokio::io::duplex(8192);
+            let server = tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(server);
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"* OK Test IMAP\r\n").await.unwrap();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let (tag, command) = line.split_once(' ').unwrap();
+                    let response = match command {
+                        command if command.starts_with("LOGIN ") => String::new(),
+                        "SELECT \"Archive\"" => {
+                            "* 5 EXISTS\r\n* OK [UIDVALIDITY 7] Valid\r\n".to_owned()
+                        }
+                        command if command.starts_with("UID SEARCH SENTBEFORE ") => {
+                            "* SEARCH 1 2 3 4 5\r\n".to_owned()
+                        }
+                        command if command.starts_with("UID FETCH ") => {
+                            let (uids, items) = command
+                                .trim_start_matches("UID FETCH ")
+                                .split_once(' ')
+                                .unwrap();
+                            let mut response = String::new();
+                            for range in uids.split(',') {
+                                let (start, end) = range.split_once(':').unwrap_or((range, range));
+                                for uid in
+                                    start.parse::<u32>().unwrap()..=end.parse::<u32>().unwrap()
+                                {
+                                    let section = if items.contains("HEADER.FIELDS") {
+                                        "BODY[HEADER.FIELDS (DATE)]"
+                                    } else {
+                                        "BODY[]"
+                                    };
+                                    response.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS () {section} {{{}}}\r\n{date})\r\n", date.len()));
+                                }
+                            }
+                            response
+                        }
+                        "LOGOUT" => "* BYE Done\r\n".to_owned(),
+                        _ => panic!("Неожиданная команда IMAP {command}"),
+                    };
+                    write
+                        .write_all(format!("{response}{tag} OK Done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    if command == "LOGOUT" {
+                        break;
+                    }
+                }
+            });
+            let mut client = async_imap::Client::new(client);
+            client.read_response().await.unwrap();
+            let session = client.login("owner", "test").await.unwrap();
+            let page = fetch_older_messages(
+                session,
+                "Archive",
+                "2026-12-08T10:00:00Z",
+                2,
+                Some(super::super::KnownImapMessages {
+                    uidvalidity: Some(7),
+                    uids: &known,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.len(), expected);
+            for message in page {
+                assert!(known.insert(message.uid));
+            }
+            server.await.unwrap();
+        }
+        assert_eq!(known.len(), 5);
+    }
 
     #[tokio::test]
     async fn a_sent_copy_losing_its_append_confirmation_is_uncertain() {
