@@ -2000,6 +2000,7 @@ impl StorageInstallation {
 
     async fn finish(
         mut self,
+        app: &AppHandle,
         state: &AppState,
         path: &std::path::Path,
         core: Core,
@@ -2016,6 +2017,7 @@ impl StorageInstallation {
         self.new_keys = false;
         drop(current);
         spawn_charset_repair(core);
+        schedule_start_realtime(app);
         Ok(())
     }
 }
@@ -2087,6 +2089,7 @@ mod storage_installation_tests {
 
 #[tauri::command]
 pub async fn initialize_storage(
+    app: AppHandle,
     state: State<'_, AppState>,
     data_dir: String,
     locale: String,
@@ -2120,7 +2123,7 @@ pub async fn initialize_storage(
         initialized.db.close().await;
         return Err(error.into());
     }
-    installation.finish(&state, &path, initialized).await
+    installation.finish(&app, &state, &path, initialized).await
 }
 
 #[tauri::command]
@@ -2154,6 +2157,7 @@ pub async fn export_key_backup(
 
 #[tauri::command]
 pub async fn restore_key_backup(
+    app: AppHandle,
     state: State<'_, AppState>,
     data_dir: String,
     backup_path: String,
@@ -2193,7 +2197,7 @@ pub async fn restore_key_backup(
             ),
         })?;
     crate::window_behavior::load_settings(&state, &opened.db).await;
-    installation.finish(&state, &data_dir, opened).await
+    installation.finish(&app, &state, &data_dir, opened).await
 }
 
 #[tauri::command]
@@ -4600,6 +4604,7 @@ async fn restart_storage_tasks(app: &AppHandle, state: &AppState, path: &std::pa
         "truemail-storage-moved",
         path.to_string_lossy().into_owned(),
     );
+    schedule_start_realtime(app);
 }
 
 #[tauri::command]
@@ -5100,7 +5105,20 @@ async fn spawn_auxiliary_account(
     });
 }
 
-/// Запускает по одному постоянному IMAP IDLE-наблюдателю на аккаунт.
+pub(crate) fn schedule_start_realtime(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if state.core.read().await.is_none() {
+            return;
+        }
+        if let Err(error) = start_realtime(app.clone(), state).await {
+            tracing::warn!(error = %error.safe_message(), "не удалось запустить фоновые задачи почты");
+        }
+    });
+}
+
+/// Запускает проверку почты и обработчики очереди по одному разу на ящик.
 #[tauri::command]
 pub async fn start_realtime(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let _storage = state.storage_work.read().await;
@@ -6947,6 +6965,7 @@ async fn spawn_initial_mail_sync(
     {
         return;
     }
+    schedule_start_realtime(app);
     spawn_auxiliary_account(app, state, &core, account.clone()).await;
     let mut syncing = state.syncing.lock().await;
     if !syncing.insert(account.id) {

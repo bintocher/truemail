@@ -63,10 +63,10 @@ function createClock() {
 
 // Ответы ядра на команды, которые мост зовёт при запуске. Счётчик обращений
 // нужен только двум командам фоновых циклов, остальным хватает пустого ответа.
-function createCore() {
+function createCore(ready) {
   const calls = {release_due_snoozes: 0, sync_accounts: 0};
   const answers = {
-    bootstrap_status: () => ({ready: true, data_dir: 'C:/truemail'}),
+    bootstrap_status: () => ({ready, data_dir: 'C:/truemail'}),
     list_accounts: () => [{id: 1, email: 'me@example.test'}],
     all_settings: () => ({onboarding_completed: 'true'}),
     list_folders: () => [],
@@ -88,10 +88,10 @@ function createCore() {
 
 // Мост целиком: своих экспортов у него нет, поэтому проверяется он так же, как
 // работает в окне - выполнением файла.
-function loadBridge(limitValues) {
+function loadBridge(limitValues, ready = true) {
   applyTestLimits(limitValues);
   const clock = createClock();
-  const core = createCore();
+  const core = createCore(ready);
   const documentStub = {
     hidden: false,
     visibilityState: 'visible',
@@ -138,6 +138,24 @@ function loadBridge(limitValues) {
 async function saveLimit(key, value) {
   await limits.saveLimit({setLimitSetting: async (_key, saved) => saved}, key, value);
 }
+
+test('фоновые циклы начинают работу после первой настройки без перезагрузки окна', async () => {
+  const {clock, core, context} = loadBridge({
+    [limits.KEYS.snoozeReleaseSeconds]: 60,
+    [limits.KEYS.backgroundSyncMinutes]: 1,
+  }, false);
+  await clock.drain();
+  assert.equal(core.calls.sync_accounts, 0);
+
+  await context.reloadCoreData();
+  await context.reloadCoreData();
+  assert.equal(core.calls.sync_accounts, 1);
+  assert.equal(core.calls.release_due_snoozes, 1);
+
+  await clock.advance(60000);
+  assert.equal(core.calls.sync_accounts, 2);
+  assert.equal(core.calls.release_due_snoozes, 2);
+});
 
 test('S-008, S-014: укороченный срок возврата отложенных писем действует со следующего прохода', async () => {
   const {clock, core} = loadBridge({

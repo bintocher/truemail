@@ -165,7 +165,6 @@ window.corePageSize = null;
     syncAccounts: () => invoke("sync_accounts"),
     refreshMailAccount: (accountId, folderId) => invoke("refresh_mail_account", { accountId, folderId }),
     syncAuxiliaryAccounts: () => invoke("sync_auxiliary_accounts"),
-    startRealtime: () => invoke("start_realtime"),
     // Ключ запроса отправки: повторное нажатие "Отправить" узнаётся по нему и
     // второй операции не создаёт (specs/undo-send.md, S-053).
     sendMessage: (request, requestKey, draftId) => invoke("send_message", { request, requestKey, draftId }),
@@ -409,7 +408,6 @@ window.corePageSize = null;
     changedMailAccounts.clear();
     window.resetManualMailRefresh?.();
     await window.reloadCoreData?.();
-    await window.tm.startRealtime();
   }).catch(console.error);
 
   async function reloadFolderPages(folderId, loadedCount) {
@@ -428,6 +426,31 @@ window.corePageSize = null;
   }
 
   const knownFolders = new Map();
+  let backgroundLoopsStarted = false;
+  function startBackgroundLoops() {
+    if (backgroundLoopsStarted) return;
+    backgroundLoopsStarted = true;
+    const releaseSnoozed = async () => {
+      const released = await window.tm.releaseDueSnoozes();
+      if (released) {
+        (await window.tm.listAccounts()).forEach(account => changedMailAccounts.add(account.id));
+        scheduleReload(0);
+      }
+    };
+    releaseSnoozed().catch(console.error);
+    window.tm.syncAccounts().catch(console.error);
+    window.tm.syncAuxiliaryAccounts().catch(console.error);
+    // Интервалы читаются перед каждым проходом. Настройки действуют без перезапуска.
+    window.limitsModel.startLimitLoop(window.limitsModel.KEYS.snoozeReleaseSeconds,
+      releaseSnoozed, { timers: window });
+    window.limitsModel.startLimitLoop(window.limitsModel.KEYS.backgroundSyncMinutes,
+      () => Promise.allSettled([window.tm.syncAccounts(), window.tm.syncAuxiliaryAccounts()]),
+      { scale: 60 * 1000, timers: window });
+    document.addEventListener("visibilitychange", () => {
+      // При возврате в окно список и положение прокрутки остаются текущими.
+      if (document.visibilityState === "visible") window.tm.syncAuxiliaryAccounts().catch(console.error);
+    });
+  }
   async function loadMailData(accounts, accountIds, initial = false) {
     const epoch = dataEpoch;
     const ids = new Set(accountIds);
@@ -449,6 +472,7 @@ window.corePageSize = null;
       return;
     }
     window.renderCoreAccounts?.(accounts, allFolders, pages.flat(), null, null, [], ids, {folderIds, initial, full: !ids.size});
+    if (accounts.length) startBackgroundLoops();
     if (!initial) await window.refreshPinnedForView?.(true);
   }
   async function loadFirstMailPage(accounts) {
@@ -583,48 +607,6 @@ window.corePageSize = null;
       // поэтому очередь остаётся в ядре, а забирает её finishOnboarding.
       window.tmComposerReady = onboardingCompleted === "true" && accounts.length > 0;
       window.consumePendingAttachments();
-      if (accounts.length) {
-        const releaseSnoozed = async () => {
-          const released = await window.tm.releaseDueSnoozes();
-          if (released) {
-            (await window.tm.listAccounts()).forEach(account => changedMailAccounts.add(account.id));
-            scheduleReload(0);
-          }
-        };
-        releaseSnoozed().catch(console.error);
-        // Срок между проверками отложенных писем - настройка ядра, а не число
-        // здесь. Цикл спрашивает её перед каждым оборотом: записанное значение
-        // действует со следующего прохода, без перезапуска программы
-        // (configurable-limits.md, S-008, S-014).
-        window.limitsModel.startLimitLoop(
-          window.limitsModel.KEYS.snoozeReleaseSeconds,
-          releaseSnoozed,
-          { timers: window },
-        );
-        window.tm.startRealtime().catch(console.error);
-        window.tm.syncAccounts().catch(console.error);
-        window.tm.syncAuxiliaryAccounts().catch(console.error);
-        // DAV не имеет push-канала: обновляем календарь и контакты отдельно,
-        // не перекачивая почту. Письма Yandex приходят через постоянный IMAP IDLE.
-        // Gmail проверяет новые ID каждые 25 секунд, а этот проход подхватывает
-        // изменения ярлыков/удаления, которые не создали новое входящее письмо.
-        // Срок между проходами - настройка ядра, а не число здесь, и читается
-        // он перед каждым оборотом (configurable-limits.md, S-008, S-014).
-        window.limitsModel.startLimitLoop(
-          window.limitsModel.KEYS.backgroundSyncMinutes,
-          () => Promise.allSettled([window.tm.syncAccounts(), window.tm.syncAuxiliaryAccounts()]),
-          { scale: 60 * 1000, timers: window },
-        );
-        document.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "visible") {
-            // Только фоновая синхронизация. Полную перезагрузку списка тут НЕ
-            // делаем: она сбрасывала список на первую страницу и теряла и
-            // догруженные письма, и позицию прокрутки при возврате в окно
-            // (alt-tab). Новые письма подтянет realtime и периодический sync.
-            window.tm.syncAuxiliaryAccounts().catch(console.error);
-          }
-        });
-      }
     } catch (e) {
       console.error("truemail bridge:", e);
     }

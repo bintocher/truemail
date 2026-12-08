@@ -1538,7 +1538,7 @@ document.getElementById('accountOauthStart').onclick=async()=>{
     if(!window.isSettingsConnectAttemptCurrent?.(attempt))return;
     setConnectBusy(button,null,null,false);
     setConnectWaitCancellable('accountOauthCancel',null);
-    if(pending.mode==='connected'&&pending.connected){const connected=pending.connected;status.textContent=connected.warnings?.length?connectedWarningText(connected):L('Аккаунт подключён.','Account connected.');status.dataset.kind=connected.warnings?.length?'warning':'success';setTimeout(async()=>{closeAccountWizard();await window.reloadCoreData?.();await window.tm?.startRealtime();showView('mailView');},connected.warnings?.length?2500:300);return;}
+    if(pending.mode==='connected'&&pending.connected){const connected=pending.connected;status.textContent=connected.warnings?.length?connectedWarningText(connected):L('Аккаунт подключён.','Account connected.');status.dataset.kind=connected.warnings?.length?'warning':'success';setTimeout(async()=>{closeAccountWizard();await window.reloadCoreData?.();showView('mailView');},connected.warnings?.length?2500:300);return;}
     if(pending.mode==='password'){showPasswordConnection(pending.password_config);status.textContent=L('Проверьте серверы и введите пароль приложения или почтовый пароль.','Check the servers and enter an app password or mail password.');return;}
     // S-009: команда перешла к ожиданию кода - кнопка освобождается, а
     // заметная область показывает отдельное подтверждённое состояние.
@@ -1572,7 +1572,7 @@ document.getElementById('accountPasswordConfirm').onclick=async()=>{
     if(!window.isSettingsConnectAttemptCurrent?.(attempt))return;
     setConnectBusy(button,null,null,false);
     status.textContent=connected.warnings?.length?connectedWarningText(connected):L('Аккаунт подключён.','Account connected.');status.dataset.kind=connected.warnings?.length?'warning':'success';
-    setTimeout(async()=>{closeAccountWizard();await window.reloadCoreData?.();await window.tm?.startRealtime();showView('mailView');},connected.warnings?.length?2500:300);
+    setTimeout(async()=>{closeAccountWizard();await window.reloadCoreData?.();showView('mailView');},connected.warnings?.length?2500:300);
   }catch(error){
     await refreshAccountsAndComposerReadiness();
     if(!window.isSettingsConnectAttemptCurrent?.(attempt))return;
@@ -1589,7 +1589,7 @@ document.getElementById('accountOauthConfirm').onclick=async()=>{
     if(!window.isSettingsConnectAttemptCurrent?.(attempt))return;
     setConnectBusy(button,null,null,false);
     status.textContent=connected.warnings?.length?connectedWarningText(connected):L('Аккаунт подключён.','Account connected.');status.dataset.kind=connected.warnings?.length?'warning':'success';
-    setTimeout(async()=>{closeAccountWizard();await window.reloadCoreData?.();await window.tm?.startRealtime();showView('mailView');},connected.warnings?.length?2500:300);
+    setTimeout(async()=>{closeAccountWizard();await window.reloadCoreData?.();showView('mailView');},connected.warnings?.length?2500:300);
   }
   catch(e){
     await refreshAccountsAndComposerReadiness();

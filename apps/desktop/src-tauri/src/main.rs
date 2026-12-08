@@ -536,6 +536,7 @@ fn run() -> anyhow::Result<()> {
                 let _ = window.set_ignore_cursor_events(true);
                 commands::position_notify_window(app.handle());
             }
+            commands::schedule_start_realtime(app.handle());
 
             // Не задерживаем старт и не пугаем сетевой ошибкой: при появлении
             // подписанного релиза UI сам предложит установить новую версию.
