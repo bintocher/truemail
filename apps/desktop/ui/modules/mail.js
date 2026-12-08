@@ -378,8 +378,7 @@ function mailWebUrl(value){
 
 function safeMailto(value){return /^mailto:[^\x00-\x20]+$/i.test(value)?value:null;}
 
-async function renderHtmlMessage(container,html,sender,stillCurrent){
-  const normalizedSender=String(sender||'').trim().toLocaleLowerCase();
+async function renderHtmlMessage(container,html,messageId,stillCurrent){
   if(stillCurrent&&!stillCurrent())return;
   const root=parseInert(html);
   let blocked=false;
@@ -432,7 +431,7 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
         if(mailRasterData.test(src))node.setAttribute('src',src);
         else {
           const address=mailWebUrl(src)||mailWebUrl(srcset.trim().split(/\s+|,/)[0]);
-          if(address&&normalizedSender&&window.tm?.fetchMailImage&&external.length<12){
+          if(address&&Number.isInteger(messageId)&&window.tm?.fetchMailImages&&external.length<12){
             blocked=true;
             node.dataset.mailImage=String(external.length);
             external.push(address.toString());
@@ -449,20 +448,21 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
   sanitize(root);
   if(stillCurrent&&!stillCurrent())return;
   container.classList.add('html');
-  let notice=null;
-  if(blocked&&normalizedSender){
+  let notice=null,noticeText=null,loadImages=null;
+  const imageButtons=[];
+  if(blocked){
     notice=document.createElement('div');notice.className='blocked';
-    const text=document.createElement('span');text.textContent=L('Внешние изображения заблокированы для защиты от отслеживания.','Remote images are blocked to prevent tracking.');
-    const button=document.createElement('button');button.type='button';button.textContent=L('Показывать изображения этого отправителя','Always show images from this sender');
-    button.onclick=async()=>{
-      button.disabled=true;
-      try{
-        await window.tm.setImageSenderTrusted(normalizedSender,true);
-        if(stillCurrent&&!stillCurrent())return;
-        container.replaceChildren();await renderHtmlMessage(container,html,sender,stillCurrent);
-      }catch(error){showToast(error);button.disabled=false;}
-    };
-    notice.append(text,button);container.appendChild(notice);
+    noticeText=document.createElement('span');noticeText.textContent=L('Внешние изображения заблокированы для защиты от отслеживания.','Remote images are blocked to prevent tracking.');
+    notice.appendChild(noticeText);
+    if(external.length){
+      for(const [label,remember] of [[L('Показать в этом письме','Show in this message'),false],
+          [L('Запомнить отправителя','Remember sender'),true]]){
+        const button=document.createElement('button');button.type='button';button.textContent=label;button.disabled=true;
+        button.onclick=()=>loadImages?.(true,remember);
+        notice.appendChild(button);imageButtons.push(button);
+      }
+    }
+    container.appendChild(notice);
   }
   const frame=document.createElement('iframe');
   frame.className='mail-html-frame';
@@ -476,21 +476,32 @@ async function renderHtmlMessage(container,html,sender,stillCurrent){
       const resize=()=>{frame.style.height=`${Math.max(120,doc.documentElement.scrollHeight+8)}px`;};
       resize();bindFrameNavigationKeys(doc);bindExternalLinks(doc);
       if(!external.length||(stillCurrent&&!stillCurrent()))return;
-      const trusted=await window.tm?.imageSenderTrusted?.(normalizedSender).catch(()=>false);
-      if(!trusted||!frame.isConnected||(stillCurrent&&!stillCurrent()))return;
-      notice?.remove();
-      for(const node of doc.querySelectorAll('img[data-mail-image]')){
-        const url=external[Number(node.dataset.mailImage)];
-        node.removeAttribute('data-mail-image');
-        if(!url)continue;
-        window.tm.fetchMailImage(normalizedSender,url).then(data=>{
-          if(!frame.isConnected||(stillCurrent&&!stillCurrent())||!mailRasterData.test(data))return;
-          node.addEventListener('load',resize,{once:true});
-          node.setAttribute('src',data);
-        }).catch(()=>{
-          if(!node.getAttribute('alt'))node.setAttribute('alt',L('Не удалось загрузить изображение','Could not load image'));
-        });
-      }
+      const current=()=>frame.isConnected&&(!stillCurrent||stillCurrent());
+      let busy=false;
+      loadImages=async(once,remember=false)=>{
+        if(busy||!current())return;
+        busy=true;imageButtons.forEach(button=>{button.disabled=true;});
+        try{
+          if(remember&&!await window.tm.rememberMailImageSender(messageId)){
+            if(current())noticeText.textContent=L('Адрес отправителя не подтверждён. Изображения можно показать для этого письма.','The sender could not be verified. You can show images for this message.');
+            return;
+          }
+          if(!current())return;
+          const images=await window.tm.fetchMailImages(messageId,external,once);
+          if(!Array.isArray(images)||!current())return;
+          let loaded=false;
+          for(const node of doc.querySelectorAll('img[data-mail-image]')){
+            const data=images[Number(node.dataset.mailImage)];
+            if(mailRasterData.test(data)){
+              node.removeAttribute('data-mail-image');node.addEventListener('load',resize,{once:true});
+              node.setAttribute('src',data);loaded=true;
+            }else if(!node.getAttribute('alt'))node.setAttribute('alt',L('Не удалось загрузить изображение','Could not load image'));
+          }
+          if(loaded)notice?.remove();
+        }catch(error){if(once&&current())showToast(error);}
+        finally{busy=false;imageButtons.forEach(button=>{button.disabled=false;});}
+      };
+      await loadImages(false);
     }catch(_){frame.style.height='480px';}
   };
   container.appendChild(frame);
@@ -963,7 +974,7 @@ async function showMessage(message){
       }
     }
     if(full.body_html){
-      await renderHtmlMessage(content,full.body_html,full.meta.from?.email,stillCurrent);
+      await renderHtmlMessage(content,full.body_html,full.meta.id,stillCurrent);
     }else if(full.body_fetched!==false||full.body_text){
       const text=document.createElement('div');text.className='mail-plain-text';
       text.textContent=full.body_text||full.meta.preview||'';

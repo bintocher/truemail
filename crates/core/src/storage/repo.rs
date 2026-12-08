@@ -5234,12 +5234,19 @@ impl Db {
                 .bind(message_id)
                 .fetch_one(&self.pool)
                 .await?;
-        let raw = raw_ref
-            .as_deref()
-            .map(|reference| self.blobs.get(reference))
-            .transpose()?
-            .ok_or_else(|| crate::Error::Other("исходник письма недоступен".into()))?;
-        Ok(raw)
+        let reference =
+            raw_ref.ok_or_else(|| crate::Error::Other("исходник письма недоступен".into()))?;
+        let blobs = self.blobs.clone();
+        self.message_file_task(move || blobs.get(&reference)).await
+    }
+
+    pub async fn message_image_source(
+        &self,
+        message_id: i64,
+    ) -> Result<crate::backend::MailImageSource> {
+        let raw = self.message_raw_bytes(message_id).await?;
+        self.message_parse_task(move || crate::backend::MailImageSource::parse(raw))
+            .await
     }
 
     /// Извлечь содержимое вложения по индексу (Attachment.id) из raw-MIME письма.

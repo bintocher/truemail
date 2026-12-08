@@ -206,9 +206,8 @@ window.corePageSize = null;
     setSetting: (key, value) => invoke("set_setting", { key, value }),
     listKeybindings: () => invoke("list_keybindings"),
     setKeybinding: (action, combo) => invoke("set_keybinding", { action, combo }),
-    imageSenderTrusted: (sender) => invoke("image_sender_trusted", { sender }),
-    setImageSenderTrusted: (sender, allow) => invoke("set_image_sender_trusted", { sender, allow }),
-    fetchMailImage: (sender, url) => invoke("fetch_mail_image", { sender, url }),
+    fetchMailImages: (messageId, urls, allowOnce) => invoke("fetch_mail_images", { messageId, urls, allowOnce }),
+    rememberMailImageSender: (messageId) => invoke("remember_mail_image_sender", { messageId }),
     allSettings: () => invoke("all_settings"),
     // Пределы приходят из ядра вместе с границами и подписями: в интерфейсе
     // своих чисел нет, иначе копии расходятся и отказ ядра нечем объяснить.

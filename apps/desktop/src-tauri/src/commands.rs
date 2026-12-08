@@ -6951,40 +6951,68 @@ pub async fn set_keybinding(
 }
 
 #[tauri::command]
-pub async fn image_sender_trusted(state: State<'_, AppState>, sender: String) -> CmdResult<bool> {
-    Ok(core(&state).await?.db.image_sender_trusted(&sender).await?)
-}
-
-#[tauri::command]
-pub async fn fetch_mail_image(
+pub async fn fetch_mail_images(
     state: State<'_, AppState>,
-    sender: String,
-    url: String,
-) -> CmdResult<String> {
+    message_id: i64,
+    urls: Vec<String>,
+    allow_once: bool,
+) -> CmdResult<Option<Vec<Option<String>>>> {
     use base64::Engine as _;
-    if !core(&state).await?.db.image_sender_trusted(&sender).await? {
-        return Err(api_error(
-            "Для этого отправителя внешние изображения запрещены",
-        ));
+    const LIMIT: usize = 12;
+    if urls.len() > LIMIT {
+        return Err(api_error("Запрошено слишком много изображений"));
     }
-    let (kind, bytes) = truemail_core::backend::fetch_remote_mail_image(&url).await?;
-    Ok(format!(
-        "data:{kind};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    let storage = state.storage_work.read().await;
+    let core = core(&state).await?;
+    let source = core.db.message_image_source(message_id).await?;
+    if !allow_once
+        && (!core.db.image_sender_trusted(source.sender()).await?
+            || !source.sender_verified().await)
+    {
+        return Ok(None);
+    }
+    drop(storage);
+    let mut result = vec![None; urls.len()];
+    let mut requests = tokio::task::JoinSet::new();
+    for (index, url) in urls.into_iter().enumerate() {
+        if source.contains_url(&url) {
+            requests.spawn(async move {
+                let data = truemail_core::backend::fetch_remote_mail_image(&url)
+                    .await
+                    .ok()
+                    .map(|(kind, bytes)| {
+                        format!(
+                            "data:{kind};base64,{}",
+                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                        )
+                    });
+                (index, data)
+            });
+        }
+    }
+    while let Some(downloaded) = requests.join_next().await {
+        if let Ok((index, data)) = downloaded {
+            result[index] = data;
+        }
+    }
+    Ok(Some(result))
 }
 
 #[tauri::command]
-pub async fn set_image_sender_trusted(
+pub async fn remember_mail_image_sender(
     state: State<'_, AppState>,
-    sender: String,
-    allow: bool,
-) -> CmdResult<()> {
-    Ok(core(&state)
-        .await?
-        .db
-        .set_image_sender_trusted(&sender, allow)
-        .await?)
+    message_id: i64,
+) -> CmdResult<bool> {
+    let _storage = state.storage_work.read().await;
+    let core = core(&state).await?;
+    let source = core.db.message_image_source(message_id).await?;
+    if !source.sender_verified().await {
+        return Ok(false);
+    }
+    core.db
+        .set_image_sender_trusted(source.sender(), true)
+        .await?;
+    Ok(true)
 }
 
 fn yandex_client_id() -> CmdResult<String> {
