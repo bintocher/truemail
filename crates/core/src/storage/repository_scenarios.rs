@@ -3103,6 +3103,111 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
         .unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
+    let rpc = |id, method, params| {
+        http.post(format!("{base}/mcp")).bearer_auth(token).json(
+            &serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+    };
+    use serde_json::json;
+    let response: serde_json::Value = rpc(
+        json!("read"),
+        "tools/call",
+        json!({
+            "name": "get_message", "arguments": message_request
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(response["id"], "read");
+    assert_eq!(
+        response["result"]["structuredContent"]["body_fetched"],
+        false
+    );
+
+    let response: serde_json::Value = rpc(
+        json!(7),
+        "tools/call",
+        json!({
+            "name": "get_message", "arguments": {"message_id": "invalid"}
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(response["id"], 7);
+    assert_eq!(response["error"]["code"], -32602);
+
+    let response: serde_json::Value = rpc(
+        json!("missing"),
+        "tools/call",
+        json!({
+            "name": "get_message", "arguments": {"message_id": -1}
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(response["result"]["isError"], true);
+
+    let notice = http
+        .post(format!("{base}/mcp"))
+        .bearer_auth(token)
+        .json(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notice.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(notice.bytes().await.unwrap().is_empty());
+
+    let broken = http
+        .post(format!("{base}/mcp"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(broken.status(), reqwest::StatusCode::BAD_REQUEST);
+    let broken: serde_json::Value = broken.json().await.unwrap();
+    assert!(broken["id"].is_null());
+    assert_eq!(broken["error"]["code"], -32700);
+
+    let missing = http
+        .post(format!("{base}/v1/tools/get_message"))
+        .bearer_auth(token)
+        .json(&json!({"message_id": -1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing: serde_json::Value = missing.json().await.unwrap();
+    assert_eq!(missing["code"], "not_found");
+
+    let restricted_origin = http
+        .get(format!("{base}/v1/tools"))
+        .bearer_auth(token)
+        .header(reqwest::header::ORIGIN, "https://example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restricted_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
     assert_eq!(
         http.post(format!("{base}/v1/tools/label"))
             .bearer_auth(token)
@@ -3113,15 +3218,91 @@ async fn the_local_api_checks_tokens_and_records_denied_calls() {
             .status(),
         reqwest::StatusCode::FORBIDDEN
     );
+    sqlx::query(
+        "CREATE TRIGGER reject_api_audit BEFORE INSERT ON api_audit
+                 BEGIN SELECT RAISE(FAIL, 'test audit unavailable'); END",
+    )
+    .execute(&db.write_pool)
+    .await
+    .unwrap();
+    let unavailable = http
+        .post(format!("{base}/v1/tools/get_message"))
+        .bearer_auth(token)
+        .json(&message_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavailable.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let unavailable: serde_json::Value = unavailable.json().await.unwrap();
+    assert_eq!(unavailable["code"], "audit_unavailable");
+    sqlx::query("DROP TRIGGER reject_api_audit")
+        .execute(&db.write_pool)
+        .await
+        .unwrap();
+
+    let client = crate::api::list_clients(&journal)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        crate::api::revoke_client(&journal, client.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        http.get(format!("{base}/v1/tools"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
     server.stop().await;
 
+    let entries = crate::api::list_audit(&journal, db.limit(LIMIT_MESSAGE_PAGE))
+        .await
+        .expect("прочитать журнал доступа");
+    for action in [
+        "tool:label:denied",
+        "mcp:notification:accepted",
+        "tool:get_message:error",
+        "tool:denied",
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry.action == action),
+            "{action}"
+        );
+    }
+    for code in ["missing_token", "invalid_token", "invalid_origin"] {
+        assert!(
+            entries.iter().any(|entry| entry.action == "auth:denied"
+                && entry
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.contains(code))),
+            "{code}"
+        );
+    }
+    assert!(entries.iter().all(|entry| {
+        entry
+            .detail
+            .as_ref()
+            .is_none_or(|detail| !detail.contains(token) && !detail.contains("example.test"))
+    }));
+    assert_eq!(
+        crate::api::clear_audit(&journal).await.unwrap(),
+        entries.len() as u64
+    );
     assert!(
-        crate::api::list_audit(journal.as_ref(), db.limit(LIMIT_MESSAGE_PAGE))
+        crate::api::list_audit(&journal, 1)
             .await
-            .expect("прочитать журнал доступа")
-            .iter()
-            .any(|entry| entry.action == "tool:label:denied"),
-        "отказ записан в журнал доступа"
+            .unwrap()
+            .is_empty()
     );
     db.close().await;
 }

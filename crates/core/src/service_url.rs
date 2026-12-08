@@ -2,12 +2,15 @@ use crate::{Error, Result};
 use url::Url;
 
 fn allowed(url: &Url) -> bool {
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
-        && (url.scheme() == "https" || (local && url.scheme() == "http"))
+        && (url.scheme() == "https" || (is_loopback(url) && url.scheme() == "http"))
+}
+
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 pub(crate) fn parse(value: &str) -> Result<Url> {

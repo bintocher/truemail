@@ -3,6 +3,7 @@
 
 use crate::backend::{OutgoingAttachment, OutgoingMessage};
 use crate::{Core, Error, Result};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -277,18 +278,15 @@ struct AuthenticatedClient {
 async fn authenticate(core: &Core, token: &str) -> Result<AuthenticatedClient> {
     let token_fingerprint = token_hash(token);
     let row: Option<(i64, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, caps, created_at, last_used FROM api_clients WHERE token_hash=?",
+        "UPDATE api_clients SET last_used=datetime('now') WHERE token_hash=?
+         RETURNING id, name, caps, created_at, last_used",
     )
     .bind(&token_fingerprint)
-    .fetch_optional(&core.db.pool)
+    .fetch_optional(&core.db.write_pool)
     .await?;
     let Some((id, name, caps, created_at, last_used)) = row else {
         return Err(Error::Forbidden("действительный API-токен".into()));
     };
-    sqlx::query("UPDATE api_clients SET last_used=datetime('now') WHERE id=?")
-        .bind(id)
-        .execute(&core.db.write_pool)
-        .await?;
     Ok(AuthenticatedClient {
         profile: ApiClient {
             id,
@@ -301,13 +299,33 @@ async fn authenticate(core: &Core, token: &str) -> Result<AuthenticatedClient> {
     })
 }
 
-async fn audit(core: &Core, client_id: Option<i64>, action: &str, detail: &Value) {
-    let _ = sqlx::query("INSERT INTO api_audit(client_id, action, detail) VALUES(?, ?, ?)")
-        .bind(client_id)
-        .bind(action)
-        .bind(detail.to_string())
-        .execute(&core.db.write_pool)
-        .await;
+async fn audit(
+    core: &Core,
+    client_id: Option<i64>,
+    action: &str,
+    detail: &Value,
+) -> std::result::Result<i64, HttpError> {
+    sqlx::query_scalar(
+        "INSERT INTO api_audit(client_id, action, detail) VALUES(?, ?, ?) RETURNING id",
+    )
+    .bind(client_id)
+    .bind(action)
+    .bind(detail.to_string())
+    .fetch_one(&core.db.write_pool)
+    .await
+    .map_err(|_| HttpError::audit_unavailable())
+}
+
+async fn audit_rejection(
+    core: &Core,
+    client_id: Option<i64>,
+    action: &str,
+    error: HttpError,
+) -> HttpError {
+    match audit(core, client_id, action, &json!({"code": error.code})).await {
+        Ok(_) => error,
+        Err(audit_error) => audit_error,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,12 +405,14 @@ async fn execute_tool(
         }
         "list_folders" => {
             let account_id = required_i64(&arguments, "account_id")?;
+            require_api_account(core, account_id).await?;
             Ok(serde_json::to_value(
                 core.db.list_folders(account_id).await?,
             )?)
         }
         "list_messages" => {
             let folder_id = required_i64(&arguments, "folder_id")?;
+            core.db.folder(folder_id).await?;
             let limit = arguments
                 .get("limit")
                 .and_then(Value::as_i64)
@@ -405,6 +425,7 @@ async fn execute_tool(
         }
         "send" => {
             let input: ApiSendInput = serde_json::from_value(arguments)?;
+            require_api_account(core, input.account_id).await?;
             let request_key = input
                 .request_key
                 .as_deref()
@@ -442,6 +463,14 @@ async fn execute_tool(
         "label" => {
             let message_id = required_i64(&arguments, "message_id")?;
             let label_id = required_i64(&arguments, "label_id")?;
+            sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE id=?")
+                .bind(message_id)
+                .fetch_one(&core.db.pool)
+                .await?;
+            sqlx::query_scalar::<_, i64>("SELECT id FROM labels WHERE id=?")
+                .bind(label_id)
+                .fetch_one(&core.db.pool)
+                .await?;
             let on = arguments.get("on").and_then(Value::as_bool).unwrap_or(true);
             core.db
                 .toggle_message_label(message_id, label_id, on)
@@ -469,40 +498,131 @@ fn required_i64(arguments: &Value, key: &str) -> Result<i64> {
         .ok_or_else(|| Error::AccountConfig(format!("{key} не указан")))
 }
 
-fn tool(name: &str) -> Option<McpTool> {
-    mcp_tools().into_iter().find(|tool| tool.name == name)
+async fn require_api_account(core: &Core, account_id: i64) -> Result<()> {
+    sqlx::query_scalar::<_, i64>("SELECT id FROM accounts WHERE id=?")
+        .bind(account_id)
+        .fetch_one(&core.db.pool)
+        .await?;
+    Ok(())
+}
+
+fn resolve_tool(name: &str, arguments: &Value) -> std::result::Result<McpTool, HttpError> {
+    let definition = mcp_tools()
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| {
+            HttpError::new(
+                StatusCode::NOT_FOUND,
+                "tool_not_found",
+                "Инструмент не найден",
+            )
+        })?;
+    if !matches_schema(arguments, &tool_schema(name)) {
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_arguments",
+            "Параметры инструмента не соответствуют схеме",
+        ));
+    }
+    Ok(definition)
+}
+
+fn matches_schema(value: &Value, schema: &Value) -> bool {
+    let matches_type = |name| match name {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    };
+    let kind = &schema["type"];
+    if let Some(name) = kind.as_str()
+        && !matches_type(name)
+    {
+        return false;
+    }
+    if let Some(names) = kind.as_array()
+        && !names.iter().filter_map(Value::as_str).any(matches_type)
+    {
+        return false;
+    }
+    if let Some(object) = value.as_object() {
+        if schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|key| !object.contains_key(key))
+        {
+            return false;
+        }
+        if let Some(properties) = schema["properties"].as_object() {
+            return properties.iter().all(|(key, rule)| {
+                object
+                    .get(key)
+                    .is_none_or(|value| matches_schema(value, rule))
+            });
+        }
+    }
+    if let Some(items) = value.as_array()
+        && schema.get("items").is_some()
+    {
+        return items
+            .iter()
+            .all(|item| matches_schema(item, &schema["items"]));
+    }
+    if let Some(integer) = value.as_i64() {
+        return schema["minimum"].as_i64().is_none_or(|min| integer >= min)
+            && schema["maximum"].as_i64().is_none_or(|max| integer <= max);
+    }
+    true
 }
 
 async fn call_authorized(
     core: &Core,
     client: &AuthenticatedClient,
-    name: &str,
+    definition: &McpTool,
     arguments: Value,
-) -> Result<Value> {
-    let definition = tool(name)
-        .ok_or_else(|| Error::AccountConfig(format!("неизвестный инструмент: {name}")))?;
+) -> std::result::Result<Value, HttpError> {
+    let name = definition.name;
+    let client_id = Some(client.profile.id);
     if let Err(error) = definition.authorize(&client.profile) {
-        audit(
+        return Err(audit_rejection(
             core,
-            Some(client.profile.id),
+            client_id,
             &format!("tool:{name}:denied"),
-            &json!({"error": error.to_string()}),
+            HttpError::from(error),
         )
-        .await;
-        return Err(error);
+        .await);
     }
-    let result = execute_tool(core, client, name, arguments).await;
+    let started = json!({"request": rand::random::<u128>().to_string()});
+    let audit_id = audit(core, client_id, &format!("tool:{name}:started"), &started).await?;
+    let result = execute_tool(core, client, name, arguments)
+        .await
+        .map_err(HttpError::from);
     let (suffix, detail) = match &result {
         Ok(_) => ("ok", json!({"status": "ok"})),
-        Err(error) => ("error", json!({"error": error.to_string()})),
+        Err(error) => ("error", json!({"code": error.code})),
     };
-    audit(
-        core,
-        Some(client.profile.id),
-        &format!("tool:{name}:{suffix}"),
-        &detail,
-    )
-    .await;
+    // Очистка журнала во время выполнения может освободить номер строки.
+    // Обновляем только запись этого запроса и сохраняем фактический ответ,
+    // чтобы клиент не повторил уже выполненную операцию после сбоя журнала.
+    if sqlx::query("UPDATE api_audit SET action=?, detail=? WHERE id=? AND detail=?")
+        .bind(format!("tool:{name}:{suffix}"))
+        .bind(detail.to_string())
+        .bind(audit_id)
+        .bind(started.to_string())
+        .execute(&core.db.write_pool)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            tool = name,
+            "не удалось записать итог запроса локального API"
+        );
+    }
     result
 }
 
@@ -583,9 +703,11 @@ async fn rest_tools(
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let client = client_from_headers(&state.core, &headers).await?;
-    let tools = mcp_tools()
-        .into_iter()
-        .filter(|tool| tool.authorize(&client.profile).is_ok())
+    let tools = permitted_tools(&client)
+        .map(|tool| {
+            json!({"name": tool.name, "description": tool.description,
+            "required_cap": tool.required_cap, "inputSchema": tool_schema(tool.name)})
+        })
         .collect::<Vec<_>>();
     audit(
         &state.core,
@@ -593,7 +715,7 @@ async fn rest_tools(
         "tools:list:ok",
         &json!({"count": tools.len()}),
     )
-    .await;
+    .await?;
     Ok(Json(json!({"tools": tools})))
 }
 
@@ -601,55 +723,195 @@ async fn rest_call(
     State(state): State<ApiState>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(arguments): Json<Value>,
+    arguments: std::result::Result<Json<Value>, JsonRejection>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let client = client_from_headers(&state.core, &headers).await?;
+    let Json(arguments) = match arguments {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            return Err(audit_rejection(
+                &state.core,
+                Some(client.profile.id),
+                "rest:denied",
+                HttpError::json_rejection(&error),
+            )
+            .await);
+        }
+    };
+    let definition = match resolve_tool(&name, &arguments) {
+        Ok(definition) => definition,
+        Err(error) => {
+            let error =
+                audit_rejection(&state.core, Some(client.profile.id), "tool:denied", error).await;
+            return Err(error);
+        }
+    };
     Ok(Json(
-        call_authorized(&state.core, &client, &name, arguments).await?,
+        call_authorized(&state.core, &client, &definition, arguments).await?,
     ))
 }
 
 async fn mcp(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<Value>,
-) -> std::result::Result<Json<Value>, HttpError> {
+    request: std::result::Result<Json<Value>, JsonRejection>,
+) -> std::result::Result<Response, HttpError> {
     let client = client_from_headers(&state.core, &headers).await?;
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    let result = match method {
-        "initialize" => json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {"name": "truemail", "version": env!("CARGO_PKG_VERSION")}
-        }),
-        "notifications/initialized" => Value::Null,
-        "tools/list" => {
-            let tools = mcp_tools()
-                .into_iter()
-                .filter(|tool| tool.authorize(&client.profile).is_ok())
-                .map(|tool| json!({"name": tool.name, "description": tool.description, "inputSchema": tool_schema(tool.name)}))
-                .collect::<Vec<_>>();
-            json!({"tools": tools})
-        }
-        "tools/call" => {
-            let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let output = call_authorized(&state.core, &client, name, arguments).await?;
-            json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&output)?}], "structuredContent": output, "isError": false})
-        }
-        _ => {
-            return Err(HttpError::rpc(
-                StatusCode::BAD_REQUEST,
-                "неизвестный MCP method",
+    let client_id = Some(client.profile.id);
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) => {
+            let failure = HttpError::json_rejection(&error);
+            audit(
+                &state.core,
+                client_id,
+                "mcp:denied",
+                &json!({"code":failure.code}),
+            )
+            .await?;
+            return Ok(rpc_error(
+                failure.status,
+                Value::Null,
+                -32700,
+                "Не удалось разобрать JSON",
             ));
         }
     };
-    Ok(Json(json!({"jsonrpc": "2.0", "id": id, "result": result})))
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let valid_id = id.is_number() || id.is_string() || id.is_null();
+    let method = request.get("method").and_then(Value::as_str);
+    if !valid_id || method.is_none() || request["jsonrpc"].as_str() != Some("2.0") {
+        audit(
+            &state.core,
+            client_id,
+            "mcp:denied",
+            &json!({"code":"invalid_request"}),
+        )
+        .await?;
+        return Ok(rpc_error(
+            StatusCode::BAD_REQUEST,
+            if valid_id { id } else { Value::Null },
+            -32600,
+            "Неверный запрос JSON-RPC",
+        ));
+    }
+    if request.get("id").is_none() {
+        audit(
+            &state.core,
+            client_id,
+            "mcp:notification:accepted",
+            &json!({"status":"accepted"}),
+        )
+        .await?;
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    let method = method.expect("метод проверен");
+    let result = match method {
+        "initialize" => {
+            audit(
+                &state.core,
+                client_id,
+                "mcp:initialize:ok",
+                &json!({"status":"ok"}),
+            )
+            .await?;
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "truemail", "version": env!("CARGO_PKG_VERSION")}
+            })
+        }
+        "ping" => {
+            audit(
+                &state.core,
+                client_id,
+                "mcp:ping:ok",
+                &json!({"status":"ok"}),
+            )
+            .await?;
+            json!({})
+        }
+        "tools/list" => {
+            let tools = permitted_tools(&client)
+                .map(|tool| json!({"name": tool.name, "description": tool.description, "inputSchema": tool_schema(tool.name)}))
+                .collect::<Vec<_>>();
+            audit(
+                &state.core,
+                client_id,
+                "tools:list:ok",
+                &json!({"count":tools.len()}),
+            )
+            .await?;
+            json!({"tools": tools})
+        }
+        "tools/call" => {
+            let Some(name) = request["params"]["name"].as_str() else {
+                audit(
+                    &state.core,
+                    client_id,
+                    "tool:denied",
+                    &json!({"code":"invalid_arguments"}),
+                )
+                .await?;
+                return Ok(rpc_error(
+                    StatusCode::OK,
+                    id,
+                    -32602,
+                    "Не указано имя инструмента",
+                ));
+            };
+            let arguments = request["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let definition = match resolve_tool(name, &arguments) {
+                Ok(definition) => definition,
+                Err(error) => {
+                    audit(
+                        &state.core,
+                        client_id,
+                        "tool:denied",
+                        &json!({"code":error.code}),
+                    )
+                    .await?;
+                    return Ok(rpc_error(StatusCode::OK, id, -32602, &error.message));
+                }
+            };
+            match call_authorized(&state.core, &client, &definition, arguments).await {
+                Ok(output) => {
+                    json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&output)?}], "structuredContent": output, "isError": false})
+                }
+                Err(error) => {
+                    json!({"content": [{"type": "text", "text": error.message}], "isError": true})
+                }
+            }
+        }
+        _ => {
+            audit(
+                &state.core,
+                client_id,
+                "mcp:denied",
+                &json!({"code":"method_not_found"}),
+            )
+            .await?;
+            return Ok(rpc_error(StatusCode::OK, id, -32601, "Метод MCP не найден"));
+        }
+    };
+    Ok(Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response())
+}
+
+fn permitted_tools(client: &AuthenticatedClient) -> impl Iterator<Item = McpTool> + '_ {
+    mcp_tools()
+        .into_iter()
+        .filter(|tool| tool.authorize(&client.profile).is_ok())
+}
+
+fn rpc_error(status: StatusCode, id: Value, code: i32, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message}})),
+    )
+        .into_response()
 }
 
 fn tool_schema(name: &str) -> Value {
@@ -667,7 +929,15 @@ fn tool_schema(name: &str) -> Value {
             json!({"type":"object","properties":{"folder_id":{"type":"integer"},"limit":{"type":"integer"}},"required":["folder_id"]})
         }
         "send" => {
-            json!({"type":"object","properties":{"account_id":{"type":"integer"},"to":{"type":"array","items":{"type":"string"}},"cc":{"type":"array","items":{"type":"string"}},"bcc":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"},"body_html":{"type":["string","null"]},"request_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$"}},"required":["account_id","to"]})
+            json!({"type":"object","required":["account_id","to"],"properties":{
+                "account_id":{"type":"integer"},"to":{"type":"array","items":{"type":"string"}},
+                "cc":{"type":"array","items":{"type":"string"}},"bcc":{"type":"array","items":{"type":"string"}},
+                "subject":{"type":"string"},"body_text":{"type":"string"},"body_html":{"type":["string","null"]},
+                "request_key":{"type":["string","null"],"minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$"},
+                "attachments":{"type":"array","items":{"type":"object","required":["filename","mime_type","data"],
+                    "properties":{"filename":{"type":"string"},"mime_type":{"type":"string"},
+                        "data":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}}}}
+            }})
         }
         "label" => {
             json!({"type":"object","properties":{"message_id":{"type":"integer"},"label_id":{"type":"integer"},"on":{"type":"boolean"}},"required":["message_id","label_id"]})
@@ -681,16 +951,49 @@ async fn client_from_headers(
     core: &Core,
     headers: &HeaderMap,
 ) -> std::result::Result<AuthenticatedClient, HttpError> {
+    match verify_client(core, headers).await {
+        Ok(client) => Ok(client),
+        Err(error) => Err(audit_rejection(core, None, "auth:denied", error).await),
+    }
+}
+
+async fn verify_client(
+    core: &Core,
+    headers: &HeaderMap,
+) -> std::result::Result<AuthenticatedClient, HttpError> {
+    let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+    if let Some(value) = origins.next()
+        && (origins.next().is_some()
+            || !value.to_str().ok().is_some_and(|origin| {
+                crate::service_url::parse(origin).is_ok_and(|url| {
+                    crate::service_url::is_loopback(&url)
+                        && origin == url.origin().ascii_serialization()
+                })
+            }))
+    {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+            "API доступен только локальным приложениям",
+        ));
+    }
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| HttpError::rpc(StatusCode::UNAUTHORIZED, "нужен Bearer token"))?;
+        .ok_or_else(|| {
+            HttpError::new(
+                StatusCode::UNAUTHORIZED,
+                "missing_token",
+                "Укажите ключ API",
+            )
+        })?;
     match authenticate(core, token).await {
         Ok(client) => Ok(client),
-        Err(Error::Forbidden(_)) => Err(HttpError::rpc(
+        Err(Error::Forbidden(_)) => Err(HttpError::new(
             StatusCode::UNAUTHORIZED,
+            "invalid_token",
             "API-токен недействителен или отозван",
         )),
         Err(error) => Err(HttpError::from(error)),
@@ -699,29 +1002,74 @@ async fn client_from_headers(
 
 struct HttpError {
     status: StatusCode,
+    code: &'static str,
     message: String,
 }
 
 impl HttpError {
-    fn rpc(status: StatusCode, message: impl Into<String>) -> Self {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
+            code,
             message: message.into(),
         }
+    }
+
+    fn audit_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "Журнал доступа API недоступен",
+        )
+    }
+
+    fn json_rejection(error: &JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return Self::new(
+                error.status(),
+                "request_too_large",
+                "Запрос превышает допустимый размер",
+            );
+        }
+        Self::new(
+            error.status(),
+            "invalid_json",
+            "Не удалось прочитать параметры JSON",
+        )
     }
 }
 
 impl From<Error> for HttpError {
     fn from(error: Error) -> Self {
-        let status = match error {
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
-            Error::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Error::AccountConfig(_) | Error::Json(_) => StatusCode::BAD_REQUEST,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self {
-            status,
-            message: error.to_string(),
+        match error {
+            Error::MessageNotFound | Error::Db(sqlx::Error::RowNotFound) => {
+                Self::new(StatusCode::NOT_FOUND, "not_found", "Запись не найдена")
+            }
+            Error::Forbidden(_) => Self::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Ключ API не разрешает эту операцию",
+            ),
+            Error::RateLimited { .. } => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Повторите запрос позже",
+            ),
+            Error::AccountConfig(_) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "Проверьте параметры запроса и настройки почтового ящика",
+            ),
+            Error::Json(_) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "Неверные параметры запроса",
+            ),
+            _ => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.code(),
+                "Не удалось выполнить операцию",
+            ),
         }
     }
 }
@@ -734,6 +1082,10 @@ impl From<serde_json::Error> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error": self.message}))).into_response()
+        (
+            self.status,
+            Json(json!({"error": self.message, "code": self.code})),
+        )
+            .into_response()
     }
 }

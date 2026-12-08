@@ -200,6 +200,9 @@ pub enum Error {
     #[error("нет доступа: право '{0}' не выдано")]
     Forbidden(String),
 
+    #[error("письмо не найдено")]
+    MessageNotFound,
+
     #[error("{0}")]
     Other(String),
 }
@@ -230,6 +233,7 @@ impl Error {
             },
             Self::Json(_)
             | Self::Other(_)
+            | Self::MessageNotFound
             | Self::ImapMessageIdentityChanged
             | Self::SmtpRejected(_) => ErrorKind::Unknown,
             Self::Backend { message, .. } => classify_backend_message(message),

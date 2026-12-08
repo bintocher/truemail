@@ -4733,7 +4733,7 @@ impl Db {
             .await?
             .into_iter()
             .next()
-            .ok_or_else(|| crate::Error::Other("письмо не найдено".into()))?;
+            .ok_or(crate::Error::MessageNotFound)?;
         let (raw_ref, body_fetched, folder_role): (Option<String>, i64, Option<String>) =
             sqlx::query_as(
                 "SELECT m.raw_blob_ref, m.body_fetched, f.role
