@@ -206,6 +206,11 @@ pub enum Error {
     #[error("Запись изменилась. Обновите список и откройте её заново.")]
     EditConflict,
 
+    #[error(
+        "Exchange предложил другой сервер. Проверьте адрес {0} и, если ему доверяете, укажите его в поле сервера."
+    )]
+    ExchangeEndpointConfirmation(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -238,6 +243,7 @@ impl Error {
             | Self::Other(_)
             | Self::MessageNotFound
             | Self::EditConflict
+            | Self::ExchangeEndpointConfirmation(_)
             | Self::ImapMessageIdentityChanged
             | Self::SmtpRejected(_) => ErrorKind::Unknown,
             Self::Backend { message, .. } => classify_backend_message(message),

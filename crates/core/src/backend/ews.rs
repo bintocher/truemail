@@ -664,12 +664,7 @@ async fn authenticated_post(
 ) -> Result<EwsResponse> {
     use winhttp::{AuthScheme, AuthTarget, RedirectPolicy, Session, SessionConfig};
 
-    let url = url::Url::parse(url).map_err(|error| backend_error("url", error))?;
-    if url.scheme() != "https" {
-        return Err(Error::AccountConfig(
-            "Exchange endpoint должен использовать HTTPS".into(),
-        ));
-    }
+    let url = ews_https_url(url)?;
     let host = url
         .host_str()
         .ok_or_else(|| backend_error("url", "в адресе Exchange нет имени сервера"))?;
@@ -703,7 +698,7 @@ async fn authenticated_post(
             .build()
             .map_err(|error| backend_error("http", error))?;
         request
-            .set_redirect_policy_typed(RedirectPolicy::DisallowHttpsToHttp)
+            .set_redirect_policy_typed(RedirectPolicy::Never)
             .map_err(|error| backend_error("http", error))?;
         request
             .set_credentials_typed(AuthTarget::SERVER, scheme, username, password)
@@ -751,20 +746,23 @@ async fn authenticated_post(
     ))
 }
 
-fn direct_ews_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if value.to_ascii_lowercase().contains("/ews/") {
-        return Some(value.trim_end_matches('/').to_owned());
-    }
-    let base = if value.starts_with("https://") {
-        value.trim_end_matches('/').to_owned()
+fn ews_https_url(value: &str) -> Result<url::Url> {
+    let url = crate::service_url::parse(value)?;
+    if url.scheme() == "https" {
+        Ok(url)
     } else {
-        format!("https://{}", value.trim_end_matches('/'))
-    };
-    Some(format!("{base}/EWS/Exchange.asmx"))
+        Err(Error::AccountConfig(
+            "Адрес Exchange должен использовать HTTPS".into(),
+        ))
+    }
+}
+
+fn verify_discovered_ews_url(discovery: &str, offered: &str) -> Result<String> {
+    let offered = ews_https_url(offered)?;
+    if ews_https_url(discovery)?.origin() != offered.origin() {
+        return Err(Error::ExchangeEndpointConfirmation(offered.to_string()));
+    }
+    Ok(offered.to_string())
 }
 
 pub async fn discover_ews_url(
@@ -774,23 +772,34 @@ pub async fn discover_ews_url(
     server_hint: Option<&str>,
     timeouts: EwsTimeouts,
 ) -> Result<String> {
-    if let Some(hint) = server_hint.filter(|value| value.to_ascii_lowercase().contains("/ews/")) {
-        return direct_ews_url(hint).ok_or_else(|| Error::AccountConfig("адрес EWS пуст".into()));
+    let hint = server_hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            if value.contains("://") {
+                ews_https_url(value)
+            } else {
+                ews_https_url(&format!("https://{value}"))
+            }
+        })
+        .transpose()?;
+    if let Some(hint) = &hint
+        && hint.path() != "/"
+    {
+        return Ok(hint.to_string());
     }
     let domain = email.rsplit('@').next().unwrap_or_default();
-    let mut endpoints = Vec::new();
-    if let Some(hint) = server_hint.filter(|value| !value.trim().is_empty()) {
-        let base = if hint.starts_with("https://") {
-            hint.trim_end_matches('/').to_owned()
-        } else {
-            format!("https://{}", hint.trim_end_matches('/'))
-        };
-        endpoints.push(format!("{base}/autodiscover/autodiscover.xml"));
-    }
-    endpoints.push(format!(
-        "https://autodiscover.{domain}/autodiscover/autodiscover.xml"
-    ));
-    endpoints.push(format!("https://{domain}/autodiscover/autodiscover.xml"));
+    let endpoints = if let Some(hint) = &hint {
+        vec![format!(
+            "{}/autodiscover/autodiscover.xml",
+            hint.origin().ascii_serialization()
+        )]
+    } else {
+        vec![
+            format!("https://autodiscover.{domain}/autodiscover/autodiscover.xml"),
+            format!("https://{domain}/autodiscover/autodiscover.xml"),
+        ]
+    };
     let request = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006">
@@ -818,7 +827,7 @@ pub async fn discover_ews_url(
                         .find(|node| node.is_element() && node.tag_name().name() == "EwsUrl")
                         .and_then(|node| node.text())
                 {
-                    return Ok(url.to_owned());
+                    return verify_discovered_ews_url(&endpoint, url);
                 }
                 errors.push(format!("{endpoint}: ответ не содержит EwsUrl"));
             }
@@ -826,8 +835,10 @@ pub async fn discover_ews_url(
             Err(error) => errors.push(format!("{endpoint}: {error}")),
         }
     }
-    if let Some(hint) = server_hint.and_then(direct_ews_url) {
-        return Ok(hint);
+    if let Some(mut hint) = hint {
+        hint.set_path("/EWS/Exchange.asmx");
+        hint.set_query(None);
+        return Ok(hint.to_string());
     }
     Err(backend_error("autodiscover", errors.join("; ")))
 }
@@ -3973,6 +3984,32 @@ impl EwsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_exchange_endpoint_at_a_new_origin_requires_explicit_confirmation() {
+        let discovery = "https://autodiscover.example.test/autodiscover/autodiscover.xml";
+        let proposed = "https://mail.example.test/EWS/Exchange.asmx";
+        assert!(
+            matches!(verify_discovered_ews_url(discovery, proposed), Err(Error::ExchangeEndpointConfirmation(url)) if url == proposed)
+        );
+        assert!(verify_discovered_ews_url(discovery, "http://example.test/ews").is_err());
+        assert!(
+            verify_discovered_ews_url(
+                discovery,
+                "https://autodiscover.example.test/EWS/Exchange.asmx"
+            )
+            .is_ok()
+        );
+        let confirmed = discover_ews_url(
+            "mailbox@example.test",
+            "mailbox",
+            "sample",
+            Some(proposed),
+            EwsTimeouts::connect(),
+        )
+        .await;
+        assert_eq!(confirmed.unwrap(), proposed);
+    }
 
     #[test]
     fn editor_versions_come_from_the_exchange_projection() {

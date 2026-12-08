@@ -409,8 +409,8 @@ pub async fn validate_dav(auth: &DavAuth, caldav_base: &str, carddav_base: &str)
 
 /// RFC 6764: обнаружение адреса CalDAV/CardDAV по well-known пути на
 /// домене - сервер отвечает HTTP-редиректом (301/302/303/307/308) на
-/// настоящий базовый URL коллекций; редиректы (до 5 переходов) допускаются,
-/// т.к. некоторые серверы редиректят well-known на промежуточный путь.
+/// настоящий базовый URL коллекций. После переходов проверяем ответ OPTIONS
+/// без учётных данных. Сам редирект не подтверждает наличие службы.
 /// `origin` - это схема+хост(+порт), например "https://icloud.com"; вынесен
 /// отдельным параметром (а не захардкожен как https://) для тестируемости
 /// на локальном mock-сервере по http.
@@ -420,13 +420,10 @@ pub async fn validate_dav(auth: &DavAuth, caldav_base: &str, carddav_base: &str)
 /// что и веб-сайт домена, а SRV позволяет владельцу домена явно указать
 /// чужой хост и нестандартный порт.
 pub async fn discover_well_known(origin: &str, path: &str) -> Option<String> {
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .ok()?;
-    let mut current = format!("{origin}{path}");
-    let mut redirected = false;
+    let client = discovery_client()?;
+    let mut current = crate::service_url::parse(&format!("{origin}{path}"))
+        .ok()?
+        .to_string();
     for _ in 0..5 {
         let response = client.get(&current).send().await.ok()?;
         let status = response.status();
@@ -438,23 +435,48 @@ pub async fn discover_well_known(origin: &str, path: &str) -> Option<String> {
                 .ok()?
                 .to_owned();
             current = resolve(&current, &location).ok()?;
-            redirected = true;
             continue;
         }
-        // Редирект с .well-known и есть ответ сервера на вопрос "где твой DAV"
-        // (RFC 6764, раздел 5) - дальше идёт PROPFIND с авторизацией, а GET
-        // сюда никто не обещал обслуживать. Требовать от цели успешного GET
-        // нельзя: iCloud и Fastmail отвечают на неавторизованный запрос 401,
-        // Radicale - 405, и discovery ломался бы ровно там, где нужен.
-        // Если же редиректа не было вовсе, .well-known должен отдать сам себя
-        // осмысленно - иначе это сервер без поддержки discovery.
-        return (redirected
-            || status.is_success()
-            || status == reqwest::StatusCode::UNAUTHORIZED
-            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED)
+        return declared_dav_service(&client, &current, path)
+            .await
             .then_some(current);
     }
     None
+}
+
+fn discovery_client() -> Option<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()
+}
+
+async fn declared_dav_service(client: &Client, url: &str, well_known: &str) -> bool {
+    let capability = match well_known {
+        WELL_KNOWN_CALDAV => "calendar-access",
+        WELL_KNOWN_CARDDAV => "addressbook",
+        _ => return false,
+    };
+    let Ok(url) = crate::service_url::parse(url) else {
+        return false;
+    };
+    let Ok(response) = client.request(Method::OPTIONS, url).send().await else {
+        return false;
+    };
+    let status = response.status();
+    (status.is_success()
+        || matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ))
+        && response
+            .headers()
+            .get_all("DAV")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|part| part.trim().eq_ignore_ascii_case(capability))
 }
 
 /// Кандидат из SRV-записи, приведённый к тому, что нам реально нужно:
@@ -653,7 +675,13 @@ pub async fn discover_srv(domain: &str, service: &str) -> Option<String> {
     };
 
     let base = match parse_srv_txt_path(&chunks) {
-        Some(path) => srv_base_url(&target.host, target.port, &path),
+        Some(path) => {
+            let base = srv_base_url(&target.host, target.port, &path);
+            if !declared_dav_service(&discovery_client()?, &base, well_known).await {
+                return None;
+            }
+            base
+        }
         // TXT нет - у найденного хоста ещё есть шанс ответить редиректом на
         // свой .well-known. Спрашиваем именно найденный хост, а не домен
         // почты: SRV для того и существует, что DAV живёт не там, где сайт.
@@ -1866,7 +1894,11 @@ mod tests {
     use super::*;
     use crate::account::auxiliary::{ContactInput, EventInput, dav_contact_body, dav_event_body};
     use crate::model::{EventClass, Transp};
-    use axum::{Router, response::Redirect, routing::get};
+    use axum::{
+        Router,
+        response::Redirect,
+        routing::{get, options},
+    };
 
     #[test]
     fn parses_every_vevent_and_recurrence_override() {
@@ -2611,7 +2643,12 @@ mod tests {
             .await
             .unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route(WELL_KNOWN_CALDAV, get(well_known_redirect));
+        let app = Router::new()
+            .route(WELL_KNOWN_CALDAV, get(well_known_redirect))
+            .route(
+                "/dav/principal/",
+                options(|| async { ([("dav", "1, calendar-access")], "") }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let discovered = discover_well_known(&origin, WELL_KNOWN_CALDAV).await;
@@ -2642,17 +2679,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn well_known_answering_unauthorized_still_counts_as_discovery() {
+    async fn a_protected_dav_service_declares_the_protocol_without_credentials() {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        // Так отвечают iCloud и Fastmail на GET без авторизации. Ресурс есть,
-        // просто он закрыт - discovery обязано его принять, иначе подключение
-        // к этим провайдерам не состоится вовсе.
         let app = Router::new().route(
             WELL_KNOWN_CALDAV,
-            get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            get(|| async { axum::http::StatusCode::UNAUTHORIZED }).options(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    [("dav", "1, calendar-access")],
+                    "",
+                )
+            }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
@@ -2663,5 +2703,25 @@ mod tests {
             discovered.as_deref(),
             Some(format!("{origin}{WELL_KNOWN_CALDAV}").as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_website_is_not_enabled_as_a_dav_service() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            WELL_KNOWN_CALDAV,
+            get(|| async { "<html>Обычный сайт</html>" })
+                .options(|| async { ([("dav", "1, addressbook")], "") }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(
+            discover_well_known(&origin, WELL_KNOWN_CALDAV)
+                .await
+                .is_none()
+        );
+        server.abort();
     }
 }
