@@ -1216,19 +1216,21 @@ test('shutdown saves a cleared editor before its automatic save timer fires', as
   assert.equal(saved.args[1], '');
 });
 
-test('a draft containing only a horizontal line is retained', async () => {
-  const ui = await openMail();
-  ui.evaluate("document.getElementById('compSubj').value='Разделитель';compEditEl.innerHTML='<hr>'");
-  await ui.context.flushComposerDraft();
-  const before = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').length;
-  ui.evaluate("document.getElementById('compSubj').value='';scheduleDraftSave()");
-  await ui.clock.advance(600);
-  await settle();
-  const saves = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft');
-  assert.ok(saves.length>before);
-  assert.equal(JSON.parse(saves.at(-1).args[1]).subject, '');
-  assert.equal(JSON.parse(saves.at(-1).args[1]).body_html, '<hr>');
-});
+for(const markup of ['<hr>','<progress value="1" max="2"></progress>','<meter value="0.5"></meter>']){
+  test(`a draft containing only ${markup} is retained`, async () => {
+    const ui = await openMail();
+    ui.evaluate(`document.getElementById('compSubj').value='Разделитель';compEditEl.innerHTML=editorSafeHtml(${JSON.stringify(markup)})`);
+    await ui.context.flushComposerDraft();
+    const before = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft').length;
+    ui.evaluate("document.getElementById('compSubj').value='';scheduleDraftSave()");
+    await ui.clock.advance(600);
+    await settle();
+    const saves = ui.callsOf('setSetting').filter(call => call.args[0] === 'composer_draft');
+    assert.ok(saves.length>before);
+    assert.equal(JSON.parse(saves.at(-1).args[1]).subject, '');
+    assert.equal(JSON.parse(saves.at(-1).args[1]).body_html, markup);
+  });
+}
 
 test('empty formatting is not a draft, but images and visible borders are', async () => {
   const ui = await openMail();

@@ -639,8 +639,8 @@ function addComposerAttachment(item){
   renderComposerAttachment(attachment);
   scheduleDraftSave();
 }
-function composerBodyImageSources(){return [...compEditEl.querySelectorAll('img')].map(img=>img.getAttribute('src')||'');}
-function composerTotalBytes(){return composerBody.totalMessageBytes(composerAttachments.map(item=>item.size),composerBodyImageSources());}
+function bodyImageSources(root){return Array.from(root.querySelectorAll('img'),img=>img.getAttribute('src')||'');}
+function composerTotalBytes(){return composerBody.totalMessageBytes(composerAttachments.map(item=>item.size),bodyImageSources(compEditEl));}
 function ensureMessageFits(size,filename){
   if(composerBody.fitsMessageLimit(composerTotalBytes(),size))return;
   throw new Error(L(`Не добавлено: ${filename} не помещается, всё письмо вместе не должно превышать ${formatBytes(composerBody.MAX_MESSAGE_BYTES)}`,`Not attached: ${filename} does not fit, the whole message together must stay under ${formatBytes(composerBody.MAX_MESSAGE_BYTES)}`));
@@ -663,7 +663,7 @@ async function addCompFilePath(path,generation=composerGeneration){
 /* Есть ли в композере что терять: открытое письмо или восстановленный при
    запуске черновик, который лежит в полях ещё до открытия composeView.
    Тело из одних картинок без текста тоже считается непустым (S-012). */
-const composerVisibleElements=new Set(['IMG','HR','TABLE','LI']);
+const composerVisibleElements=new Set(['IMG','HR','TABLE','LI','PROGRESS','METER']);
 function composerHasDecoration(style){
   return styleDeclarations(style).some(declaration=>{
     const split=declaration.indexOf(':');
@@ -1205,15 +1205,6 @@ function inertHtml(root){
   for(const node of [...(root.childNodes||[])])host.appendChild(node);
   return host.innerHTML;
 }
-// Sources of the pictures inside a letter body, without the document.
-function htmlImageSources(html){
-  const sources=[];
-  (function walk(node){for(const child of [...(node.children||[])]){
-    if(String(child.tagName).toUpperCase()==='IMG')sources.push(child.getAttribute('src')||'');
-    walk(child);
-  }})(parseInert(html));
-  return sources;
-}
 // What has no place in an editable letter body that comes from a letter.
 const EDITOR_DROP_TAGS=new Set(['SCRIPT','STYLE','LINK','META','BASE','TITLE','IFRAME','FRAME','FRAMESET','OBJECT','EMBED','APPLET','INPUT','TEXTAREA','SELECT','OPTION','TEMPLATE','NOSCRIPT','VIDEO','AUDIO','SOURCE','TRACK','CANVAS','SVG','MATH']);
 // The shells whose content is ordinary text of the letter: the shell goes, the content stays.
@@ -1343,7 +1334,7 @@ async function readDraftLetterParts(full){
     body_text:full.has_text_part===false?'':full.body_text||'',
     body_html:full.body_html||escapeHtml(full.body_text||'').replace(/\n/g,'<br>'),attachments:[]};
   // Pictures inside the body count first: a letter of pictures alone can be too large.
-  let bytes=composerBody.totalMessageBytes([],htmlImageSources(request.body_html));
+  let bytes=composerBody.totalMessageBytes([],bodyImageSources(parseInert(request.body_html)));
   if(!composerBody.fitsMessageLimit(bytes,0))return {request,problem:letterTooLarge(L('встроенные картинки','the embedded pictures'))};
   for(const att of full.attachments||[]){
     // Only a part the core has put into the body is not attached a second time.
