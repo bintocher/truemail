@@ -84,6 +84,48 @@ struct MailSyncToken {
     items: Option<String>,
 }
 
+struct MessageBatch {
+    messages: Vec<DiscoveredMessage>,
+    complete: bool,
+}
+
+impl MessageBatch {
+    fn parse(xml: &str, folder_path: &str, requested_ids: &[String]) -> Result<Self> {
+        let mut missing: HashSet<&str> = requested_ids.iter().map(String::as_str).collect();
+        let mut valid = true;
+        let mut messages = parse_messages(xml, folder_path)?;
+        messages.retain(|message| {
+            let requested = message
+                .remote_id
+                .as_deref()
+                .is_some_and(|id| missing.remove(id));
+            valid &= requested;
+            requested
+        });
+        Ok(Self {
+            messages,
+            complete: valid && missing.is_empty(),
+        })
+    }
+
+    fn changed_ids<'a>(&'a self, deleted_ids: &'a [String]) -> impl Iterator<Item = String> + 'a {
+        deleted_ids.iter().cloned().chain(
+            self.messages
+                .iter()
+                .filter_map(|message| message.remote_id.clone()),
+        )
+    }
+
+    fn cursor(&self, previous: Option<&str>, next: MailSyncToken) -> Result<Option<String>> {
+        if self.complete {
+            Ok(Some(encode_mail_sync_token(&next)?))
+        } else {
+            tracing::warn!("Exchange не вернул все запрошенные письма, позиция папки сохранена");
+            Ok(previous.map(str::to_owned))
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct HierarchySync {
     sync_state: String,
@@ -896,8 +938,11 @@ impl EwsBackend {
         password: &str,
         folder_path: &str,
         ids: &[String],
-    ) -> Result<Vec<DiscoveredMessage>> {
-        let mut messages = Vec::new();
+    ) -> Result<MessageBatch> {
+        let mut fetched = MessageBatch {
+            messages: Vec::new(),
+            complete: true,
+        };
         for chunk in ids.chunks(50) {
             let item_ids = chunk
                 .iter()
@@ -910,9 +955,11 @@ impl EwsBackend {
                 r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType><t:AdditionalProperties>{LIGHT_MESSAGE_PROPERTIES}</t:AdditionalProperties></m:ItemShape><m:ItemIds>{item_ids}</m:ItemIds></m:GetItem>"#
             );
             let response = self.soap(password, "GetItem", &body).await?;
-            messages.extend(parse_messages(&response, folder_path)?);
+            let mut batch = MessageBatch::parse(&response, folder_path, chunk)?;
+            fetched.complete &= batch.complete;
+            fetched.messages.append(&mut batch.messages);
         }
-        Ok(messages)
+        Ok(fetched)
     }
 
     async fn recent_messages_in_folder(
@@ -921,7 +968,7 @@ impl EwsBackend {
         folder: &DiscoveredFolder,
         limit: usize,
         retention_days: Option<i64>,
-    ) -> Result<Vec<DiscoveredMessage>> {
+    ) -> Result<MessageBatch> {
         let restriction = retention_days
             .filter(|days| *days > 0)
             .map(|days| {
@@ -972,7 +1019,10 @@ impl EwsBackend {
         );
         let response = self.soap(password, "FindItem", &body).await?;
         let ids = parse_item_ids(&response)?;
-        self.messages_by_ids(password, folder_path, &ids).await
+        Ok(self
+            .messages_by_ids(password, folder_path, &ids)
+            .await?
+            .messages)
     }
 
     async fn folders(&self, password: &str) -> Result<Vec<DiscoveredFolder>> {
@@ -1024,11 +1074,10 @@ impl EwsBackend {
         let mut changed_remote_ids = HashSet::new();
         for folder in &mut folders {
             let folder_started = std::time::Instant::now();
-            let previous = decode_mail_sync_token(
-                cursors
-                    .get(&folder.remote_path)
-                    .and_then(|cursor| cursor.sync_token.as_deref()),
-            );
+            let previous_token = cursors
+                .get(&folder.remote_path)
+                .and_then(|cursor| cursor.sync_token.as_deref());
+            let previous = decode_mail_sync_token(previous_token);
             let folder_xml = format!(r#"<t:FolderId Id="{}"/>"#, escape(&folder.remote_path));
             let sync = match self
                 .sync_folder_items(password, &folder_xml, previous.items.as_deref())
@@ -1056,13 +1105,10 @@ impl EwsBackend {
                     continue;
                 }
             };
-            changed_remote_ids.extend(sync.deleted_ids.iter().cloned());
-            if !sync.initial {
-                changed_remote_ids.extend(sync.changed_ids.iter().cloned());
-            }
+            changed_remote_ids.extend(found.changed_ids(&sync.deleted_ids));
             let changed_ids_count = sync.changed_ids.len();
             let deleted_ids_count = sync.deleted_ids.len();
-            let downloaded_count = found.len();
+            let downloaded_count = found.messages.len();
             let unchanged =
                 changed_ids_count == 0 && deleted_ids_count == 0 && downloaded_count == 0;
             if unchanged {
@@ -1088,15 +1134,17 @@ impl EwsBackend {
                     "EWS collection delta fetched"
                 );
             }
-            changed_remote_ids.extend(found.iter().filter_map(|message| message.remote_id.clone()));
-            messages.append(&mut found);
+            messages.append(&mut found.messages);
             if sync.initial {
                 server_remote_ids.push((folder.remote_path.clone(), sync.changed_ids));
             }
-            folder.sync_token = Some(encode_mail_sync_token(&MailSyncToken {
-                hierarchy: Some(hierarchy.sync_state.clone()),
-                items: Some(sync.sync_state),
-            })?);
+            folder.sync_token = found.cursor(
+                previous_token,
+                MailSyncToken {
+                    hierarchy: Some(hierarchy.sync_state.clone()),
+                    items: Some(sync.sync_state),
+                },
+            )?;
         }
         server_uids.sort_by(|left, right| left.0.cmp(&right.0));
         reset_folders.sort();
@@ -1128,15 +1176,15 @@ impl EwsBackend {
             .position(|folder| folder.role == Some(FolderRole::Inbox))
             .ok_or_else(|| backend_error("folders", "папка Входящие не найдена"))?;
         let folder = &mut folders[inbox_index];
-        let previous = decode_mail_sync_token(
-            cursors
-                .get(&folder.remote_path)
-                .and_then(|cursor| cursor.sync_token.as_deref()),
-        );
+        let previous_token = cursors
+            .get(&folder.remote_path)
+            .and_then(|cursor| cursor.sync_token.as_deref());
+        let previous = decode_mail_sync_token(previous_token);
         if previous.items.is_none() {
             let messages = self
                 .recent_messages_in_folder(password, folder, 50, None)
-                .await?;
+                .await?
+                .messages;
             return Ok(ImapDiscovery {
                 folders,
                 messages,
@@ -1155,7 +1203,7 @@ impl EwsBackend {
         let sync = self
             .sync_folder_items(password, &folder_xml, previous.items.as_deref())
             .await?;
-        let messages = self
+        let fetched = self
             .messages_by_ids(password, &folder.remote_path, &sync.changed_ids)
             .await?;
         let server_remote_ids = if sync.initial {
@@ -1163,17 +1211,19 @@ impl EwsBackend {
         } else {
             Vec::new()
         };
-        let mut changed_remote_ids = sync.changed_ids.clone();
-        changed_remote_ids.extend(sync.deleted_ids);
+        let mut changed_remote_ids = fetched.changed_ids(&sync.deleted_ids).collect::<Vec<_>>();
         changed_remote_ids.sort();
         changed_remote_ids.dedup();
-        folder.sync_token = Some(encode_mail_sync_token(&MailSyncToken {
-            hierarchy: previous.hierarchy,
-            items: Some(sync.sync_state),
-        })?);
+        folder.sync_token = fetched.cursor(
+            previous_token,
+            MailSyncToken {
+                hierarchy: previous.hierarchy,
+                items: Some(sync.sync_state),
+            },
+        )?;
         Ok(ImapDiscovery {
             folders,
-            messages,
+            messages: fetched.messages,
             server_remote_ids,
             server_uids: Vec::new(),
             reset_folders: Vec::new(),
@@ -3972,6 +4022,40 @@ mod tests {
         assert_eq!(
             decode_mail_sync_token(Some("legacy-or-corrupted")),
             MailSyncToken::default()
+        );
+    }
+
+    #[test]
+    fn incomplete_mail_response_keeps_the_cursor_and_only_confirms_observed_changes() {
+        let wanted = vec!["returned".into(), "missing".into()];
+        let deleted = vec!["deleted-by-sync".into()];
+        let partial = MessageBatch::parse(
+            "<Items><Message><ItemId Id='returned'/></Message><Message><ItemId Id='unexpected'/></Message></Items>",
+            "inbox",
+            &wanted,
+        ).unwrap();
+        let previous = Some("previous-mail-cursor");
+        let next = MailSyncToken {
+            hierarchy: Some("folders-2".into()),
+            items: Some("items-2".into()),
+        };
+        assert_eq!(
+            partial.changed_ids(&deleted).collect::<Vec<_>>(),
+            ["deleted-by-sync", "returned"]
+        );
+        assert_eq!(
+            partial.cursor(previous, next.clone()).unwrap().as_deref(),
+            previous
+        );
+
+        let full = MessageBatch::parse(
+            "<Items><Message><ItemId Id='returned'/></Message><Message><ItemId Id='missing'/></Message></Items>",
+            "inbox",
+            &wanted,
+        ).unwrap();
+        assert_eq!(
+            decode_mail_sync_token(full.cursor(previous, next.clone()).unwrap().as_deref()),
+            next
         );
     }
 
