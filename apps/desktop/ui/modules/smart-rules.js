@@ -252,6 +252,7 @@ function refreshThreadHeaderVisibility(){
   const hidden=!shownLetter&&!selectedMessageIds.size;
   if(hidden&&!threadHeader.classList.contains('hidden'))closeThreadMore();
   threadHeader.classList.toggle('hidden',hidden);
+  threadHeader.classList.toggle('selection-only',!shownLetter&&!hidden);
   threadSubject.parentElement.classList.toggle('hidden',!shownLetter);
 }
 window.refreshThreadHeaderVisibility=refreshThreadHeaderVisibility;

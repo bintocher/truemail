@@ -26,19 +26,22 @@ test('заголовок письма появляется при открыти
 });
 
 test('выделение без открытия письма показывает действия без темы', async()=>{
-  const ui=createUiWindow();
+  const ui=createUiWindow({answers:{markFlagged:()=>1}});
   await ui.clock.drain();
-  ui.evaluate(`renderMessageList([{id:1,subject:'Первое',flags:{seen:true}}],'Входящие')`);
+  ui.evaluate(`messages=[{id:1,subject:'Первое',flags:{seen:true}}];renderMessageList(messages,'Входящие')`);
   const header=ui.byId('threadHeader');
   const row=ui.query('.msg[data-message-id="1"]');
 
   row.dispatch('click',{ctrlKey:true});
   assert.equal(header.classList.contains('hidden'),false);
+  assert.equal(header.classList.contains('selection-only'),true);
   assert.equal(ui.byId('tSubject').parentElement.classList.contains('hidden'),true);
   assert.equal(ui.byId('threadSendDraft').classList.contains('hidden'),true);
-  assert.ok(header.querySelector('[data-act="flag-message"]'));
+  header.querySelector('[data-act="flag-message"]').dispatch('click');
+  await ui.clock.drain();
+  assert.deepEqual(Array.from(ui.callsOf('markFlagged')[0].args[0]),[1]);
 
-  row.dispatch('click',{ctrlKey:true});
+  ui.evaluate('clearMessageSelection()');
   assert.equal(header.classList.contains('hidden'),true);
 });
 

@@ -48,15 +48,18 @@ test('перенос и отмена учитываются в своей сер
     const master={id:1,calendar_id:7,dtstart:'2026-12-07',rrule:'FREQ=WEEKLY;COUNT=2'};
     const another={id:3,calendar_id:7,dtstart:'2026-12-08',rrule:'FREQ=WEEKLY;COUNT=2'};
     const moved={id:2,calendar_id:7,dtstart:'2026-12-16',recurrence_id:'2026-12-14'};
+    const sameDay={...master,id:4,uid:'second-series'};
     return JSON.stringify([
       upcomingCalendarCount([master,another,moved],today),
       upcomingCalendarCount([master,another,{...moved,status:'cancelled'}],today),
       upcomingCalendarCount([master,another,{...moved,calendar_id:8}],today),
       upcomingCalendarCount([{...master,uid:'first-series'},another,moved],today),
       upcomingCalendarCount([{...master,uid:'first-series'},another,{...moved,status:'cancelled'}],today),
+      upcomingCalendarCount([master,sameDay,moved],today),
+      upcomingCalendarCount([master,sameDay,{...moved,status:'cancelled'}],today),
     ]);
   })()`);
-  assert.deepEqual(JSON.parse(result), [2,1,3,2,1]);
+  assert.deepEqual(JSON.parse(result), [2,1,3,2,1,2,1]);
 });
 
 test('редактор Exchange отправляет описание только по явной правке', async () => {

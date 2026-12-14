@@ -313,6 +313,13 @@
   .thread{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--bg);}
   .thead{padding:13px 20px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:12px;}
   .thead .actions{display:flex;align-items:center;gap:6px;position:relative;} .thead .actions .sp{flex:1;}
+  .thead.selection-only :is([data-act],[data-toolbar-menu]):not(:is(
+    [data-act="flag-message"],[data-act="archive"],[data-act="trash"],[data-act="spam"],[data-act="snooze"],[data-act^="quick_step:"],
+    [data-toolbar-menu="archive"],[data-toolbar-menu="trash"],[data-toolbar-menu="spam"],[data-toolbar-menu="snooze"],[data-toolbar-menu^="quick_step:"]
+  )),
+  .thead.selection-only [data-thread-action]:not(:is([data-thread-action="settings"],[data-thread-action="senders"],[data-thread-action="rules"])){
+    display:none;
+  }
   .thread-more-button{flex:none}.thread-more-menu{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:45;width:240px;padding:6px;background:var(--bg);border:1px solid var(--border-strong);border-radius:11px;box-shadow:var(--shadow)}.thread-more-menu.open{display:block}.thread-more-menu button{display:flex;width:100%;align-items:center;gap:9px;padding:8px 9px;border:0;border-radius:7px;background:transparent;color:var(--text);font:inherit;text-align:left;cursor:pointer}.thread-more-menu button:hover{background:var(--hover)}.thread-more-menu button i{display:flex;color:var(--text-3)}.thread-menu-separator{height:1px;margin:5px 3px;background:var(--border)}
   .thead h1{margin:0;font-size:19px;letter-spacing:-.015em;line-height:1.25;text-wrap:balance;}
   .thead .labels{display:flex;gap:6px;align-items:center;}

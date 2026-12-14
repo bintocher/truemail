@@ -67,13 +67,16 @@ function upcomingCalendarCount(events,today){
   for(const event of overridesWithoutUid){
     const originalStart=parseDate(event.recurrence_id);
     const originalEnd=new Date(originalStart?.getTime()+1);
-    // У старых записей без UID дата исходной встречи должна указывать на одну серию.
+    // У старой записи сначала ищем подходящую серию без UID. Если её нет,
+    // используем серию с UID только при единственном совпадении.
     const matches=[...series.values()].filter(([master])=>originalStart
       &&!master.recurrence_id&&master.calendar_id===event.calendar_id
       &&expandCalendarEvents([{...master,exdates:null}],originalStart,originalEnd,{limit:1,parseDate}).length);
-    if(matches.length===1){
-      const [master]=matches[0];
-      matches[0].push({...event,uid:master.uid});
+    const withoutUid=matches.filter(([master])=>!master.uid);
+    const candidates=withoutUid.length?withoutUid:matches;
+    if(candidates.length===1){
+      const [master]=candidates[0];
+      candidates[0].push({...event,uid:master.uid});
     }else if(isUpcoming(event))count++;
   }
   // Каждая серия занимает одно место в счётчике, пока у неё есть встреча.

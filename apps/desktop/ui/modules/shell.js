@@ -600,5 +600,11 @@ document.querySelectorAll('.thead [data-act]').forEach(b=>b.onclick=async()=>{
   else if(['archive','trash'].includes(b.dataset.act))performMessageAction(b.dataset.act);
   /* Шапка письма ведёт флажок тем же путём, что строка списка и контекстное
      меню: второй путь спрашивал бы про сроки по-своему (S-005, S-006). */
-  else if(b.dataset.act==='flag-message'&&activeMessage){const ids=selectedMessageIds.size?[...selectedMessageIds]:[activeMessage.id];await window.setMessagesFlaggedFromUi?.(ids,!activeMessage.flags?.flagged,activeMessage);}
+  else if(b.dataset.act==='flag-message'){
+    const message=window.paneLetter?.()||currentMessageRows.find(row=>selectedMessageIds.has(row.id))||activeMessage;
+    if(message){
+      const ids=selectedMessageIds.size?[...selectedMessageIds]:[message.id];
+      await window.setMessagesFlaggedFromUi?.(ids,!message.flags?.flagged,message);
+    }
+  }
   else if(b.dataset.act==='task-message'&&activeMessage)window.openMessageTaskEditor?.(activeMessage);});
