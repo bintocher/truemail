@@ -35,6 +35,22 @@ test('в счётчик входит одна запись на серию с б
   assert.equal(result, 1);
 });
 
+test('перенос и отмена учитываются в своей серии без UID', () => {
+  const ui = createUiWindow();
+  const result = ui.evaluate(`(() => {
+    const today=new Date(2026,11,14);
+    const master={id:1,calendar_id:7,dtstart:'2026-12-07',rrule:'FREQ=WEEKLY;COUNT=2'};
+    const another={id:3,calendar_id:7,dtstart:'2026-12-08',rrule:'FREQ=WEEKLY;COUNT=2'};
+    const moved={id:2,calendar_id:7,dtstart:'2026-12-16',recurrence_id:'2026-12-14'};
+    return JSON.stringify([
+      upcomingCalendarCount([master,another,moved],today),
+      upcomingCalendarCount([master,another,{...moved,status:'cancelled'}],today),
+      upcomingCalendarCount([master,another,{...moved,calendar_id:8}],today),
+    ]);
+  })()`);
+  assert.deepEqual(JSON.parse(result), [2,1,3]);
+});
+
 test('редактор Exchange отправляет описание только по явной правке', async () => {
   const ui = createUiWindow();
   await ui.context.localizationReady;

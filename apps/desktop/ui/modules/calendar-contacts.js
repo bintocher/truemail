@@ -49,14 +49,29 @@ function upcomingCalendarCount(events,today){
     return event.status!=='cancelled'&&start!==null&&(start>=today||end>today);
   };
   const series=new Map();
+  const overridesWithoutUid=[];
   let count=0;
   for(const event of events){
     if(event.status==='cancelled'&&!event.recurrence_id)continue;
+    if(event.recurrence_id&&!event.uid){
+      overridesWithoutUid.push(event);
+      continue;
+    }
     if(event.rrule||event.rdates||event.recurrence_id){
       const key=JSON.stringify([event.calendar_id,event.uid||event.id]);
       if(!series.has(key))series.set(key,[]);
       series.get(key).push(event);
     }else if(isUpcoming(event))count++;
+  }
+  for(const event of overridesWithoutUid){
+    const originalStart=parseDavDate(event.recurrence_id);
+    const originalEnd=new Date(originalStart?.getTime()+1);
+    // У старых записей без UID дата исходной встречи должна указывать на одну серию.
+    const matches=[...series.values()].filter(([master])=>originalStart&&!master.uid
+      &&!master.recurrence_id&&master.calendar_id===event.calendar_id
+      &&expandCalendarEvents([{...master,exdates:null}],originalStart,originalEnd,{limit:1}).length);
+    if(matches.length===1)matches[0].push(event);
+    else if(isUpcoming(event))count++;
   }
   // Каждая серия занимает одно место в счётчике, пока у неё есть встреча.
   for(const events of series.values()){
