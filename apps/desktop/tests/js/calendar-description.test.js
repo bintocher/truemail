@@ -52,9 +52,11 @@ test('перенос и отмена учитываются в своей сер
       upcomingCalendarCount([master,another,moved],today),
       upcomingCalendarCount([master,another,{...moved,status:'cancelled'}],today),
       upcomingCalendarCount([master,another,{...moved,calendar_id:8}],today),
+      upcomingCalendarCount([{...master,uid:'first-series'},another,moved],today),
+      upcomingCalendarCount([{...master,uid:'first-series'},another,{...moved,status:'cancelled'}],today),
     ]);
   })()`);
-  assert.deepEqual(JSON.parse(result), [2,1,3]);
+  assert.deepEqual(JSON.parse(result), [2,1,3,2,1]);
 });
 
 test('редактор Exchange отправляет описание только по явной правке', async () => {

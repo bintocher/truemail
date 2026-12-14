@@ -25,6 +25,23 @@ test('заголовок письма появляется при открыти
   assert.match(ui.byId('tbody').textContent,/Выберите письмо/);
 });
 
+test('выделение без открытия письма показывает действия без темы', async()=>{
+  const ui=createUiWindow();
+  await ui.clock.drain();
+  ui.evaluate(`renderMessageList([{id:1,subject:'Первое',flags:{seen:true}}],'Входящие')`);
+  const header=ui.byId('threadHeader');
+  const row=ui.query('.msg[data-message-id="1"]');
+
+  row.dispatch('click',{ctrlKey:true});
+  assert.equal(header.classList.contains('hidden'),false);
+  assert.equal(ui.byId('tSubject').parentElement.classList.contains('hidden'),true);
+  assert.equal(ui.byId('threadSendDraft').classList.contains('hidden'),true);
+  assert.ok(header.querySelector('[data-act="flag-message"]'));
+
+  row.dispatch('click',{ctrlKey:true});
+  assert.equal(header.classList.contains('hidden'),true);
+});
+
 test('превью видно сразу, поздняя докачка не заменяет выбранное письмо', async()=>{
   const first={id:1,subject:'Первое',from:{email:'source@example.test'},preview:'Доступный фрагмент',flags:{seen:true}};
   const second={id:2,subject:'Второе',preview:'Следующее письмо',flags:{seen:true}};

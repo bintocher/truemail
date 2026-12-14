@@ -354,6 +354,7 @@ let selectionDragMode=null;
 function updateSelectionUi(){
   document.querySelectorAll('.msg[data-message-id]').forEach(row=>{const picked=selectedMessageIds.has(Number(row.dataset.messageId));row.classList.toggle('selected',picked);row.toggleAttribute('data-bulk-selected',picked);});
   const count=selectedMessageIds.size,bar=document.getElementById('selectionBar');bar.classList.toggle('hidden',count===0);document.getElementById('selectionCount').textContent=L(`${count} выбрано`,`${count} selected`);
+  window.refreshThreadHeaderVisibility?.();
 }
 function clearMessageSelection(){selectedMessageIds.clear();selectionAnchorId=null;updateSelectionUi();}
 // Опору пересчитываем в номер строки прямо здесь: диапазон должен совпасть с

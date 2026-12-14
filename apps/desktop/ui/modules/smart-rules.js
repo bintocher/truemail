@@ -248,18 +248,25 @@ function paneLetter(){return activeMessage?.id===shownMessageId?activeMessage:(m
 window.paneLetter=paneLetter;
 const threadHeader=document.getElementById('threadHeader');
 const threadSubject=document.getElementById('tSubject');
+function refreshThreadHeaderVisibility(){
+  const hidden=!shownLetter&&!selectedMessageIds.size;
+  if(hidden&&!threadHeader.classList.contains('hidden'))closeThreadMore();
+  threadHeader.classList.toggle('hidden',hidden);
+  threadSubject.parentElement.classList.toggle('hidden',!shownLetter);
+}
+window.refreshThreadHeaderVisibility=refreshThreadHeaderVisibility;
 window.rememberShownLetter=message=>{
   shownMessageId=message.id;
   shownLetter=message;
   threadSubject.textContent=message.subject||'';
-  threadHeader.classList.remove('hidden');
+  refreshThreadHeaderVisibility();
 };
 window.forgetShownLetter=()=>{
-  if(shownLetter)closeThreadMore();
+  if(shownLetter&&selectedMessageIds.size)closeThreadMore();
   shownMessageId=null;
   shownLetter=null;
   threadSubject.textContent='';
-  threadHeader.classList.add('hidden');
+  refreshThreadHeaderVisibility();
 };
 // The list and its context menu name another letter as active. The reading
 // pane goes on acting on the letter it shows.
