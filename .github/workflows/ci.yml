@@ -68,7 +68,7 @@ jobs:
         run: node scripts/check-ui-global-scope.js
       - name: Ссылки сайта
         run: python3 scripts/check-release-site.py
-      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
+      - uses: cargo-bins/cargo-binstall@a5aa7a00385340be523a5df70441aae4636348f8
       - name: Проверить установочные пакеты Linux и подпись обновления
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -125,7 +125,7 @@ jobs:
         run: |
           .\scripts\dev.ps1 -Check
           cargo test --workspace --locked
-      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
+      - uses: cargo-bins/cargo-binstall@a5aa7a00385340be523a5df70441aae4636348f8
       - name: Установить tauri-cli
         run: cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
       - name: Проверить подпись установщика WebView2
@@ -176,7 +176,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
-      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6
+      - uses: cargo-bins/cargo-binstall@a5aa7a00385340be523a5df70441aae4636348f8
       - name: Проверить установочный образ macOS
         run: |
           cargo binstall tauri-cli --version 2.11.4 --locked --no-confirm --force
