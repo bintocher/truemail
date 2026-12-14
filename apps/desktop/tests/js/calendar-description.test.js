@@ -3,6 +3,38 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createUiWindow} = require('./ui-window.js');
 
+test('счётчик календаря включает весь сегодняшний день и будущие события', () => {
+  const ui = createUiWindow();
+  const count = ui.document.querySelector('[data-nav="calendar"] .count');
+  ui.evaluate(`renderCalendarNavCount([
+    {dtstart:'2026-12-13T23:59:59'},
+    {dtstart:'2026-12-13',dtend:'2026-12-14'},
+    {dtstart:'2026-12-13',dtend:'2026-12-15'},
+    {dtstart:'2026-12-13T23:00:00',dtend:'2026-12-14T01:00:00'},
+    {dtstart:'2026-12-14T00:00:00'},
+    {dtstart:'2026-12-14'},
+    {dtstart:'20261215'},
+    {dtstart:'2026-12-16T12:00:00'},
+    {dtstart:'2026-12-16T12:00:00',status:'cancelled'},
+    {dtstart:'неизвестно'},
+  ],new Date(2026,11,14,18))`);
+  assert.equal(count.textContent, '6');
+
+  ui.evaluate(`renderCalendarNavCount([{dtstart:'2026-12-13'}],new Date(2026,11,14))`);
+  assert.equal(count.textContent, '');
+});
+
+test('в счётчик входит одна запись на серию с будущими встречами', () => {
+  const ui = createUiWindow();
+  const result = ui.evaluate(`upcomingCalendarCount([
+    {id:1,calendar_id:7,uid:'weekly',dtstart:'2026-12-07',rrule:'FREQ=WEEKLY'},
+    {id:2,calendar_id:7,uid:'weekly',dtstart:'2026-12-15',recurrence_id:'2026-12-14'},
+    {id:3,calendar_id:7,uid:'ended',dtstart:'2026-12-07',rrule:'FREQ=DAILY;COUNT=3'},
+    {id:4,calendar_id:7,uid:'cancelled',dtstart:'2026-12-13',rrule:'FREQ=DAILY',status:'cancelled'},
+  ],new Date(2026,11,14))`);
+  assert.equal(result, 1);
+});
+
 test('редактор Exchange отправляет описание только по явной правке', async () => {
   const ui = createUiWindow();
   await ui.context.localizationReady;
