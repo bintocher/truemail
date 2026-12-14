@@ -2,10 +2,10 @@
 /* calendar */
 const cg=document.getElementById('calgrid');
 let calendarCursor=new Date();
-function parseDavDate(value){
+function parseDavDate(value,localDateOnly=false){
   if(!value)return null;
-  const compact=String(value).replace(/^(\d{4})-(\d{2})-(\d{2})$/,'$1$2$3')
-    .match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2}))?/);
+  const text=localDateOnly?String(value).replace(/^(\d{4})-(\d{2})-(\d{2})$/,'$1$2$3'):String(value);
+  const compact=text.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2}))?/);
   if(compact){
     const parts=[+compact[1],+compact[2]-1,+compact[3],+(compact[4]||0),+(compact[5]||0),+(compact[6]||0)];
     return /Z$/i.test(value)?new Date(Date.UTC(...parts)):new Date(...parts);
@@ -15,16 +15,16 @@ function parseDavDate(value){
 }
 function isDateOnlyValue(value){return /^\d{4}-\d{2}-\d{2}$/.test(String(value||''))||/^\d{8}$/.test(String(value||''));}
 function occurrenceDateValue(date,dateOnly){return dateOnly?calendarDateKey(date):date.toISOString();}
-function expandCalendarEvents(events,rangeStart,rangeEnd,{limit=Infinity,include=()=>true}={}){
+function expandCalendarEvents(events,rangeStart,rangeEnd,{limit=Infinity,include=()=>true,parseDate=parseDavDate}={}){
   const recurrenceKey=(event,date)=>JSON.stringify([event.calendar_id,event.uid||'',date.getTime()]);
-  const overrides=new Map(),output=[];events.filter(event=>event.recurrence_id).forEach(event=>{const date=parseDavDate(event.recurrence_id);if(date)overrides.set(recurrenceKey(event,date),event);});
+  const overrides=new Map(),output=[];events.filter(event=>event.recurrence_id).forEach(event=>{const date=parseDate(event.recurrence_id);if(date)overrides.set(recurrenceKey(event,date),event);});
   const add=(event,date)=>{
     if(output.length>=limit||date<rangeStart||date>=rangeEnd)return;
     const override=overrides.get(recurrenceKey(event,date));
-    const sourceStart=parseDavDate(event.dtstart),sourceEnd=parseDavDate(event.dtend);
+    const sourceStart=parseDate(event.dtstart),sourceEnd=parseDate(event.dtend);
     const dateOnly=Boolean(event.all_day)||isDateOnlyValue(event.dtstart);
     const dtstart=override?.dtstart||occurrenceDateValue(date,dateOnly);
-    const occurrenceStart=parseDavDate(dtstart);
+    const occurrenceStart=parseDate(dtstart);
     let dtend=override?.dtend||event.dtend||null;
     if(!override?.dtend&&sourceStart&&sourceEnd&&sourceEnd>sourceStart&&occurrenceStart){
       dtend=occurrenceDateValue(new Date(occurrenceStart.getTime()+(sourceEnd-sourceStart)),dateOnly);
@@ -32,11 +32,11 @@ function expandCalendarEvents(events,rangeStart,rangeEnd,{limit=Infinity,include
     const occurrence={...event,...(override||{}),dtstart,dtend};
     if(include(occurrence))output.push(occurrence);
   };
-  events.filter(event=>!event.recurrence_id).forEach(event=>{const first=parseDavDate(event.dtstart);if(!first)return;const excluded=new Set(String(event.exdates||'').split(',').map(parseDavDate).filter(Boolean).map(date=>date.getTime()));if(!excluded.has(first.getTime()))add(event,first);
-    String(event.rdates||'').split(',').map(parseDavDate).filter(Boolean).forEach(date=>{if(!excluded.has(date.getTime()))add(event,date);});if(!event.rrule)return;
-    const rule=Object.fromEntries(String(event.rrule).split(';').map(part=>part.split('=',2)));const frequency=rule.FREQ,interval=Math.max(1,+rule.INTERVAL||1),count=+rule.COUNT||Infinity,until=parseDavDate(rule.UNTIL)||rangeEnd,byDay=(rule.BYDAY||'').split(',').filter(Boolean).map(value=>value.slice(-2)),byMonthDay=(rule.BYMONTHDAY||'').split(',').map(Number).filter(Number.isFinite);const weekDays=['SU','MO','TU','WE','TH','FR','SA'];let emitted=1,cursor=new Date(first);cursor.setDate(cursor.getDate()+1);for(let scanned=0;output.length<limit&&cursor<=until&&cursor<rangeEnd&&emitted<count&&scanned<36600;scanned++,cursor.setDate(cursor.getDate()+1)){const days=Math.floor((cursor-first)/86400000),months=(cursor.getFullYear()-first.getFullYear())*12+cursor.getMonth()-first.getMonth(),years=cursor.getFullYear()-first.getFullYear();let matches=false;if(frequency==='DAILY')matches=days%interval===0;else if(frequency==='WEEKLY')matches=Math.floor(days/7)%interval===0&&(byDay.length?byDay.includes(weekDays[cursor.getDay()]):cursor.getDay()===first.getDay());else if(frequency==='MONTHLY')matches=months>=0&&months%interval===0&&(byMonthDay.length?byMonthDay.includes(cursor.getDate()):cursor.getDate()===first.getDate());else if(frequency==='YEARLY')matches=years>=0&&years%interval===0&&cursor.getMonth()===first.getMonth()&&cursor.getDate()===first.getDate();if(matches){emitted++;if(!excluded.has(cursor.getTime()))add(event,new Date(cursor));}}
+  events.filter(event=>!event.recurrence_id).forEach(event=>{const first=parseDate(event.dtstart);if(!first)return;const excluded=new Set(String(event.exdates||'').split(',').map(value=>parseDate(value)).filter(Boolean).map(date=>date.getTime()));if(!excluded.has(first.getTime()))add(event,first);
+    String(event.rdates||'').split(',').map(value=>parseDate(value)).filter(Boolean).forEach(date=>{if(!excluded.has(date.getTime()))add(event,date);});if(!event.rrule)return;
+    const rule=Object.fromEntries(String(event.rrule).split(';').map(part=>part.split('=',2)));const frequency=rule.FREQ,interval=Math.max(1,+rule.INTERVAL||1),count=+rule.COUNT||Infinity,until=parseDate(rule.UNTIL)||rangeEnd,byDay=(rule.BYDAY||'').split(',').filter(Boolean).map(value=>value.slice(-2)),byMonthDay=(rule.BYMONTHDAY||'').split(',').map(Number).filter(Number.isFinite);const weekDays=['SU','MO','TU','WE','TH','FR','SA'];let emitted=1,cursor=new Date(first);cursor.setDate(cursor.getDate()+1);for(let scanned=0;output.length<limit&&cursor<=until&&cursor<rangeEnd&&emitted<count&&scanned<36600;scanned++,cursor.setDate(cursor.getDate()+1)){const days=Math.floor((cursor-first)/86400000),months=(cursor.getFullYear()-first.getFullYear())*12+cursor.getMonth()-first.getMonth(),years=cursor.getFullYear()-first.getFullYear();let matches=false;if(frequency==='DAILY')matches=days%interval===0;else if(frequency==='WEEKLY')matches=Math.floor(days/7)%interval===0&&(byDay.length?byDay.includes(weekDays[cursor.getDay()]):cursor.getDay()===first.getDay());else if(frequency==='MONTHLY')matches=months>=0&&months%interval===0&&(byMonthDay.length?byMonthDay.includes(cursor.getDate()):cursor.getDate()===first.getDate());else if(frequency==='YEARLY')matches=years>=0&&years%interval===0&&cursor.getMonth()===first.getMonth()&&cursor.getDate()===first.getDate();if(matches){emitted++;if(!excluded.has(cursor.getTime()))add(event,new Date(cursor));}}
   });
-  overrides.forEach(event=>{const date=parseDavDate(event.dtstart);if(date&&!output.some(item=>item.id===event.id))add(event,date);});return output;
+  overrides.forEach(event=>{const date=parseDate(event.dtstart);if(date&&!output.some(item=>item.id===event.id))add(event,date);});return output;
 }
 function localeName(date,options){return new Intl.DateTimeFormat(wizardLocale||'ru',options).format(date);}
 // Заголовок календаря зависит от вида: день - "срд, 20 июля", месяц/неделя - "июль 2026".
@@ -44,8 +44,9 @@ function localeName(date,options){return new Intl.DateTimeFormat(wizardLocale||'
 function calendarTitleText(view){if(view==='day'){const wd=localeName(calendarCursor,{weekday:'short'}).replace('.','');return `${wizardLocale==='ru'?wd.slice(0,2):wd.slice(0,3)}, ${localeName(calendarCursor,{day:'numeric',month:'long'})}`;}return localeName(calendarCursor,{month:'long',year:'numeric'});}
 function calendarDateKey(date){const pad=value=>String(value).padStart(2,'0');return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}`;}
 function upcomingCalendarCount(events,today){
+  const parseDate=value=>parseDavDate(value,true);
   const isUpcoming=event=>{
-    const start=parseDavDate(event.dtstart),end=parseDavDate(event.dtend);
+    const start=parseDate(event.dtstart),end=parseDate(event.dtend);
     return event.status!=='cancelled'&&start!==null&&(start>=today||end>today);
   };
   const series=new Map();
@@ -64,12 +65,12 @@ function upcomingCalendarCount(events,today){
     }else if(isUpcoming(event))count++;
   }
   for(const event of overridesWithoutUid){
-    const originalStart=parseDavDate(event.recurrence_id);
+    const originalStart=parseDate(event.recurrence_id);
     const originalEnd=new Date(originalStart?.getTime()+1);
     // У старых записей без UID дата исходной встречи должна указывать на одну серию.
     const matches=[...series.values()].filter(([master])=>originalStart&&!master.uid
       &&!master.recurrence_id&&master.calendar_id===event.calendar_id
-      &&expandCalendarEvents([{...master,exdates:null}],originalStart,originalEnd,{limit:1}).length);
+      &&expandCalendarEvents([{...master,exdates:null}],originalStart,originalEnd,{limit:1,parseDate}).length);
     if(matches.length===1)matches[0].push(event);
     else if(isUpcoming(event))count++;
   }
@@ -77,11 +78,11 @@ function upcomingCalendarCount(events,today){
   for(const events of series.values()){
     let duration=0;
     for(const event of events){
-      const start=parseDavDate(event.dtstart),end=parseDavDate(event.dtend);
+      const start=parseDate(event.dtstart),end=parseDate(event.dtend);
       if(start&&end)duration=Math.max(duration,end-start);
     }
     const rangeStart=new Date(today.getTime()-duration);
-    if(expandCalendarEvents(events,rangeStart,Infinity,{limit:1,include:isUpcoming}).length)count++;
+    if(expandCalendarEvents(events,rangeStart,Infinity,{limit:1,include:isUpcoming,parseDate}).length)count++;
   }
   return count;
 }

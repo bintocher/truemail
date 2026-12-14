@@ -3,6 +3,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createUiWindow} = require('./ui-window.js');
 
+test('местная дата для счётчика не меняет время события в сетке календаря', () => {
+  const ui = createUiWindow();
+  assert.equal(ui.evaluate(`parseDavDate('2026-12-14').toISOString()`), '2026-12-14T00:00:00.000Z');
+  assert.equal(ui.evaluate(`parseDavDate('2026-12-14',true).getHours()`), 0);
+});
+
 test('счётчик календаря включает весь сегодняшний день и будущие события', () => {
   const ui = createUiWindow();
   const count = ui.document.querySelector('[data-nav="calendar"] .count');
