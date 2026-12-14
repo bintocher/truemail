@@ -38,7 +38,7 @@ uuid = { version = "1.23.5", features = ["v4", "serde"] }
 axum = "0.8.8"
 
 # почтовые протоколы и парсинг (см. docs/04-tech-stack.md)
-async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
 imap-proto = "0.16.7"
 # full_encoding подключает encoding_rs: без него многобайтовые кодировки
 # (iso-2022-jp, shift_jis, big5, gbk, euc-jp/kr) отдавались как сырые байты.
