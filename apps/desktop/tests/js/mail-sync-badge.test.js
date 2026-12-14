@@ -50,6 +50,21 @@ async function syncEvent(ui, state) {
   await ui.clock.drain();
 }
 
+test('краткий обрыв ожидания IMAP из старой версии не показывает красный значок', async () => {
+  const legacy = 'io: peer closed connection without sending TLS close_notify';
+  const ui = await openWindow([
+    account(1, {last_sync_error: `транспорт (imap-idle): ${legacy}`, last_sync_error_kind: 'unknown'}),
+    account(2, {last_sync_error: `транспорт (imap-auth): ${legacy}`, last_sync_error_kind: 'unknown'}),
+  ]);
+  assert.equal(badgeOf(ui, 1).hidden, true);
+  assert.equal(badgeOf(ui, 2).hidden, false);
+
+  await syncEvent(ui, {account_id: 1, scope: 'mail', status: 'syncing'});
+  assert.ok(badgeOf(ui, 1).classes.has('acc-sync-syncing'));
+  await syncEvent(ui, {account_id: 1, scope: 'mail', status: 'ready'});
+  assert.equal(badgeOf(ui, 1).hidden, true);
+});
+
 test('S-006, S-011: значок ящика идёт вслед за событиями синхронизации и закрывается по готовности', async () => {
   const ui = await openWindow();
   const first = badgeOf(ui, 1);

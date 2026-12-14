@@ -11,6 +11,7 @@ versions use Semantic Versioning.
 
 - The reading pane shows the subject and actions only while a message is open.
 - The calendar badge counts events for today and later. Each recurring series with upcoming events counts once.
+- When the server closes an idle IMAP connection, truemail checks for new mail without displaying a red error badge.
 - Updated dependencies include security fixes for SMTP, email headers, and DNS.
 - Updated cargo-binstall, which installs the Tauri CLI when testing and building packages.
 

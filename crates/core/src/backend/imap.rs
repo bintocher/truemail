@@ -2102,11 +2102,12 @@ async fn wait_for_change(mut session: OAuthSession) -> Result<()> {
             backend: "imap-select".into(),
             message: error.to_string(),
         })?;
+    let next_poll = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut idle = session.idle();
-    idle.init().await.map_err(|error| Error::Backend {
-        backend: "imap-idle".into(),
-        message: error.to_string(),
-    })?;
+    if let Err(error) = idle.init().await {
+        drop(idle);
+        return recover_idle_error(error, next_poll).await;
+    }
     let outcome = {
         let (wait, interrupt) = idle.wait();
         // Плановая переустановка IDLE раз в ~90 секунд. Яндекс/промежуточный узел
@@ -2118,15 +2119,41 @@ async fn wait_for_change(mut session: OAuthSession) -> Result<()> {
         drop(interrupt);
         outcome
     };
-    let _ = idle.done().await;
-    match outcome {
-        // Таймаут: событий не было, тихо переустанавливаем IDLE в watcher.
-        Err(_elapsed) => Ok(()),
-        Ok(response) => response.map(|_| ()).map_err(|error| Error::Backend {
-            backend: "imap-idle".into(),
-            message: error.to_string(),
-        }),
+    if let Ok(Err(error)) = outcome {
+        drop(idle);
+        return recover_idle_error(error, next_poll).await;
     }
+    let _ = idle.done().await;
+    Ok(())
+}
+
+async fn recover_idle_error(
+    error: async_imap::error::Error,
+    next_poll: tokio::time::Instant,
+) -> Result<()> {
+    use async_imap::error::Error as ImapError;
+    use std::io::ErrorKind as IoErrorKind;
+
+    let disconnected = match &error {
+        ImapError::ConnectionLost => true,
+        ImapError::Io(error) => matches!(
+            error.kind(),
+            IoErrorKind::UnexpectedEof
+                | IoErrorKind::ConnectionReset
+                | IoErrorKind::ConnectionAborted
+                | IoErrorKind::BrokenPipe
+                | IoErrorKind::NotConnected
+        ),
+        _ => false,
+    };
+    if !disconnected {
+        return Err(imap_error("imap-idle", error.to_string()));
+    }
+    // Уже вошли в ящик и открыли INBOX. Оборванное ожидание заменяем
+    // обычной проверкой писем. Частые обрывы не ускоряют опрос сервера.
+    tracing::debug!("Ожидание новых писем прервано, запланирована проверка почты");
+    tokio::time::sleep_until(next_poll).await;
+    Ok(())
 }
 
 pub async fn wait_for_yandex_change(email: &str, access_token: &str) -> Result<()> {
@@ -3643,7 +3670,7 @@ mod reconnect_tests {
     //! Проверки устойчивости к обрыву соединения (imap-reconnect-resilience.md).
     use super::{
         Error, ErrorKind, RECONNECT_ATTEMPTS, RECONNECT_BUDGET, connection_lost, imap_error,
-        reconnect_delay, transport_error_kind,
+        reconnect_delay, recover_idle_error, transport_error_kind,
     };
 
     fn backend_error(message: &str) -> Error {
@@ -3677,6 +3704,29 @@ mod reconnect_tests {
             "папка \"INBOX\": bad: Invalid command"
         )));
         assert!(!connection_lost(&Error::Other("прочее".into())));
+    }
+
+    #[tokio::test]
+    async fn idle_disconnect_schedules_a_poll_but_refusals_remain_errors() {
+        use async_imap::error::Error as ImapError;
+        use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+
+        let next_poll = tokio::time::Instant::now();
+        let interrupted = ImapError::Io(IoError::new(
+            IoErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify",
+        ));
+        assert!(recover_idle_error(interrupted, next_poll).await.is_ok());
+        assert!(
+            recover_idle_error(ImapError::ConnectionLost, next_poll)
+                .await
+                .is_ok()
+        );
+
+        let refusal = ImapError::No("IDLE is not allowed".into());
+        assert!(recover_idle_error(refusal, next_poll).await.is_err());
+        let invalid = ImapError::Io(IoError::new(IoErrorKind::InvalidData, "invalid TLS data"));
+        assert!(recover_idle_error(invalid, next_poll).await.is_err());
     }
 
     #[test]

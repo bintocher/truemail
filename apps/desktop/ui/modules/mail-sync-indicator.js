@@ -50,7 +50,10 @@ function resolveSyncIndicator(account, transientStatus) {
       message: account.last_sync_error || null,
     };
   }
-  if (account.last_sync_error) {
+  // В старых версиях завершение ожидания ошибочно сохранялось как сбой почты.
+  // Успех следующей проверки очистит это поле обычным способом.
+  const interruptedIdle = /^транспорт \(imap-idle\): io: peer closed connection without sending TLS close_notify\b/i.test(account.last_sync_error || '');
+  if (account.last_sync_error && !interruptedIdle) {
     return {
       kind: 'error',
       errorKind: account.last_sync_error_kind || null,
