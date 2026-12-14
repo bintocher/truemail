@@ -62,6 +62,21 @@ test('перенос и отмена учитываются в своей сер
   assert.deepEqual(JSON.parse(result), [2,1,3,2,1,2,1]);
 });
 
+test('ранний перенос не занимает место исходной серии при поиске исключений', () => {
+  const ui = createUiWindow();
+  const result = ui.evaluate(`(() => {
+    const today=new Date(2026,11,21);
+    const early={id:10,calendar_id:7,uid:'weekly',dtstart:'2026-12-01',recurrence_id:'2026-12-14'};
+    const master={id:1,calendar_id:7,uid:'weekly',dtstart:'2026-12-07',rrule:'FREQ=WEEKLY;COUNT=3'};
+    const moved={id:2,calendar_id:7,dtstart:'2026-12-25',recurrence_id:'2026-12-21'};
+    return JSON.stringify([
+      upcomingCalendarCount([early,master,moved],today),
+      upcomingCalendarCount([early,master,{...moved,status:'cancelled'}],today),
+    ]);
+  })()`);
+  assert.deepEqual(JSON.parse(result), [1,0]);
+});
+
 test('редактор Exchange отправляет описание только по явной правке', async () => {
   const ui = createUiWindow();
   await ui.context.localizationReady;

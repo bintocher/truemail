@@ -60,8 +60,10 @@ function upcomingCalendarCount(events,today){
     }
     if(event.rrule||event.rdates||event.recurrence_id){
       const key=JSON.stringify([event.calendar_id,event.uid||event.id]);
-      if(!series.has(key))series.set(key,[]);
-      series.get(key).push(event);
+      if(!series.has(key))series.set(key,{master:null,events:[]});
+      const group=series.get(key);
+      if(!event.recurrence_id)group.master=event;
+      group.events.push(event);
     }else if(isUpcoming(event))count++;
   }
   for(const event of overridesWithoutUid){
@@ -69,18 +71,18 @@ function upcomingCalendarCount(events,today){
     const originalEnd=new Date(originalStart?.getTime()+1);
     // У старой записи сначала ищем подходящую серию без UID. Если её нет,
     // используем серию с UID только при единственном совпадении.
-    const matches=[...series.values()].filter(([master])=>originalStart
-      &&!master.recurrence_id&&master.calendar_id===event.calendar_id
+    const matches=[...series.values()].filter(({master})=>originalStart
+      &&master&&master.calendar_id===event.calendar_id
       &&expandCalendarEvents([{...master,exdates:null}],originalStart,originalEnd,{limit:1,parseDate}).length);
-    const withoutUid=matches.filter(([master])=>!master.uid);
+    const withoutUid=matches.filter(({master})=>!master.uid);
     const candidates=withoutUid.length?withoutUid:matches;
     if(candidates.length===1){
-      const [master]=candidates[0];
-      candidates[0].push({...event,uid:master.uid});
+      const [{master,events}]=candidates;
+      events.push({...event,uid:master.uid});
     }else if(isUpcoming(event))count++;
   }
   // Каждая серия занимает одно место в счётчике, пока у неё есть встреча.
-  for(const events of series.values()){
+  for(const {events} of series.values()){
     let duration=0;
     for(const event of events){
       const start=parseDate(event.dtstart),end=parseDate(event.dtend);

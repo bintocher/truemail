@@ -26,7 +26,11 @@ test('заголовок письма появляется при открыти
 });
 
 test('выделение без открытия письма показывает действия без темы', async()=>{
-  const ui=createUiWindow({answers:{markFlagged:()=>1}});
+  let reloaded=false;
+  const ui=createUiWindow({
+    answers:{markFlagged:()=>1},
+    globals:{reloadCoreData:async()=>{reloaded=true;}},
+  });
   await ui.clock.drain();
   ui.evaluate(`messages=[{id:1,subject:'Первое',flags:{seen:true}}];renderMessageList(messages,'Входящие')`);
   const header=ui.byId('threadHeader');
@@ -40,6 +44,8 @@ test('выделение без открытия письма показывае
   header.querySelector('[data-act="flag-message"]').dispatch('click');
   await ui.clock.drain();
   assert.deepEqual(Array.from(ui.callsOf('markFlagged')[0].args[0]),[1]);
+  assert.equal(reloaded,true);
+  assert.equal(ui.evaluate('messages[0].flags.flagged'),true);
 
   ui.evaluate('clearMessageSelection()');
   assert.equal(header.classList.contains('hidden'),true);
