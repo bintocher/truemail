@@ -6536,7 +6536,7 @@ dependencies = [
 
 [[package]]
 name = "truemail-core"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6584,7 +6584,7 @@ dependencies = [
 
 [[package]]
 name = "truemail-desktop"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

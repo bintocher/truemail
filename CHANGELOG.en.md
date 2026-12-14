@@ -7,6 +7,13 @@ versions use Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-14
+
+- The reading pane shows the subject and actions only while a message is open.
+- The calendar badge counts events for today and later. Each recurring series with upcoming events counts once.
+- Updated dependencies include security fixes for SMTP, email headers, and DNS.
+- Updated cargo-binstall, which installs the Tauri CLI when testing and building packages.
+
 ## [0.3.13] - 2026-12-07
 
 ### Mail
