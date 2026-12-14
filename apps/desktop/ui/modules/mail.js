@@ -936,7 +936,7 @@ async function showMessage(message){
   activeMessage=message;activeFullMessage=null;
   window.rememberShownLetter?.(message);
   window.refreshToolbarForMessage?.();
-  document.getElementById('tSubject').textContent=message.subject||'';const body=document.getElementById('tbody');
+  const body=document.getElementById('tbody');
   const previewArticle=document.createElement('article');previewArticle.className='mail-content';
   previewArticle.appendChild(buildMessageHeader(message,message));
   const previewBody=document.createElement('div');previewBody.className='mail-body';
@@ -1389,8 +1389,7 @@ window.renderCoreAccounts=function(accounts,foldersByAccount,loadedMessages=[],c
     currentTagName=previousTag;currentFolderId=null;currentSmartIndex=null;renderTagsNav();window.resetTagPaging?.(previousTag);applyListOptions(false,previousTag);window.loadNextTagPage?.();
   }else filterSmart(previousSmart??0,false);
   if(tasksSectionOpen){updateFolderRefreshButton();}
-  else if(previousMessageId&&messages.some(message=>message.id===previousMessageId)){activeMessage=messages.find(message=>message.id===previousMessageId);window.refreshToolbarForMessage?.();document.querySelector(`.msg[data-message-id="${previousMessageId}"]`)?.classList.add('active');}else if(previousMessageId){activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();window.refreshToolbarForMessage?.();document.getElementById('tSubject').textContent='';document.getElementById('tbody').innerHTML=`<div class="mail-empty"><h2>${wizardLocale==='en'?'Select a message':'Выберите письмо'}</h2></div>`;}
-  if(messages.length)document.querySelector('.thread .actions')?.classList.remove('hidden');
+  else if(previousMessageId&&messages.some(message=>message.id===previousMessageId)){activeMessage=messages.find(message=>message.id===previousMessageId);window.refreshToolbarForMessage?.();document.querySelector(`.msg[data-message-id="${previousMessageId}"]`)?.classList.add('active');}else if(previousMessageId){activeMessage=null;activeFullMessage=null;window.forgetShownLetter?.();window.refreshToolbarForMessage?.();document.getElementById('tbody').innerHTML=`<div class="mail-empty"><h2>${wizardLocale==='en'?'Select a message':'Выберите письмо'}</h2></div>`;}
   if(!scope)renderCalendarData(calendarData);
   if(!scope||scope.initial||scope.full)renderAccountSettings(accounts,foldersByAccount,coreCalendarData.calendars||[]);
   if(Object.keys(uiCatalog).length)applyUiCatalog(uiCatalog);

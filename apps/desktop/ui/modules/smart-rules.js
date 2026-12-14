@@ -246,8 +246,21 @@ let shownMessageId=null,shownLetter=null;
 // that was shown when the list no longer has it.
 function paneLetter(){return activeMessage?.id===shownMessageId?activeMessage:(messages||[]).find(message=>message.id===shownMessageId)||shownLetter;}
 window.paneLetter=paneLetter;
-window.rememberShownLetter=message=>{shownMessageId=message?.id??null;shownLetter=message||null;};
-window.forgetShownLetter=()=>{shownMessageId=null;shownLetter=null;};
+const threadHeader=document.getElementById('threadHeader');
+const threadSubject=document.getElementById('tSubject');
+window.rememberShownLetter=message=>{
+  shownMessageId=message.id;
+  shownLetter=message;
+  threadSubject.textContent=message.subject||'';
+  threadHeader.classList.remove('hidden');
+};
+window.forgetShownLetter=()=>{
+  if(shownLetter)closeThreadMore();
+  shownMessageId=null;
+  shownLetter=null;
+  threadSubject.textContent='';
+  threadHeader.classList.add('hidden');
+};
 // The list and its context menu name another letter as active. The reading
 // pane goes on acting on the letter it shows.
 window.restoreActiveToShown=()=>{const letter=paneLetter();if(letter&&activeMessage!==letter)activeMessage=letter;};

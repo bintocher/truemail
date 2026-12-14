@@ -3,6 +3,28 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const {createUiWindow}=require('./ui-window.js');
 
+test('заголовок письма появляется при открытии и скрывается при смене списка', async()=>{
+  const letter={id:1,subject:'Открытое письмо',flags:{seen:true}};
+  const another={id:2,subject:'Письмо из другой папки',flags:{seen:true}};
+  const ui=createUiWindow({answers:{
+    getLocalMessage:()=>({meta:letter,body_text:'Текст',body_fetched:true,attachments:[]}),
+  }});
+  await ui.clock.drain();
+  const header=ui.byId('threadHeader');
+
+  ui.evaluate(`renderMessageList([${JSON.stringify(letter)}],'Входящие')`);
+  assert.equal(header.classList.contains('hidden'),true);
+
+  await ui.evaluate(`showMessage(${JSON.stringify(letter)})`);
+  assert.equal(header.classList.contains('hidden'),false);
+  assert.equal(ui.byId('tSubject').textContent,letter.subject);
+
+  ui.evaluate(`renderMessageList([${JSON.stringify(another)}],'Архив')`);
+  assert.equal(header.classList.contains('hidden'),true);
+  assert.equal(ui.byId('tSubject').textContent,'');
+  assert.match(ui.byId('tbody').textContent,/Выберите письмо/);
+});
+
 test('превью видно сразу, поздняя докачка не заменяет выбранное письмо', async()=>{
   const first={id:1,subject:'Первое',from:{email:'source@example.test'},preview:'Доступный фрагмент',flags:{seen:true}};
   const second={id:2,subject:'Второе',preview:'Следующее письмо',flags:{seen:true}};
