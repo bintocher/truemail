@@ -1368,6 +1368,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dom_query"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b35b4f772a1a8b88e5545a67c2d3a62a93d4edccc5a68f2145fe52e39c96d275"
+dependencies = [
+ "bit-set 0.11.1",
+ "cssparser 0.38.0",
+ "foldhash",
+ "html5ever 0.40.1",
+ "precomputed-hash",
+ "selectors 0.41.0",
+ "tendril",
+]
+
+[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6546,7 +6561,7 @@ dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
  "chrono",
- "dom_query 0.29.0",
+ "dom_query 0.30.0",
  "futures",
  "hickory-resolver",
  "hkdf 0.13.0",
